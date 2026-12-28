@@ -2570,6 +2570,7 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 [[package]]
 name = "task-runtime-adapters"
 version = "0.0.0"
+source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=9db7ffb4196dfe3b3f388a17f644fc664f2bc7b1#9db7ffb4196dfe3b3f388a17f644fc664f2bc7b1"
 dependencies = [
  "async-trait",
  "hex",
@@ -2594,6 +2595,7 @@ dependencies = [
 [[package]]
 name = "task-runtime-core"
 version = "0.0.0"
+source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=9db7ffb4196dfe3b3f388a17f644fc664f2bc7b1#9db7ffb4196dfe3b3f388a17f644fc664f2bc7b1"
 dependencies = [
  "aws-lc-rs",
  "crypto-bigint",
@@ -2612,6 +2614,7 @@ dependencies = [
 [[package]]
 name = "task-runtime-runtime"
 version = "0.0.0"
+source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=9db7ffb4196dfe3b3f388a17f644fc664f2bc7b1#9db7ffb4196dfe3b3f388a17f644fc664f2bc7b1"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -2640,6 +2643,7 @@ dependencies = [
 [[package]]
 name = "task-runtime-store"
 version = "0.0.0"
+source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=9db7ffb4196dfe3b3f388a17f644fc664f2bc7b1#9db7ffb4196dfe3b3f388a17f644fc664f2bc7b1"
 dependencies = [
  "hex",
  "rusqlite",
