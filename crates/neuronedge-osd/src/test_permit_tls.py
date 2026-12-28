@@ -23,7 +23,7 @@ needed = set("""
     neuronedge_os_policy neuronedge_os_receipts neuronedge_os_sandbox neuronedge_os_types rcgen
     rustix rustls serde serde_json subtle task_runtime_adapters task_runtime_core
     task_runtime_runtime task_runtime_store tempfile thiserror tokio tokio_rustls
-    tracing zeroize base64 scoped_tls_hkt neuronedge_os_lane_wasm neuronedge_os_oips neuronedge_os_infer socket2
+    tracing tracing_subscriber zeroize base64 scoped_tls_hkt neuronedge_os_lane_wasm neuronedge_os_oips neuronedge_os_infer socket2
 """.split())
 paths = set()
 for line in build.stdout.splitlines():

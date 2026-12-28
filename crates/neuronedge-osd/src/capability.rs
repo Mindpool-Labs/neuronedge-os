@@ -9,7 +9,7 @@ use neuronedge_os_types::{CapabilityPackManifest, CapabilityRiskClass, Sha256Dig
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
+    io::{Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -160,8 +160,17 @@ impl CapabilityHost {
             f.sync_all()?;
             BTreeMap::new()
         } else {
+            use rustix::fs::{open, Mode, OFlags};
             use std::os::unix::fs::MetadataExt;
-            let m = fs::symlink_metadata(&counters)?;
+            let file = fs::File::from(
+                open(
+                    &counters,
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|_| Denied)?,
+            );
+            let m = file.metadata()?;
             if !m.is_file()
                 || m.nlink() != 1
                 || m.mode() & 0o077 != 0
@@ -169,7 +178,13 @@ impl CapabilityHost {
             {
                 return Err(Denied);
             }
-            serde_json::from_reader(fs::File::open(&counters)?).map_err(|_| Denied)?
+            let mut bytes = Vec::new();
+            const LIMIT: u64 = 1024 * 1024;
+            file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > LIMIT {
+                return Err(Denied);
+            }
+            serde_json::from_slice(&bytes).map_err(|_| Denied)?
         };
         Ok(Self {
             roots,
@@ -202,26 +217,16 @@ impl CapabilityHost {
     pub(crate) fn register_reader(
         &self,
         m: CapabilityPackManifest,
-        mut artifact: impl std::io::Read,
+        artifact: impl std::io::Read,
         entitled: bool,
         console_enabled: bool,
         local_allowed: bool,
     ) -> Result<(), DaemonError> {
         use neuronedge_os_crypto_traits::StreamingHasher;
-        let mut digest = neuronedge_os_crypto_fips::FipsStreamingHasher::new();
-        let mut buf = [0; 8192];
-        loop {
-            let n = artifact.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            digest.update(&buf[..n]);
-        }
         let signer = m.signer_key_id().to_owned();
         let root = self.roots.get(&signer).ok_or(Denied)?;
         if (m.abi_version().major, m.abi_version().minor)
             != (CAPABILITY_ABI_MAJOR, CAPABILITY_ABI_MINOR)
-            || m.binary_sha256().as_bytes() != &digest.finalize()
         {
             return Err(Denied);
         }
@@ -231,6 +236,20 @@ impl CapabilityHost {
         if matches!(m.pack_id().as_str(), "cap-browser" | "cap-actuation-ros")
             && m.risk_class() != CapabilityRiskClass::SideEffecting
         {
+            return Err(Denied);
+        }
+        const LIMIT: u64 = 256 * 1024 * 1024;
+        let mut artifact = artifact.take(LIMIT + 1);
+        let mut digest = neuronedge_os_crypto_fips::FipsStreamingHasher::new();
+        let mut buf = [0; 8192];
+        loop {
+            let n = artifact.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            digest.update(&buf[..n]);
+        }
+        if artifact.limit() == 0 || m.binary_sha256().as_bytes() != &digest.finalize() {
             return Err(Denied);
         }
         let summary = CapabilityPackSummary {
@@ -312,7 +331,7 @@ impl CapabilityHost {
                     .all(|c| c.is_ascii_alphanumeric() || b"._-:".contains(&c))
         };
         let pack_id = if safe(id) { id } else { "invalid" };
-        let credential_id = credential.filter(|s| safe(s) && self.keys.contains_key(*s));
+        let credential_id = credential.filter(|s| outcome == "enabled" && safe(s));
         tracing::info!(
             method,
             caller_uid = uid,
@@ -354,17 +373,16 @@ impl CapabilityHost {
     }
     /// Revoke enablement without clearing hardware counter floors.
     pub fn disable(&self, id: &str) -> Result<CapabilityPackSummary, DaemonError> {
-        self.disable_as(id, rustix::process::geteuid().as_raw(), true)
+        self.disable_as(id, rustix::process::geteuid().as_raw())
     }
     pub(crate) fn disable_as(
         &self,
         id: &str,
         uid: u32,
-        authorized: bool,
     ) -> Result<CapabilityPackSummary, DaemonError> {
         let mut state = self.state.lock().map_err(|_| Denied)?;
         let id = registry_id(id);
-        if !authorized || !state.packs.contains_key(id) {
+        if !state.packs.contains_key(id) {
             self.audit("capability_disable", uid, id, None, "denied")?;
             return Err(Denied);
         }
@@ -390,22 +408,17 @@ impl CapabilityHost {
         id: &str,
         proof: Option<&HardwareKeySubmission>,
     ) -> Result<CapabilityPackSummary, DaemonError> {
-        self.enable_as(id, proof, rustix::process::geteuid().as_raw(), true)
+        self.enable_as(id, proof, rustix::process::geteuid().as_raw())
     }
     pub(crate) fn enable_as(
         &self,
         id: &str,
         proof: Option<&HardwareKeySubmission>,
         uid: u32,
-        authorized: bool,
     ) -> Result<CapabilityPackSummary, DaemonError> {
         let mut state = self.state.lock().map_err(|_| Denied)?;
         let id = registry_id(id);
-        let result = if authorized {
-            self.check_enable(&mut state, id, proof)
-        } else {
-            Err(Denied)
-        };
+        let result = self.check_enable(&mut state, id, proof);
         // Keep this lock until the audit is durable. An audit failure cannot publish enablement.
         self.audit(
             "capability_enable",
@@ -435,6 +448,9 @@ impl CapabilityHost {
             ..
         } = state;
         let (pack, summary) = packs.get_mut(id).ok_or(Denied)?;
+        if !(summary.entitled && summary.console_enabled && summary.local_allowed) {
+            return Err(Denied);
+        }
         let m = pack.manifest();
         if m.risk_class() == CapabilityRiskClass::SideEffecting || proof.is_some() {
             let s = proof.ok_or(Denied)?;
@@ -443,6 +459,9 @@ impl CapabilityHost {
                 return Err(Denied);
             }
             let key = self.keys.get(&s.credential_id).ok_or(Denied)?;
+            if !key.allowed_roles.contains(&Role::RuntimeAdministrator) {
+                return Err(Denied);
+            }
             let encoded = match key.algorithm {
                 HardwareKeyAlgorithm::Ed25519 => [&[1][..], &key.public_key].concat(),
                 HardwareKeyAlgorithm::Es256 => key.public_key.clone(),
@@ -484,16 +503,6 @@ impl CapabilityHost {
             file.sync_all()?;
             fs::rename(tmp, &self.counters)?;
             fs::File::open(parent)?.sync_all()?;
-            if !key
-                .allowed_roles
-                .iter()
-                .any(|r| matches!(r, Role::RuntimeAdministrator | Role::Approver))
-            {
-                return Err(Denied);
-            }
-        }
-        if !(summary.entitled && summary.console_enabled && summary.local_allowed) {
-            return Err(Denied);
         }
         Ok(())
     }

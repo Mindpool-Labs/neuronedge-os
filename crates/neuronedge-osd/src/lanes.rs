@@ -176,6 +176,10 @@ impl DaemonLaneBAuthority<'_> {
         if let Some(b) = &mut browser {
             b.bind_gate(Arc::new(self.daemon.capability_host().live_gate()));
         }
+        let _admission = self
+            .daemon
+            .admit_lane_b(request.tenant, request.session)
+            .map_err(|_| LaneError::Denied)?;
         let result = self.daemon.lane_b.as_ref().ok_or(LaneError::Denied)?.run(
             request,
             driver,

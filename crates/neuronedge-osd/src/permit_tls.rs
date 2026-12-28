@@ -25,6 +25,7 @@ mod lane_workflow;
 mod socket;
 mod tests;
 pub use adapter::EgressActionAdapter;
+pub use config::open_trust_anchor;
 pub use capability::CapabilityHost;
 pub use daemon::{DaemonError, NeuronEdgeOsDaemon, NeuronEdgeOsDaemonConfig};
 pub use socket::UnixSocketServer;

@@ -390,6 +390,14 @@ fn verify_with(fips: FipsStatus, p: &ReceiptExportPayload, trust: Trust<'_>) -> 
                 .into(),
         );
     }
+    if p.entries.len() as u64 != p.total_entries {
+        return VerifyReport::new(
+            fips,
+            trust,
+            Outcome::Tampered,
+            Some("receipt count does not match total_entries".into()),
+        );
+    }
     let mut b = match decode(p) {
         Ok(b) => b,
         Err(why) => return invalid(why),
@@ -528,7 +536,7 @@ fn verify_with(fips: FipsStatus, p: &ReceiptExportPayload, trust: Trust<'_>) -> 
 
 /// Load a trust anchor file.
 pub fn read_trust_anchor(path: &Path) -> Result<TrustAnchorFile, input::InputError> {
-    input::read_json(path, MAX_TRUST_ANCHOR_BYTES)
+    input::read_anchor_json(path, MAX_TRUST_ANCHOR_BYTES)
 }
 
 /// Load and verify a bundle file. An unreadable or malformed bundle is `Invalid`.

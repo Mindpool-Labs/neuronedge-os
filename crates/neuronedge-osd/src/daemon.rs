@@ -13,7 +13,12 @@ use neuronedge_os_egress::{
 use neuronedge_os_sandbox::{
     self as sandbox, ConfinementPolicy, ConfinementReport, PlatformPosture,
 };
-use std::{fmt, sync::Arc};
+use neuronedge_os_types::{SessionId, TenantId};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    sync::{Arc, Mutex},
+};
 use task_runtime_core::{
     ed25519::import_seed, ids::Id, instant::Instant, records::approval::ApprovalMember, roles::Role,
 };
@@ -57,7 +62,10 @@ impl From<DaemonError> for DaemonResponse {
                 _ => "request_denied",
             }
             .into(),
-            message: e.to_string(),
+            message: match e {
+                DaemonError::ToolDisabled | DaemonError::OutcomeUnknownAfterSend => e.to_string(),
+                _ => Denied.to_string(),
+            },
         }
     }
 }
@@ -145,6 +153,68 @@ impl NeuronEdgeOsDaemonConfig {
         });
     }
 }
+type SessionKey = (TenantId, SessionId);
+struct Owner {
+    uid: u32,
+    in_flight: usize,
+}
+struct Tombstone {
+    owner: Option<u32>,
+    admin: bool,
+}
+#[derive(Default)]
+struct Sessions {
+    owners: BTreeMap<SessionKey, Owner>,
+    // Keep the former UID for a subsequent explicit local wipe.
+    revoked: BTreeMap<SessionKey, Tombstone>,
+}
+
+impl Sessions {
+    // Only an authorization failure may skip cleanup. A full quota still
+    // requires both lanes and the vault to cancel existing work.
+    fn revoke(&mut self, key: SessionKey, uid: u32, admin: bool) -> Result<bool, DaemonError> {
+        let owner = self.owners.get(&key).map(|o| o.uid);
+        if !admin && owner != Some(uid) {
+            return Err(Denied);
+        }
+        if self.revoked.contains_key(&key) {
+            return Ok(true);
+        }
+        let (limit, global) = if admin { (4096, 65536) } else { (128, 32768) };
+        let budget = self
+            .revoked
+            .iter()
+            .filter(|(_, entry)| entry.admin == admin);
+        if budget.clone().count() >= global
+            || budget.filter(|((tenant, _), _)| tenant == &key.0).count() >= limit
+        {
+            return Ok(false);
+        }
+        self.owners.remove(&key);
+        self.revoked.insert(key, Tombstone { owner, admin });
+        Ok(true)
+    }
+}
+
+// Pin ownership across I/O. The lane and local KV slot enforce concurrency.
+pub(crate) struct Admission<'a> {
+    daemon: &'a NeuronEdgeOsDaemon,
+    key: SessionKey,
+}
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.daemon.sessions.lock() {
+            // Revocation may already have removed this owner.
+            if let Some(owner) = state.owners.get_mut(&self.key) {
+                owner.in_flight -= 1;
+                if !self.daemon.keep_owner(&self.key, owner) {
+                    state.owners.remove(&self.key);
+                }
+            }
+        }
+    }
+}
+
 /// Running authority. Each request uses the current role map.
 pub struct NeuronEdgeOsDaemon {
     /// Trusted Wasm supervisor. Disabled by default.
@@ -163,6 +233,7 @@ pub struct NeuronEdgeOsDaemon {
     broker: Arc<EgressBroker>,
     vault: Arc<SecretVault>,
     host: CapabilityHost,
+    sessions: Mutex<Sessions>,
     pub(crate) sink: Arc<FileExternalCheckpointSink>,
     pub(crate) writer: (String, [u8; 32]),
     pub(crate) checkpoint: (String, [u8; 32]),
@@ -422,6 +493,7 @@ impl NeuronEdgeOsDaemon {
             fips,
             vault,
             host,
+            sessions: Mutex::default(),
             sink,
             writer,
             checkpoint,
@@ -498,6 +570,15 @@ impl NeuronEdgeOsDaemon {
         meta: SecretBindingMeta,
         secret: Option<SecretBytes>,
     ) -> Result<neuronedge_os_types::SecretRef, DaemonError> {
+        // Serialize issuance with publication of the tombstone. Revocation
+        // then removes every placeholder issued before that point.
+        let sessions = self.sessions.lock().map_err(|_| Denied)?;
+        if sessions
+            .revoked
+            .contains_key(&(meta.tenant_id.clone(), meta.session_id.clone()))
+        {
+            return Err(Denied);
+        }
         match secret {
             Some(secret) => self.vault.issue_live_placeholder(
                 self.verified_report()?,
@@ -509,9 +590,98 @@ impl NeuronEdgeOsDaemon {
         }
         .map_err(|_| Denied)
     }
+    fn keep_owner(&self, key: &SessionKey, owner: &Owner) -> bool {
+        owner.in_flight != 0
+            || self
+                .inference_router
+                .as_ref()
+                .and_then(|r| r.local.as_ref())
+                .is_some_and(|l| l.has_session(&key.0, owner.uid, &key.1))
+    }
+
+    fn session_state(&self) -> Result<std::sync::MutexGuard<'_, Sessions>, DaemonError> {
+        let mut state = self.sessions.lock().map_err(|_| Denied)?;
+        // Local cache entries can expire between requests.
+        state
+            .owners
+            .retain(|key, owner| self.keep_owner(key, owner));
+        Ok(state)
+    }
+
+    // Lane B is launched by the embedded supervisor, without an IPC caller.
+    // Reserve its service UID only for the lifetime of this synchronous run.
+    pub(crate) fn admit_lane_b(
+        &self,
+        tenant: &TenantId,
+        session: &SessionId,
+    ) -> Result<Admission<'_>, DaemonError> {
+        self.try_admit(
+            &(tenant.clone(), session.clone()),
+            rustix::process::geteuid().as_raw(),
+        )?
+        .ok_or(Denied)
+    }
+
+    async fn admit(&self, key: SessionKey, uid: u32) -> Result<Admission<'_>, DaemonError> {
+        if let Some(admission) = self.try_admit(&key, uid)? {
+            return Ok(admission);
+        }
+        // The engine normally expires idle entries on a cache miss. At the
+        // ownership limit that miss cannot reach the engine until we reclaim space.
+        let local = self
+            .inference_router
+            .as_ref()
+            .and_then(|r| r.local.clone())
+            .ok_or(Denied)?;
+        tokio::task::spawn_blocking(move || local.retire_idle())
+            .await
+            .map_err(|_| Denied)??;
+        self.try_admit(&key, uid)?.ok_or(Denied)
+    }
+
+    fn try_admit(&self, key: &SessionKey, uid: u32) -> Result<Option<Admission<'_>>, DaemonError> {
+        let mut sessions = self.session_state()?;
+        if sessions.revoked.contains_key(key) {
+            return Err(Denied);
+        }
+        if let Some(owner) = sessions.owners.get_mut(key) {
+            if owner.uid != uid {
+                return Err(Denied);
+            }
+            owner.in_flight += 1;
+        } else {
+            if sessions.owners.len() >= 4096
+                || sessions.owners.values().filter(|v| v.uid == uid).count() >= 128
+            {
+                return Ok(None);
+            }
+            sessions
+                .owners
+                .insert(key.clone(), Owner { uid, in_flight: 1 });
+        }
+        Ok(Some(Admission {
+            daemon: self,
+            key: key.clone(),
+        }))
+    }
+
     /// Handle a request for a kernel-identified peer.
     pub async fn handle_request(&self, caller_uid: u32, req: DaemonRequest) -> DaemonResponse {
-        match self.dispatch(Principal { uid: caller_uid }, req).await {
+        let method = req.method();
+        let result = self.dispatch(Principal { uid: caller_uid }, req).await;
+        if result.is_ok() {
+            tracing::info!(caller_uid, method, outcome = "ok", "IPC decision");
+        } else if matches!(result, Err(DaemonError::OutcomeUnknownAfterSend)) {
+            tracing::warn!(
+                caller_uid,
+                method,
+                outcome = "unknown_after_send",
+                "IPC decision"
+            );
+        } else {
+            tracing::warn!(caller_uid, method, outcome = "denied", "IPC decision");
+        }
+        match result {
             Ok(payload) => DaemonResponse::Ok { payload },
             Err(e) => e.into(),
         }
@@ -522,40 +692,55 @@ impl NeuronEdgeOsDaemon {
         req: DaemonRequest,
     ) -> Result<ResponsePayload, DaemonError> {
         use DaemonRequest::*;
+        let peer = self.runtime.peer(&p).await?;
+        if peer.roles.is_empty() {
+            return Err(Denied);
+        }
+        let admin = peer.roles.contains(&Role::RuntimeAdministrator);
         match &req {
-            ModelStatus
-            | Infer { .. }
-            | WipeSession { .. }
-            | RunWasmTool { .. }
-            | RevokeLaneSession { .. } => {
-                let peer = self.runtime.peer(&p).await?;
-                if peer.roles.is_empty() {
-                    return Err(Denied);
-                }
-                if let Infer { tenant_id, .. }
-                | WipeSession { tenant_id, .. }
-                | RunWasmTool { tenant_id, .. }
-                | RevokeLaneSession { tenant_id, .. } = &req
+            Status {} | CapabilityList {} | ExportReceipts { .. }
+                if !admin && !peer.roles.contains(&Role::AuditConsumer) =>
+            {
+                return Err(Denied)
+            }
+            CapabilityChallenge { .. } | CapabilityEnable { .. } | CapabilityDisable { .. }
+                if !admin =>
+            {
+                return Err(Denied)
+            }
+            Infer { tenant_id, .. }
+            | WipeSession { tenant_id, .. }
+            | RunWasmTool { tenant_id, .. }
+            | RevokeLaneSession { tenant_id, .. } => {
+                let org = Id::parse(tenant_id.as_str()).map_err(|_| Denied)?;
+                if !peer.org_ids.contains(&org)
+                    || !(admin || peer.roles.contains(&Role::HarnessBridge))
                 {
-                    let org = Id::parse(tenant_id.as_str()).map_err(|_| Denied)?;
-                    if !peer.org_ids.contains(&org)
-                        || !peer
-                            .roles
-                            .iter()
-                            .any(|r| matches!(r, Role::RuntimeAdministrator | Role::HarnessBridge))
-                    {
-                        return Err(Denied);
-                    }
+                    return Err(Denied);
                 }
             }
             _ => {}
         }
         match req {
-            RunWasmTool { .. } => self.run_wasm(req).await,
+            RunWasmTool {
+                ref tenant_id,
+                ref session_id,
+                ..
+            } => {
+                let _admission = self
+                    .admit((tenant_id.clone(), session_id.clone()), p.uid)
+                    .await?;
+                self.run_wasm(req).await
+            }
             RevokeLaneSession {
                 tenant_id,
                 session_id,
             } => {
+                let stored = self.session_state()?.revoke(
+                    (tenant_id.clone(), session_id.clone()),
+                    p.uid,
+                    admin,
+                )?;
                 let a = async {
                     if let Some(lane) = &self.lane_a {
                         lane.revoke_session(&tenant_id, &session_id).await;
@@ -572,12 +757,15 @@ impl NeuronEdgeOsDaemon {
                 };
                 self.vault.revoke_session(&tenant_id, &session_id);
                 tokio::join!(a, b).1?;
+                if !stored {
+                    return Err(Denied);
+                }
                 Ok(ResponsePayload::LaneSessionRevoked {
                     tenant_id,
                     session_id,
                 })
             }
-            ModelStatus => Ok(ResponsePayload::ModelStatus(
+            ModelStatus {} => Ok(ResponsePayload::ModelStatus(
                 self.inference_router
                     .as_ref()
                     .and_then(|r| r.local.as_ref())
@@ -593,37 +781,70 @@ impl NeuronEdgeOsDaemon {
                 close_session,
             } => {
                 let router = self.inference_router.as_ref().ok_or(Denied)?;
-                Ok(ResponsePayload::Infer(
-                    router
-                        .infer(
-                            &tenant_id,
-                            p.uid,
-                            &session_id,
-                            data_class,
-                            prompt.as_ref(),
-                            max_new_tokens,
-                            close_session,
-                        )
-                        .await?,
-                ))
+                let admission = self
+                    .admit((tenant_id.clone(), session_id.clone()), p.uid)
+                    .await?;
+                let result = router
+                    .infer(
+                        &tenant_id,
+                        p.uid,
+                        &session_id,
+                        data_class,
+                        prompt.as_ref(),
+                        max_new_tokens,
+                        close_session,
+                    )
+                    .await?;
+                if self
+                    .sessions
+                    .lock()
+                    .map_err(|_| Denied)?
+                    .revoked
+                    .contains_key(&admission.key)
+                {
+                    return Err(Denied);
+                }
+                Ok(ResponsePayload::Infer(result))
             }
             WipeSession {
                 tenant_id,
                 session_id,
-            } => Ok(ResponsePayload::SessionWiped {
-                wiped: if let Some(local) =
+            } => {
+                let key = (tenant_id.clone(), session_id.clone());
+                let _admission = {
+                    let mut sessions = self.session_state()?;
+                    if let Some(owner) = sessions.owners.get_mut(&key) {
+                        if !admin && owner.uid != p.uid {
+                            return Err(Denied);
+                        }
+                        owner.in_flight += 1;
+                        Some(Admission { daemon: self, key })
+                    } else {
+                        if !admin && sessions.revoked.get(&key).and_then(|r| r.owner) != Some(p.uid)
+                        {
+                            return Err(Denied);
+                        }
+                        None
+                    }
+                };
+                let wiped = if let Some(local) =
                     self.inference_router.as_ref().and_then(|r| r.local.clone())
                 {
                     tokio::task::spawn_blocking(move || {
-                        local.wipe_session(&tenant_id, p.uid, &session_id)
+                        if admin {
+                            local.wipe_for_admin(&tenant_id, &session_id)
+                        } else {
+                            local.wipe_session(&tenant_id, p.uid, &session_id)
+                        }
                     })
                     .await
                     .map_err(|_| Denied)?
                 } else {
                     false
-                },
-            }),
-            Status => {
+                };
+                Ok(ResponsePayload::SessionWiped { wiped })
+            }
+            Status {} => {
                 let (ledger_id, database_epoch) = self.runtime.hardware_identity()?;
                 let r = self.verified_report()?;
                 Ok(ResponsePayload::Status(StatusPayload {
@@ -669,7 +890,6 @@ impl NeuronEdgeOsDaemon {
                 grant_id,
                 grant_version,
             } => {
-                let peer = self.runtime.peer(&p).await?;
                 let org = Id::parse(&org_id).map_err(|_| Denied)?;
                 if !peer.org_ids.contains(&org)
                     || !peer.roles.iter().any(|r| {
@@ -742,26 +962,15 @@ impl NeuronEdgeOsDaemon {
                     approved_at: member.approved_at.to_string(),
                 }))
             }
-            ExportReceipts { after_seq, limit } => {
-                let peer = self.runtime.peer(&p).await?;
-                if !peer
-                    .roles
-                    .iter()
-                    .any(|r| matches!(r, Role::RuntimeAdministrator | Role::AuditConsumer))
-                {
-                    return Err(Denied);
-                }
-                Ok(ResponsePayload::ReceiptExport(
-                    self.export(after_seq, limit, &peer.org_ids).await?,
-                ))
-            }
-            CapabilityList => Ok(ResponsePayload::Capabilities {
+            ExportReceipts { after_seq, limit } => Ok(ResponsePayload::ReceiptExport(
+                self.export(after_seq, limit, &peer.org_ids).await?,
+            )),
+            CapabilityList {} => Ok(ResponsePayload::Capabilities {
                 abi_major: CAPABILITY_ABI_MAJOR,
                 abi_minor: CAPABILITY_ABI_MINOR,
                 packs: self.host.list()?,
             }),
             CapabilityChallenge { pack_id } => {
-                self.admin(&p).await?;
                 let (bytes, expires_at_ms) = self.host.challenge(&pack_id)?;
                 Ok(ResponsePayload::CapabilityChallenge {
                     challenge: task_runtime_core::base64::url_encode(&bytes),
@@ -771,39 +980,63 @@ impl NeuronEdgeOsDaemon {
             CapabilityEnable {
                 pack_id,
                 hardware_assertion,
-            } => {
-                let authorized = self.admin(&p).await.is_ok();
-                Ok(ResponsePayload::CapabilityUpdated(self.host.enable_as(
-                    &pack_id,
-                    hardware_assertion.as_ref(),
-                    p.uid,
-                    authorized,
-                )?))
-            }
+            } => Ok(ResponsePayload::CapabilityUpdated(self.host.enable_as(
+                &pack_id,
+                hardware_assertion.as_ref(),
+                p.uid,
+            )?)),
             CapabilityDisable { pack_id } => {
-                let authorized = self.admin(&p).await.is_ok();
-                let summary = self.host.disable_as(&pack_id, p.uid, authorized)?;
-                if matches!(pack_id.as_str(), "cap-browser" | "cap_browser") {
+                self.disable_capability(&pack_id, p.uid, async {
                     if let Some(lane) = &self.lane_b {
                         lane.registry.disable_browser().await.map_err(|_| Denied)?;
                     }
-                }
-                Ok(ResponsePayload::CapabilityUpdated(summary))
+                    Ok(())
+                })
+                .await
             }
             LaunchUntrustedTool { .. } => Err(DaemonError::ToolDisabled),
         }
     }
-    async fn admin(&self, p: &Principal) -> Result<(), DaemonError> {
-        if self
-            .runtime
-            .peer(p)
-            .await?
-            .roles
-            .contains(&Role::RuntimeAdministrator)
-        {
-            Ok(())
-        } else {
-            Err(Denied)
+
+    pub(crate) async fn disable_capability(
+        &self,
+        id: &str,
+        uid: u32,
+        drain: impl std::future::Future<Output = Result<(), DaemonError>>,
+    ) -> Result<ResponsePayload, DaemonError> {
+        let summary = self.host.disable_as(id, uid);
+        // The host clears enablement before auditing. Never short-circuit the drain.
+        if matches!(id, "cap-browser" | "cap_browser") {
+            drain.await?;
         }
+        Ok(ResponsePayload::CapabilityUpdated(summary?))
     }
+}
+
+#[test]
+fn harness_quota_preserves_administrator_tombstones() -> Result<(), DaemonError> {
+    let tenant = TenantId::parse("org_00000000000000000000000000000001").map_err(|_| Denied)?;
+    let key = |i| {
+        SessionId::parse(&format!("sess_{i:032x}"))
+            .map(|id| (tenant.clone(), id))
+            .map_err(|_| Denied)
+    };
+    let mut sessions = Sessions::default();
+    assert!(sessions.revoke(key(1)?, 11, true)?);
+    for i in 2..=130 {
+        sessions.owners.insert(
+            key(i)?,
+            Owner {
+                uid: 12,
+                in_flight: 1,
+            },
+        );
+        let result = sessions.revoke(key(i)?, 12, false);
+        assert_eq!(result?, i <= 129);
+    }
+    assert!(sessions.revoked.contains_key(&key(1)?));
+    assert!(sessions.owners.contains_key(&key(130)?));
+    assert!(sessions.revoke(key(130)?, 11, true)?);
+    assert!(sessions.revoked.contains_key(&key(130)?));
+    Ok(())
 }

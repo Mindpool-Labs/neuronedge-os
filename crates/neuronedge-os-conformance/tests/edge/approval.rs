@@ -47,7 +47,7 @@ pub fn registry(root: &Path) -> CapabilityHost {
         owner_subject: "local:operator-4".into(),
         algorithm: HardwareKeyAlgorithm::Ed25519,
         public_key: public(9).to_vec(),
-        allowed_roles: [Role::Approver].into(),
+        allowed_roles: [Role::RuntimeAdministrator].into(),
     };
     let strict = NeuronEdgeOsStrictConfig::new(
         "runtime.example".into(),

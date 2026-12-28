@@ -345,7 +345,7 @@ fn gate2_kv_cache_zeroization_and_session_isolation() {
         matches!(send(infer(t.clone())),DaemonResponse::Ok{payload:ResponsePayload::Infer(r)} if r.output_text==first.output_text)
     );
     assert!(
-        matches!(send(DaemonRequest::ModelStatus),DaemonResponse::Ok{payload:ResponsePayload::ModelStatus(m)} if m.loaded&&m.pinned&&m.active_sessions==1)
+        matches!(send(DaemonRequest::ModelStatus {}),DaemonResponse::Ok{payload:ResponsePayload::ModelStatus(m)} if m.loaded&&m.pinned&&m.active_sessions==1)
     );
     let wipe = DaemonRequest::WipeSession {
         tenant_id: t.clone(),
@@ -362,7 +362,7 @@ fn gate2_kv_cache_zeroization_and_session_isolation() {
         "[[entries]]\nuid=4000000000\nroles=[\"runtime_administrator\"]\n",
     )
     .unwrap();
-    for req in [DaemonRequest::ModelStatus, wipe, infer(t)] {
+    for req in [DaemonRequest::ModelStatus {}, wipe, infer(t)] {
         assert!(matches!(send(req), DaemonResponse::Err { .. }));
     }
     drop(child.stdin.take());

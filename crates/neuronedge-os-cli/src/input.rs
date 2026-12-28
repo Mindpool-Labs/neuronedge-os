@@ -76,6 +76,10 @@ pub fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, InputError> {
             Some(flags::ELOOP) => InputError::Symlink,
             _ => InputError::Io(e),
         })?;
+    read_file(file, limit)
+}
+
+fn read_file(file: std::fs::File, limit: u64) -> Result<Vec<u8>, InputError> {
     if !file.metadata()?.file_type().is_file() {
         return Err(InputError::NotRegular);
     }
@@ -92,8 +96,20 @@ pub fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, InputError> {
 
 /// Read and decode a bounded JSON file.
 pub fn read_json<T: DeserializeOwned>(path: &Path, limit: u64) -> Result<T, InputError> {
+    decode(&read_bounded(path, limit)?)
+}
+
+pub(crate) fn read_anchor_json<T: DeserializeOwned>(
+    path: &Path,
+    limit: u64,
+) -> Result<T, InputError> {
+    let file = neuronedge_osd::open_trust_anchor(path)?;
+    decode(&read_file(file, limit)?)
+}
+
+fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, InputError> {
     // serde_json messages can quote input values, so report only the position.
-    serde_json::from_slice(&read_bounded(path, limit)?).map_err(|e| InputError::Json {
+    serde_json::from_slice(bytes).map_err(|e| InputError::Json {
         line: e.line(),
         column: e.column(),
     })

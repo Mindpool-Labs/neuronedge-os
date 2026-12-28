@@ -626,3 +626,54 @@ pub(crate) fn state_directory(path: &Path) -> Result<PathBuf, DaemonError> {
     }
     Ok(root)
 }
+
+/// Open a single-link trust anchor relative to verified directory descriptors.
+/// A sticky shared directory may contain a protected directory, never the anchor itself.
+pub fn open_trust_anchor(path: &Path) -> std::io::Result<fs::File> {
+    use rustix::fs::{open, openat, Mode, OFlags};
+    use std::path::Component;
+    let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    let path = std::path::absolute(path)?;
+    // These system aliases are fixed by macOS. Never resolve a caller-supplied link.
+    #[cfg(target_os = "macos")]
+    let path = if path.starts_with("/var") || path.starts_with("/tmp") {
+        Path::new("/private").join(path.strip_prefix("/").map_err(|_| denied())?)
+    } else {
+        path
+    };
+    let uid = rustix::process::geteuid().as_raw();
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let mut dir = fs::File::from(open("/", flags | OFlags::DIRECTORY, Mode::empty())?);
+    let mut parts = path.components().skip(1).peekable();
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else {
+            return Err(denied());
+        };
+        let last = parts.peek().is_none();
+        let file = fs::File::from(openat(
+            &dir,
+            name,
+            if last {
+                flags
+            } else {
+                flags | OFlags::DIRECTORY
+            },
+            Mode::empty(),
+        )?);
+        let m = file.metadata()?;
+        if m.uid() != 0 && m.uid() != uid {
+            return Err(denied());
+        }
+        if last {
+            if !m.is_file() || m.nlink() != 1 || m.mode() & 0o022 != 0 {
+                return Err(denied());
+            }
+            return Ok(file);
+        }
+        if m.mode() & 0o022 != 0 && (m.mode() & 0o1000 == 0 || parts.clone().count() == 1) {
+            return Err(denied());
+        }
+        dir = file;
+    }
+    Err(denied())
+}

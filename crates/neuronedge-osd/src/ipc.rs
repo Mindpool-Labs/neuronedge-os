@@ -45,7 +45,7 @@ impl std::fmt::Debug for RedactedText {
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DaemonRequest {
     /// Query the configured model.
-    ModelStatus,
+    ModelStatus {},
     /// Generate text under the caller's custody policy.
     Infer {
         /// Authenticated organization.
@@ -70,7 +70,7 @@ pub enum DaemonRequest {
         session_id: SessionId,
     },
     /// Query runtime posture, FIPS status, confinement status, and ledger identity.
-    Status,
+    Status {},
     /// Inspect an authority grant and its current budget ledger usage.
     GrantInspect {
         /// Organization identifier.
@@ -103,7 +103,7 @@ pub enum DaemonRequest {
         limit: Option<u32>,
     },
     /// List registered Capability Packs and their current enablement state.
-    CapabilityList,
+    CapabilityList {},
     /// Request a fresh hardware assertion challenge.
     CapabilityChallenge {
         /// Registered pack identifier.
@@ -160,59 +160,30 @@ pub enum DaemonRequest {
     },
 }
 
+impl DaemonRequest {
+    pub(crate) fn method(&self) -> &'static str {
+        match self {
+            Self::ModelStatus { .. } => "ModelStatus",
+            Self::Infer { .. } => "Infer",
+            Self::WipeSession { .. } => "WipeSession",
+            Self::Status { .. } => "Status",
+            Self::GrantInspect { .. } => "GrantInspect",
+            Self::Approve { .. } => "Approve",
+            Self::ExportReceipts { .. } => "ExportReceipts",
+            Self::CapabilityList { .. } => "CapabilityList",
+            Self::CapabilityChallenge { .. } => "CapabilityChallenge",
+            Self::CapabilityEnable { .. } => "CapabilityEnable",
+            Self::CapabilityDisable { .. } => "CapabilityDisable",
+            Self::RunWasmTool { .. } => "RunWasmTool",
+            Self::RevokeLaneSession { .. } => "RevokeLaneSession",
+            Self::LaunchUntrustedTool { .. } => "LaunchUntrustedTool",
+        }
+    }
+}
+
 impl std::fmt::Debug for DaemonRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::RunWasmTool { .. } => f.write_str("DaemonRequest::RunWasmTool"),
-            Self::RevokeLaneSession { .. } => f.write_str("DaemonRequest::RevokeLaneSession"),
-            Self::ModelStatus => f.write_str("DaemonRequest::ModelStatus"),
-            Self::Infer { .. } => f.write_str("DaemonRequest::Infer([redacted])"),
-            Self::WipeSession { .. } => f.write_str("DaemonRequest::WipeSession"),
-            Self::Status => f.write_str("DaemonRequest::Status"),
-            Self::GrantInspect {
-                org_id,
-                grant_id,
-                grant_version,
-            } => f
-                .debug_struct("DaemonRequest::GrantInspect")
-                .field("org_id", org_id)
-                .field("grant_id", grant_id)
-                .field("grant_version", grant_version)
-                .finish(),
-            Self::Approve {
-                approval_id,
-                expires_at,
-                hardware_assertion,
-                ..
-            } => f
-                .debug_struct("DaemonRequest::Approve")
-                .field("approval_id", approval_id)
-                .field("expires_at", expires_at)
-                .field("credential_id", &hardware_assertion.credential_id)
-                .finish_non_exhaustive(),
-            Self::ExportReceipts { .. } => f.write_str("DaemonRequest::ExportReceipts"),
-            Self::CapabilityList => f.write_str("DaemonRequest::CapabilityList"),
-            Self::CapabilityChallenge { .. } => f.write_str("DaemonRequest::CapabilityChallenge"),
-            Self::CapabilityEnable {
-                pack_id,
-                hardware_assertion,
-            } => f
-                .debug_struct("DaemonRequest::CapabilityEnable")
-                .field("pack_id", pack_id)
-                .field(
-                    "credential_id",
-                    &hardware_assertion.as_ref().map(|a| &a.credential_id),
-                )
-                .finish(),
-            Self::CapabilityDisable { pack_id } => f
-                .debug_struct("DaemonRequest::CapabilityDisable")
-                .field("pack_id", pack_id)
-                .finish(),
-            Self::LaunchUntrustedTool { command, .. } => f
-                .debug_struct("DaemonRequest::LaunchUntrustedTool")
-                .field("command", command)
-                .finish_non_exhaustive(),
-        }
+        write!(f, "DaemonRequest::{}([redacted])", self.method())
     }
 }
 
@@ -406,10 +377,8 @@ pub struct ApprovedPayload {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReceiptExportPayload {
     /// Further entries follow the last sequence in this page.
-    #[serde(default)]
     pub has_more: bool,
     /// Entry count in the current epoch at read time.
-    #[serde(default)]
     pub total_entries: u64,
     /// Schema version string (`"neuronedge-os-receipt-export/v1"`).
     pub schema_version: String,

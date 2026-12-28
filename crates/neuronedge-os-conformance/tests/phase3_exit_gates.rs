@@ -304,6 +304,20 @@ async fn gate1_signed_worker_and_tenant_revocation() {
         (0, "aGk=", 2)
     );
     assert!(r.fuel_consumed > 0);
+    // Completed tools must not exhaust the UID's 128 live session slots.
+    for i in 2..=141 {
+        let mut tool = good.clone();
+        let DaemonRequest::RunWasmTool { session_id, .. } = &mut tool else {
+            unreachable!()
+        };
+        *session_id = SessionId::parse(&format!("sess_{i:032x}")).unwrap();
+        assert!(
+            matches!(request(&socket, tool).await, DaemonResponse::Ok {
+            payload: ResponsePayload::WasmToolResult(result)
+        } if result.exit_code == 0),
+            "session {i}"
+        );
+    }
     for mode in ["unsigned", "unknown", "tenant", "relative", "nul"] {
         let mut bad = good.clone();
         if let DaemonRequest::RunWasmTool {
@@ -369,7 +383,7 @@ async fn gate6_native_launch_remains_disabled() {
     let _daemon = start(&dir.path().canonicalize().unwrap(), runtime_worker(), &key);
     let socket = dir.path().join("ipc");
     assert!(matches!(
-        request(&socket, DaemonRequest::Status).await,
+        request(&socket, DaemonRequest::Status {}).await,
         DaemonResponse::Ok {
             payload: ResponsePayload::Status(StatusPayload {
                 lane_a_available: true,

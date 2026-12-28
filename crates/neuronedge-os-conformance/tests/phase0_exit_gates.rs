@@ -173,7 +173,7 @@ fn config(root: &Path, approver: &Key, pack: Option<CapabilityPackManifest>) {
     "expected_uid":uid(root),"expected_gid":fs::metadata(root.join("writer")).unwrap().gid(),"read_only_paths":read_paths,"read_write_paths":[root],
     "rp_id":"runtime.example","expected_origin":"https://runtime.example","pack_roots":{"customer":hex::encode(public(7))},
     "hardware_keys":[{"credential_id":"issue","owner_subject":"local:issuer","algorithm":"ed25519","public_key_hex":hex::encode(public(8)),"allowed_roles":["issuer"]},
-    {"credential_id":"approve","owner_subject":"local:operator-4","algorithm":alg,"public_key_hex":hex::encode(key.public_key),"allowed_roles":["approver"]}],
+    {"credential_id":"approve","owner_subject":"local:operator-4","algorithm":alg,"public_key_hex":hex::encode(key.public_key),"allowed_roles":["approver","runtime_administrator"]}],
     "approval_scopes":{uid(root).to_string():{"methods":["merge"],"targets":["https://changes.example.com/group/project/42"]}}
     });
     private(
@@ -334,7 +334,7 @@ async fn gate5_side_effecting_pack() {
     );
     let DaemonResponse::Ok {
         payload: ResponsePayload::Status(status),
-    } = ipc(d.clone(), root, DaemonRequest::Status).await
+    } = ipc(d.clone(), root, DaemonRequest::Status {}).await
     else {
         unreachable!()
     };
@@ -388,9 +388,17 @@ async fn gate5_side_effecting_pack() {
 async fn gate8_public_status() {
     let dir = tempfile::tempdir().unwrap();
     let d = daemon(dir.path(), &Key::Ed(9));
+    private(
+        &dir.path().join("role-map.toml"),
+        format!(
+            "[[entries]]\nuid={}\nroles=[\"audit_consumer\"]\n",
+            uid(dir.path())
+        )
+        .as_bytes(),
+    );
     let DaemonResponse::Ok {
         payload: ResponsePayload::Status(s),
-    } = ipc(d, dir.path(), DaemonRequest::Status).await
+    } = ipc(d, dir.path(), DaemonRequest::Status {}).await
     else {
         unreachable!()
     };
@@ -434,6 +442,14 @@ async fn gate6_confinement() {
         );
     }
     let d = daemon(dir.path(), &Key::Ed(9));
+    private(
+        &dir.path().join("role-map.toml"),
+        format!(
+            "[[entries]]\nuid={}\nroles=[\"audit_consumer\"]\n",
+            uid(dir.path())
+        )
+        .as_bytes(),
+    );
     assert!(
         matches!(ipc(d.clone(),dir.path(),DaemonRequest::LaunchUntrustedTool{command:"tool".into(),args:vec![]}).await,DaemonResponse::Err{code,..} if code=="untrusted_tool_launch_disabled_in_phase0")
     );

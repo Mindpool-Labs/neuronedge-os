@@ -145,14 +145,21 @@ impl LocalInferenceEngine {
         wiped
     }
 
-    fn session(&self, key: &SessionKey) -> Result<SharedSession, DaemonError> {
-        let snapshot = {
-            let map = self.sessions.lock().map_err(|_| Denied)?;
-            if let Some(entry) = map.get(key) {
-                return Ok(entry.clone());
-            }
-            map.clone()
-        };
+    #[cfg(test)]
+    pub(crate) fn expire_test_sessions(&self) {
+        let snapshot = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for slot in snapshot.values() {
+            slot.lock().unwrap_or_else(|e| e.into_inner()).last_used -=
+                self.config.session_idle_ttl;
+        }
+    }
+
+    pub(crate) fn retire_idle(&self) -> Result<(), DaemonError> {
+        let snapshot = self.sessions.lock().map_err(|_| Denied)?.clone();
         for (id, slot) in snapshot {
             match slot.try_lock() {
                 Ok(mut entry)
@@ -167,6 +174,14 @@ impl LocalInferenceEngine {
                 _ => {}
             }
         }
+        Ok(())
+    }
+
+    fn session(&self, key: &SessionKey) -> Result<SharedSession, DaemonError> {
+        if let Some(entry) = self.sessions.lock().map_err(|_| Denied)?.get(key) {
+            return Ok(entry.clone());
+        }
+        self.retire_idle()?;
         let mut map = self.sessions.lock().map_err(|_| Denied)?;
         if let Some(entry) = map.get(key) {
             return Ok(entry.clone());
@@ -316,6 +331,31 @@ impl LocalInferenceEngine {
         }
         result
     }
+    pub(crate) fn has_session(&self, t: &TenantId, uid: u32, s: &SessionId) -> bool {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&(t.clone(), uid, s.clone()))
+    }
+
+    // A cancelled request may never have received its worker's completion.
+    // Use the engine index itself as the authority for administrative erasure.
+    pub(crate) fn wipe_for_admin(&self, t: &TenantId, s: &SessionId) -> bool {
+        let owners: Vec<_> = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .filter(|(tenant, _, session)| tenant == t && session == s)
+            .map(|(_, uid, _)| *uid)
+            .collect();
+        let mut wiped = !owners.is_empty();
+        for uid in owners {
+            wiped &= self.wipe_session(t, uid, s);
+        }
+        wiped
+    }
+
     /// Return true only after checking all K, V and logit bits.
     pub fn wipe_session(&self, t: &TenantId, caller_uid: u32, s: &SessionId) -> bool {
         let key = (t.clone(), caller_uid, s.clone());

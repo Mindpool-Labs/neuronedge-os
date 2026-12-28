@@ -64,7 +64,7 @@ pub(super) fn config(root: &Path) -> NeuronEdgeOsDaemonConfig {
     "expected_uid":uid(),"expected_gid":rustix::process::getegid().as_raw(),"read_write_paths":[root],
     "rp_id":"runtime.example","expected_origin":"https://runtime.example","pack_roots":{"customer":public(7)},
     "hardware_keys":[{"credential_id":"issue","owner_subject":"local:issuer","algorithm":"ed25519","public_key_hex":public(8),"allowed_roles":["issuer"]},
-    {"credential_id":"approve","owner_subject":"local:operator-4","algorithm":"ed25519","public_key_hex":public(9),"allowed_roles":["approver"]}],
+    {"credential_id":"approve","owner_subject":"local:operator-4","algorithm":"ed25519","public_key_hex":public(9),"allowed_roles":["approver","runtime_administrator"]}],
     "approval_scopes":{uid().to_string():{"methods":["merge"],"targets":["https://changes.example.com/group/project/42"]}}
     });
     private(
@@ -77,9 +77,12 @@ pub(super) fn config(root: &Path) -> NeuronEdgeOsDaemonConfig {
     cfg
 }
 fn manifest(major: u16, bad: bool) -> CapabilityPackManifest {
+    named_manifest("cap-1-a", major, bad)
+}
+fn named_manifest(id: &str, major: u16, bad: bool) -> CapabilityPackManifest {
     let build = |sig| {
         CapabilityPackManifest::new(
-            CapabilityPackId::parse("cap-1-a").unwrap(),
+            CapabilityPackId::parse(id).unwrap(),
             "1.0.0".into(),
             CapabilityAbiVersion { major, minor: 0 },
             CapabilityRiskClass::SideEffecting,
@@ -142,7 +145,15 @@ fn capability_checks_and_durable_counter() {
         valid = proof(9, "approve", host.challenge(id).unwrap().0, 1);
         assert!(host.enable(id, Some(&valid)).is_err());
     }
+    assert_eq!(
+        fs::read(dir.path().join("anchor.capability-counts")).unwrap(),
+        b"{}"
+    );
     register(manifest(1, false), b"artifact").unwrap();
+    // Only an authorized enable establishes the replay floor.
+    let first = proof(9, "approve", host.challenge(id).unwrap().0, 1);
+    assert!(host.enable(id, Some(&first)).unwrap().enabled);
+    assert!(!host.disable(id).unwrap().enabled);
     let c = host.challenge(id).unwrap().0;
     assert!(host.enable(id, None).is_err());
     assert!(host.enable(id, Some(&proof(8, "issue", c, 1))).is_err());
@@ -190,6 +201,10 @@ pub(super) async fn request(path: &Path, r: DaemonRequest) -> DaemonResponse {
 async fn socket_posture_launch_and_frame_limit() {
     let dir = tempfile::tempdir().unwrap();
     let d = Arc::new(NeuronEdgeOsDaemon::start(config(dir.path())).unwrap());
+    private(
+        &dir.path().join("role-map.toml"),
+        format!("[[entries]]\nuid={}\nroles=[\"audit_consumer\"]\n", uid()).as_bytes(),
+    );
     let path = dir.path().join("ipc");
     drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
     let server = UnixSocketServer::bind(&path, false).unwrap();
@@ -208,7 +223,7 @@ async fn socket_posture_launch_and_frame_limit() {
     assert!(
         matches!(request(&path,DaemonRequest::LaunchUntrustedTool{command:"tool".into(),args:vec![]}).await,DaemonResponse::Err{code,..} if code=="untrusted_tool_launch_disabled_in_phase0")
     );
-    let response = request(&path, DaemonRequest::Status).await;
+    let response = request(&path, DaemonRequest::Status {}).await;
     let DaemonResponse::Ok {
         payload: ResponsePayload::Status(s),
     } = response
@@ -281,6 +296,7 @@ fn unknown_send_requires_reconciliation() {
 fn rejects_writable_ancestors_and_redirected_state() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
     let state = root.join("state");
     config::state_directory(&state).unwrap();
     fs::set_permissions(root, fs::Permissions::from_mode(0o777)).unwrap();
@@ -343,12 +359,17 @@ fn configure_workflow(
     script: Script,
 ) {
     let profiles = root.join("profiles").join(PROFILE_ID);
-    fs::create_dir_all(&profiles).unwrap();
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&profiles)
+        .unwrap();
     let bytes = fs::read(fixture("profiles/conformance-process-1.json")).unwrap();
-    fs::write(profiles.join("1.0.0.json"), &bytes).unwrap();
+    private(&profiles.join("1.0.0.json"), &bytes);
     let profile = parse_profile(&bytes, at(NOW)).unwrap();
     let trust = fs::read(fixture("trust/reference-1.json")).unwrap();
-    fs::write(root.join("trust.json"), &trust).unwrap();
+    private(&root.join("trust.json"), &trust);
     let trust = load_trust_source(&trust).unwrap();
     let actor = "local:operator-3".to_string();
     let decision = decide_acceptance(
@@ -386,22 +407,23 @@ fn configure_workflow(
         })
         .unwrap();
     let policies = root.join("policies");
-    fs::create_dir(&policies).unwrap();
-    fs::copy(
-        fixture("config/policy-change-review-1.json"),
-        policies.join(format!("{ORG}.json")),
-    )
-    .unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&policies).unwrap();
+    private(
+        &policies.join(format!("{ORG}.json")),
+        &fs::read(fixture("config/policy-change-review-1.json")).unwrap(),
+    );
     for name in ["observations.json", "revocation.json"] {
-        fs::copy(fixture(&format!("config/{name}")), root.join(name)).unwrap();
+        private(
+            &root.join(name),
+            &fs::read(fixture(&format!("config/{name}"))).unwrap(),
+        );
     }
-    fs::write(
-        root.join("lifecycle.json"),
+    private(
+        &root.join("lifecycle.json"),
         br#"{"status_ref":"lifecycle/1","generation":4,"compatible":true,"drain_requested":false}"#,
-    )
-    .unwrap();
-    fs::write(
-        root.join("role-map.toml"),
+    );
+    private(
+        &root.join("role-map.toml"),
         format!(
             r#"
 [[entries]]
@@ -421,9 +443,9 @@ person_subject = "local:operator-4"
 org_ids = ["{ORG}"]
 "#,
             uid()
-        ),
-    )
-    .unwrap();
+        )
+        .as_bytes(),
+    );
     cfg.workflows.push(
         serde_json::from_slice(&fs::read(fixture("workflows/change-review-1.json")).unwrap())
             .unwrap(),
@@ -1130,10 +1152,18 @@ async fn capability_mutations_need_admin_and_assertion() {
     let disable = DaemonRequest::CapabilityDisable {
         pack_id: id.clone(),
     };
-    fs::write(root.join("role-map.toml"),"[[entries]]\nuid=11\nroles=[\"runtime_administrator\"]\n[[entries]]\nuid=12\nroles=[\"approver\"]\n").unwrap();
+    private(&root.join("role-map.toml"),b"[[entries]]\nuid=11\nroles=[\"runtime_administrator\"]\n[[entries]]\nuid=12\nroles=[\"approver\"]\n");
     let valid = proof(9, "approve", c, 1);
     assert!(matches!(
         d.handle_request(12, enable(Some(valid.clone()))).await,
+        DaemonResponse::Err { .. }
+    ));
+    let audit_path = root.join("anchor.capability-audit.jsonl");
+    assert!(!audit_path.exists());
+    // A mapped administrator's invalid proof is a durable denial.
+    assert!(matches!(
+        d.handle_request(11, enable(Some(proof(9, "approve", [0; 32], 1))))
+            .await,
         DaemonResponse::Err { .. }
     ));
     assert!(matches!(
@@ -1148,6 +1178,17 @@ async fn capability_mutations_need_admin_and_assertion() {
         d.handle_request(12, disable.clone()).await,
         DaemonResponse::Err { .. }
     ));
+    assert_eq!(fs::read_to_string(&audit_path).unwrap().lines().count(), 3);
+    assert!(matches!(
+        d.handle_request(
+            11,
+            DaemonRequest::CapabilityDisable {
+                pack_id: "missing".into()
+            }
+        )
+        .await,
+        DaemonResponse::Err { .. }
+    ));
     assert!(matches!(
         d.handle_request(11, disable).await,
         DaemonResponse::Ok { .. }
@@ -1158,6 +1199,7 @@ async fn capability_mutations_need_admin_and_assertion() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(records.len(), 5);
+    assert!(records[0]["credential_id"].is_null());
     assert_eq!(records[2]["credential_id"], "approve");
     assert_eq!(records[2]["outcome"], "enabled");
     assert_eq!(records[4]["outcome"], "disabled");
@@ -1281,8 +1323,8 @@ async fn check_busy_infer() {
     let d = Arc::new(NeuronEdgeOsDaemon::start(cfg).unwrap());
     let tenant_id = TenantId::parse("org_00000000000000000000000000000001").unwrap();
     let session_id = SessionId::parse("sess_00000000000000000000000000000001").unwrap();
-    fs::write(
-        dir.path().join("role-map.toml"),
+    private(
+        &dir.path().join("role-map.toml"),
         [11, 12]
             .map(|uid| {
                 format!(
@@ -1290,9 +1332,9 @@ async fn check_busy_infer() {
                     tenant_id.as_str()
                 )
             })
-            .concat(),
-    )
-    .unwrap();
+            .concat()
+            .as_bytes(),
+    );
     let m = manifest(1, false);
     let pack_id = m.pack_id().as_str().to_owned();
     d.capability_host()
@@ -1317,8 +1359,8 @@ async fn check_busy_infer() {
         .unwrap();
     let before = std::time::Instant::now();
     for cmd in [
-        DaemonRequest::ModelStatus,
-        DaemonRequest::Status,
+        DaemonRequest::ModelStatus {},
+        DaemonRequest::Status {},
         DaemonRequest::CapabilityDisable { pack_id },
     ] {
         assert!(matches!(
@@ -1328,6 +1370,18 @@ async fn check_busy_infer() {
     }
     assert!(before.elapsed() < Duration::from_secs(1));
     assert!(!worker.is_finished());
+    // The wipe must wait for the active KV slot, even with another UID as admin.
+    let wipe = DaemonRequest::WipeSession {
+        tenant_id,
+        session_id,
+    };
+    let pending = d.handle_request(12, wipe.clone());
+    tokio::pin!(pending);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut pending)
+            .await
+            .is_err()
+    );
     release.send(()).unwrap();
     let output = |response| match response {
         DaemonResponse::Ok {
@@ -1336,19 +1390,28 @@ async fn check_busy_infer() {
         _ => None,
     };
     let a = output(worker.await.unwrap()).expect("first inference");
-    let wipe = DaemonRequest::WipeSession {
-        tenant_id,
-        session_id,
-    };
+    // An administrator can erase a different UID's state. A repeat is a no-op.
+    assert!(matches!(
+        pending.await,
+        DaemonResponse::Ok {
+            payload: ResponsePayload::SessionWiped { wiped: true }
+        }
+    ));
     assert!(matches!(
         d.handle_request(12, wipe.clone()).await,
         DaemonResponse::Ok {
             payload: ResponsePayload::SessionWiped { wiped: false }
         }
     ));
-    let b = output(d.handle_request(12, req).await).expect("second principal");
+    let b = output(d.handle_request(12, req.clone()).await).expect("second principal");
     assert_eq!(a, b);
     for uid in [12, 11] {
+        if uid == 11 {
+            assert_eq!(
+                output(d.handle_request(uid, req.clone()).await),
+                Some(a.clone())
+            );
+        }
         assert!(matches!(
             d.handle_request(uid, wipe.clone()).await,
             DaemonResponse::Ok {
@@ -1422,15 +1485,15 @@ async fn disconnect_and_shutdown_cancel_live_inference() {
         )));
         let daemon = Arc::new(NeuronEdgeOsDaemon::start(cfg).unwrap());
         let tenant_id = TenantId::parse("org_00000000000000000000000000000001").unwrap();
-        fs::write(
-            dir.path().join("role-map.toml"),
+        private(
+            &dir.path().join("role-map.toml"),
             format!(
                 "[[entries]]\nuid={}\nroles=[\"runtime_administrator\"]\norg_ids=[\"{}\"]\n",
                 uid(),
                 tenant_id.as_str()
-            ),
-        )
-        .unwrap();
+            )
+            .as_bytes(),
+        );
         let path = dir.path().join("ipc");
         let server = UnixSocketServer::bind(&path, false).unwrap();
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
@@ -1562,4 +1625,455 @@ fn daemon_loads_and_enforces_simulator_pins() {
         err.reason_code,
         task_runtime_core::reason::ReasonCode::PolicyChanged
     );
+}
+
+#[test]
+fn strict_empty_requests_and_private_debug() {
+    let io = DaemonError::Io(std::io::Error::other("private-path"));
+    assert_eq!(
+        serde_json::to_value(DaemonResponse::from(io)).unwrap(),
+        serde_json::to_value(DaemonResponse::from(DaemonError::Denied)).unwrap()
+    );
+    for method in ["status", "model_status", "capability_list"] {
+        assert!(serde_json::from_value::<DaemonRequest>(json!({"method":method,"x":1})).is_err());
+    }
+    let a = proof(9, "private-id", [0; 32], 1);
+    for req in [
+        DaemonRequest::CapabilityEnable {
+            pack_id: "cap-browser".into(),
+            hardware_assertion: Some(a.clone()),
+        },
+        DaemonRequest::Approve {
+            approval_id: "approval".into(),
+            nonce_echo: "nonce".into(),
+            request_idempotency_key: "key".into(),
+            expires_at: "date".into(),
+            hardware_assertion: a,
+        },
+    ] {
+        assert!(!format!("{req:?}").contains("private-id"));
+    }
+}
+
+#[tokio::test]
+async fn operator_and_session_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    cfg.inference_router = Some(Arc::new(InferenceRouter::new(
+        Some(Arc::new(test_engine(Default::default()))),
+        None,
+        None,
+    )));
+    let d = NeuronEdgeOsDaemon::start(cfg).unwrap();
+    private(
+        &dir.path().join("role-map.toml"),
+        [
+            (11, "harness_bridge"),
+            (12, "harness_bridge"),
+            (13, "runtime_administrator"),
+            (14, "audit_consumer"),
+        ]
+        .map(|(uid, role)| {
+            format!("[[entries]]\nuid={uid}\nroles=[\"{role}\"]\norg_ids=[\"{ORG}\"]\n")
+        })
+        .concat()
+        .as_bytes(),
+    );
+    for req in [DaemonRequest::Status {}, DaemonRequest::CapabilityList {}] {
+        for uid in [11, 99] {
+            assert!(matches!(
+                d.handle_request(uid, req.clone()).await,
+                DaemonResponse::Err { .. }
+            ));
+        }
+        for uid in [13, 14] {
+            assert!(matches!(
+                d.handle_request(uid, req.clone()).await,
+                DaemonResponse::Ok { .. }
+            ));
+        }
+    }
+    let tenant_id = TenantId::parse(ORG).unwrap();
+    let session_id = SessionId::parse(&format!("sess_{:032x}", 1)).unwrap();
+    let revoke = DaemonRequest::RevokeLaneSession {
+        tenant_id: tenant_id.clone(),
+        session_id: session_id.clone(),
+    };
+    let wipe = DaemonRequest::WipeSession {
+        tenant_id: tenant_id.clone(),
+        session_id: session_id.clone(),
+    };
+    let infer = DaemonRequest::Infer {
+        tenant_id,
+        session_id,
+        data_class: DataClass::LocalOnly,
+        prompt: "Hello".into(),
+        max_new_tokens: 1,
+        close_session: false,
+    };
+    assert!(matches!(
+        d.handle_request(11, revoke.clone()).await,
+        DaemonResponse::Err { .. }
+    ));
+    assert!(matches!(
+        d.handle_request(11, infer.clone()).await,
+        DaemonResponse::Ok { .. }
+    ));
+    for req in [revoke.clone(), wipe.clone(), infer.clone()] {
+        assert!(matches!(
+            d.handle_request(12, req).await,
+            DaemonResponse::Err { .. }
+        ));
+    }
+    assert!(matches!(
+        d.handle_request(13, wipe).await,
+        DaemonResponse::Ok {
+            payload: ResponsePayload::SessionWiped { wiped: true }
+        }
+    ));
+    assert!(matches!(
+        d.handle_request(11, revoke.clone()).await,
+        DaemonResponse::Err { .. }
+    ));
+    assert!(matches!(
+        d.handle_request(12, infer.clone()).await,
+        DaemonResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        d.handle_request(12, revoke.clone()).await,
+        DaemonResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        d.handle_request(13, revoke).await,
+        DaemonResponse::Ok { .. }
+    ));
+    for uid in [11, 12, 13] {
+        assert!(matches!(
+            d.handle_request(uid, infer.clone()).await,
+            DaemonResponse::Err { .. }
+        ));
+    }
+}
+
+#[tokio::test]
+async fn browser_disable_drains_on_audit_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = NeuronEdgeOsDaemon::start(config(dir.path())).unwrap();
+    let host = d.capability_host();
+    let id = "cap-browser";
+    host.register(named_manifest(id, 1, false), b"artifact", true, true, true)
+        .unwrap();
+    let a = proof(9, "approve", host.challenge(id).unwrap().0, 1);
+    assert!(host.enable(id, Some(&a)).unwrap().enabled);
+    let audit = dir.path().join("anchor.capability-audit.jsonl");
+    fs::set_permissions(audit, fs::Permissions::from_mode(0o666)).unwrap();
+    let mut drained = false;
+    let result = d
+        .disable_capability(id, 11, async {
+            assert!(!host.list().unwrap()[0].enabled);
+            drained = true;
+            Ok(())
+        })
+        .await;
+    assert!(result.is_err());
+    assert!(drained);
+}
+
+#[test]
+fn approver_only_proof_preserves_challenge_and_counter() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    cfg.settings.hardware_keys.push(serde_json::from_value(json!({"credential_id":"only","owner_subject":"local:operator-5","algorithm":"ed25519","public_key_hex":public(10),"allowed_roles":["approver"]})).unwrap());
+    let d = NeuronEdgeOsDaemon::start(cfg).unwrap();
+    let host = d.capability_host();
+    host.register(manifest(1, false), b"artifact", true, true, true)
+        .unwrap();
+    let c = host.challenge("cap-1-a").unwrap().0;
+    assert!(host
+        .enable("cap-1-a", Some(&proof(10, "only", c, 1)))
+        .is_err());
+    assert_eq!(
+        fs::read(dir.path().join("anchor.capability-counts")).unwrap(),
+        b"{}"
+    );
+    assert!(
+        host.enable("cap-1-a", Some(&proof(9, "approve", c, 1)))
+            .unwrap()
+            .enabled
+    );
+}
+
+#[test]
+fn counter_refuses_oversize_links_and_shared_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = || NeuronEdgeOsDaemon::start(config(dir.path()));
+    drop(start().unwrap());
+    let path = dir.path().join("anchor.capability-counts");
+    let mut bytes = vec![b' '; 1024 * 1024 + 1];
+    bytes[..2].copy_from_slice(b"{}");
+    fs::write(&path, bytes).unwrap();
+    assert!(start().is_err());
+    fs::write(&path, b"{}").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    assert!(start().is_err());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let link = dir.path().join("other");
+    fs::hard_link(&path, &link).unwrap();
+    assert!(start().is_err());
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(link, path).unwrap();
+    assert!(start().is_err());
+}
+
+#[test]
+fn artifact_metadata_precedes_bounded_streaming() {
+    use std::io::Read;
+    let dir = tempfile::tempdir().unwrap();
+    let d = NeuronEdgeOsDaemon::start(config(dir.path())).unwrap();
+    let host = d.capability_host();
+    let mut bytes = std::io::repeat(0).take(256 * 1024 * 1024 + 2);
+    for m in [manifest(2, false), manifest(1, true)] {
+        assert!(host
+            .register_reader(m, &mut bytes, true, true, true)
+            .is_err());
+        assert_eq!(bytes.limit(), 256 * 1024 * 1024 + 2);
+    }
+    assert!(host
+        .register_reader(manifest(1, false), &mut bytes, true, true, true)
+        .is_err());
+    assert_eq!(bytes.limit(), 1);
+}
+
+#[tokio::test]
+async fn retired_sessions_release_ownership_and_admin_wipes_untracked_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    let engine = Arc::new(test_engine(LocalInferenceConfig {
+        max_sessions: 150,
+        max_sessions_per_tenant: 150,
+        ..Default::default()
+    }));
+    cfg.inference_router = Some(Arc::new(InferenceRouter::new(
+        Some(engine.clone()),
+        None,
+        None,
+    )));
+    let d = NeuronEdgeOsDaemon::start(cfg).unwrap();
+    private(
+        &dir.path().join("role-map.toml"),
+        format!("[[entries]]\nuid=13\nroles=[\"runtime_administrator\"]\norg_ids=[\"{ORG}\"]\n")
+            .as_bytes(),
+    );
+    let tenant_id = TenantId::parse(ORG).unwrap();
+    let session = |i| SessionId::parse(&format!("sess_{i:032x}")).unwrap();
+    for i in 1..=130 {
+        let req = DaemonRequest::Infer {
+            tenant_id: tenant_id.clone(),
+            session_id: session(i),
+            data_class: DataClass::LocalOnly,
+            prompt: "Hello".into(),
+            max_new_tokens: 1,
+            close_session: false,
+        };
+        if i == 129 {
+            assert_eq!(engine.status().active_sessions, 128);
+            assert!(matches!(
+                d.handle_request(13, req.clone()).await,
+                DaemonResponse::Err { .. }
+            ));
+            engine.expire_test_sessions();
+        }
+        assert!(
+            matches!(d.handle_request(13, req).await, DaemonResponse::Ok { .. }),
+            "session {i}"
+        );
+    }
+    assert_eq!(engine.status().active_sessions, 2);
+    engine.expire_test_sessions();
+    // A worker may commit its cache just before its waiting request is dropped.
+    engine
+        .infer(
+            &tenant_id,
+            11,
+            &session(200),
+            "Hello",
+            1,
+            false,
+            &false.into(),
+        )
+        .unwrap();
+    assert!(matches!(
+        d.handle_request(
+            13,
+            DaemonRequest::WipeSession {
+                tenant_id,
+                session_id: session(200)
+            }
+        )
+        .await,
+        DaemonResponse::Ok {
+            payload: ResponsePayload::SessionWiped { wiped: true }
+        }
+    ));
+    assert_eq!(engine.status().active_sessions, 0);
+}
+
+#[tokio::test]
+async fn ipc_decisions_do_not_include_payloads() {
+    #[derive(Clone, Default)]
+    struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let d = NeuronEdgeOsDaemon::start(config(dir.path())).unwrap();
+    private(
+        &dir.path().join("role-map.toml"),
+        b"[[entries]]\nuid=11\nroles=[\"audit_consumer\"]\n",
+    );
+    let capture = Capture::default();
+    let writer = capture.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let request = DaemonRequest::CapabilityEnable {
+        pack_id: "secret-pack".into(),
+        hardware_assertion: Some(proof(9, "secret-key", [0; 32], 1)),
+    };
+    assert!(matches!(
+        d.handle_request(11, request).await,
+        DaemonResponse::Err { .. }
+    ));
+    assert!(matches!(
+        d.handle_request(11, DaemonRequest::CapabilityList {}).await,
+        DaemonResponse::Ok { .. }
+    ));
+    let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(!log.contains("secret-"));
+    let events: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].clone())
+        .filter(|v| v["message"] == "IPC decision")
+        .collect();
+    assert_eq!(events.len(), 2);
+    for (event, (method, outcome)) in events
+        .iter()
+        .zip([("CapabilityEnable", "denied"), ("CapabilityList", "ok")])
+    {
+        assert_eq!(event["caller_uid"], 11);
+        assert_eq!(event["method"], method);
+        assert_eq!(event["outcome"], outcome);
+    }
+}
+
+#[tokio::test]
+async fn admin_revocation_blocks_supervisor_and_vault_readmission() {
+    use neuronedge_os_egress::{CredentialSlot, SecretBindingMeta};
+    let dir = tempfile::tempdir().unwrap();
+    let d = NeuronEdgeOsDaemon::start(config(dir.path())).unwrap();
+    private(
+        &dir.path().join("role-map.toml"),
+        format!("[[entries]]\nuid=13\nroles=[\"runtime_administrator\"]\norg_ids=[\"{ORG}\"]\n")
+            .as_bytes(),
+    );
+    let tenant_id = TenantId::parse(ORG).unwrap();
+    let session_id = SessionId::parse(&format!("sess_{:032x}", 7)).unwrap();
+    let meta = || SecretBindingMeta {
+        tenant_id: tenant_id.clone(),
+        session_id: session_id.clone(),
+        grant_id: GrantId::parse(&format!("grt_{:032x}", 1)).unwrap(),
+        connector_id: "api".into(),
+        operation_name: "send".into(),
+        credential_slot: CredentialSlot::AuthorizationBearer,
+        credential_scope: neuronedge_os_policy::CredentialScope::Reusable,
+        credential_version: 1,
+        expires_at_ms: TimestampMs::new(4_000_000_000_000).unwrap(),
+    };
+    let admission = d.admit_lane_b(&tenant_id, &session_id).unwrap();
+    assert!(d.issue_placeholder(meta(), None).is_ok());
+    assert!(matches!(
+        d.handle_request(
+            13,
+            DaemonRequest::RevokeLaneSession {
+                tenant_id: tenant_id.clone(),
+                session_id: session_id.clone()
+            }
+        )
+        .await,
+        DaemonResponse::Ok { .. }
+    ));
+    drop(admission);
+    assert!(d.admit_lane_b(&tenant_id, &session_id).is_err());
+    assert!(d.issue_placeholder(meta(), None).is_err());
+    assert!(matches!(
+        d.handle_request(
+            13,
+            DaemonRequest::WipeSession {
+                tenant_id,
+                session_id
+            }
+        )
+        .await,
+        DaemonResponse::Ok {
+            payload: ResponsePayload::SessionWiped { wiped: false }
+        }
+    ));
+}
+
+#[tokio::test]
+async fn harness_quota_denies_persistence_but_clears_vault() {
+    use neuronedge_os_egress::{CredentialSlot, SecretBindingMeta};
+    let dir = tempfile::tempdir().unwrap();
+    let d = NeuronEdgeOsDaemon::start(config(dir.path())).unwrap();
+    let caller = uid();
+    private(
+        &dir.path().join("role-map.toml"),
+        format!("[[entries]]\nuid={caller}\nroles=[\"harness_bridge\"]\norg_ids=[\"{ORG}\"]\n")
+            .as_bytes(),
+    );
+    let tenant_id = TenantId::parse(ORG).unwrap();
+    let session = |i| SessionId::parse(&format!("sess_{i:032x}")).unwrap();
+    let revoke = |i| DaemonRequest::RevokeLaneSession {
+        tenant_id: tenant_id.clone(),
+        session_id: session(i),
+    };
+    for i in 1..=128 {
+        let _active = d.admit_lane_b(&tenant_id, &session(i)).unwrap();
+        assert!(matches!(
+            d.handle_request(caller, revoke(i)).await,
+            DaemonResponse::Ok { .. }
+        ));
+    }
+    let active = d.admit_lane_b(&tenant_id, &session(129)).unwrap();
+    let concurrent = d.admit_lane_b(&tenant_id, &session(129)).unwrap();
+    drop(active);
+    let meta = || SecretBindingMeta {
+        tenant_id: tenant_id.clone(),
+        session_id: session(129),
+        grant_id: GrantId::parse(&format!("grt_{:032x}", 1)).unwrap(),
+        connector_id: "api".into(),
+        operation_name: "send".into(),
+        credential_slot: CredentialSlot::AuthorizationBearer,
+        credential_scope: neuronedge_os_policy::CredentialScope::Reusable,
+        credential_version: 1,
+        expires_at_ms: TimestampMs::new(4_000_000_000_000).unwrap(),
+    };
+    for _ in 0..256 {
+        d.issue_placeholder(meta(), None).unwrap();
+    }
+    assert!(d.issue_placeholder(meta(), None).is_err());
+    assert!(matches!(
+        d.handle_request(caller, revoke(129)).await,
+        DaemonResponse::Err { .. }
+    ));
+    assert!(d.issue_placeholder(meta(), None).is_ok());
+    drop(concurrent);
 }

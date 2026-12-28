@@ -227,9 +227,11 @@ pub(super) async fn verify(
     let (ledger, epoch) = daemon.runtime().hardware_identity().unwrap();
     let anchor = json!({"ledger_id":ledger,"database_epoch":epoch,"writer_key_id":daemon.writer.0,"writer_public_key_hex":hex::encode(daemon.writer.1),"checkpoint_key_id":daemon.checkpoint.0,"checkpoint_public_key_hex":hex::encode(daemon.checkpoint.1),"min_confirmed_seq":bundle.total_entries});
     let dir = tempfile::tempdir().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let pin = dir.path().join("anchor.json");
     let file = dir.path().join("bundle.json");
-    std::fs::write(&pin, serde_json::to_vec(&anchor).unwrap()).unwrap();
+    crate::tests::private(&pin, &serde_json::to_vec(&anchor).unwrap());
     std::fs::write(&file, serde_json::to_vec(&bundle).unwrap()).unwrap();
     let out = Command::new(std::env::var_os("NEURONEDGE_OS_TEST_CLI").unwrap())
         .args(["verify-receipt", "--bundle"])

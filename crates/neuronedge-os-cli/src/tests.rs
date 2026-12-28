@@ -208,6 +208,17 @@ fn trust_anchor(p: &ReceiptExportPayload) -> TrustAnchorFile {
         min_confirmed_seq: None,
     }
 }
+fn write_anchor(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> Test {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+        path.parent().ok_or("anchor parent")?,
+        std::fs::Permissions::from_mode(0o700),
+    )?;
+    std::fs::write(path, bytes)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
 fn verify_pinned(
     p: &ReceiptExportPayload,
     anchor: &TrustAnchorFile,
@@ -217,7 +228,7 @@ fn verify_pinned(
     let path = dir.path().join("bundle.json");
     std::fs::write(&path, serde_json::to_vec(p)?)?;
     let pin = dir.path().join("anchor.json");
-    std::fs::write(&pin, serde_json::to_vec(anchor)?)?;
+    write_anchor(&pin, serde_json::to_vec(anchor)?)?;
     let mut args = vec!["--trust-anchor", pin.to_str().ok_or("path")?];
     args.extend(extra);
     verify_file(&path, &args)
@@ -853,7 +864,7 @@ fn transport_failures_are_bounded() -> Test {
     let _listener = UnixListener::bind(&socket)?;
     let short = Duration::from_millis(50);
     assert!(matches!(
-        client::send(&socket, &DaemonRequest::Status, None, short),
+        client::send(&socket, &DaemonRequest::Status {}, None, short),
         Err(client::ClientError::Timeout("read"))
     ));
     let huge = DaemonRequest::CapabilityDisable {
@@ -1069,7 +1080,7 @@ fn unusable_trust_anchor_files_fail_closed() -> Test {
         (minimal.to_string(), 0),
     ] {
         let pin = dir.path().join("anchor.json");
-        std::fs::write(&pin, body)?;
+        write_anchor(&pin, body)?;
         let args = ["--trust-anchor", pin.to_str().ok_or("path")?];
         let (report, _, exit) = verify_file(&bundle, &args)?;
         assert_eq!(exit, expected);
@@ -1437,7 +1448,7 @@ fn late_trailing_data_and_missing_eof_are_rejected() -> Test {
     assert!(matches!(
         client::send(
             &socket,
-            &DaemonRequest::Status,
+            &DaemonRequest::Status {},
             None,
             Duration::from_secs(10)
         ),
@@ -1448,7 +1459,7 @@ fn late_trailing_data_and_missing_eof_are_rejected() -> Test {
     assert!(matches!(
         client::send(
             &socket,
-            &DaemonRequest::Status,
+            &DaemonRequest::Status {},
             None,
             Duration::from_millis(300)
         ),
@@ -1467,7 +1478,7 @@ fn async_callers_get_an_error_or_use_the_async_client() -> Test {
         .block_on(async {
             let timeout = Duration::from_secs(10);
             assert!(matches!(
-                client::send(&socket, &DaemonRequest::Status, None, timeout),
+                client::send(&socket, &DaemonRequest::Status {}, None, timeout),
                 Err(client::ClientError::InsideRuntime)
             ));
             let out = run_with_socket(&socket, &["status"]);
@@ -1475,7 +1486,7 @@ fn async_callers_get_an_error_or_use_the_async_client() -> Test {
             assert!(out.stderr.contains("async runtime"));
             // Only this call reaches the mock, which serves one connection.
             assert!(matches!(
-                client::send_request_async(&socket, &DaemonRequest::Status, None, timeout).await,
+                client::send_request_async(&socket, &DaemonRequest::Status {}, None, timeout).await,
                 Ok(DaemonResponse::Ok { .. })
             ));
         });
@@ -1816,5 +1827,89 @@ fn revoke_session_and_thread_limits() -> Test {
             64
         );
     }
+    Ok(())
+}
+
+#[test]
+fn incomplete_exports_are_rejected() -> Test {
+    let mut p = Fixture::new()?.bundle(5, None);
+    for field in ["has_more", "total_entries"] {
+        let mut v = serde_json::to_value(&p)?;
+        v.as_object_mut().ok_or("object")?.remove(field);
+        assert!(serde_json::from_value::<ReceiptExportPayload>(v).is_err());
+    }
+    p.has_more = true;
+    assert_eq!(verify(&p, &[])?.2, EXIT_EVIDENCE_REJECTED);
+    p.has_more = false;
+    p.entries.pop();
+    assert_eq!(verify(&p, &[])?.2, EXIT_EVIDENCE_REJECTED);
+    Ok(())
+}
+
+#[test]
+fn untrusted_anchor_paths_are_rejected() -> Test {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let dir = tempfile::tempdir()?;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    let parent = dir.path().join("pins");
+    std::fs::create_dir(&parent)?;
+    let file = parent.join("pin");
+    write_anchor(
+        &file,
+        serde_json::to_vec(&trust_anchor(&Fixture::new()?.bundle(2, None)))?,
+    )?;
+    verify::read_trust_anchor(&file)?;
+    symlink(&parent, dir.path().join("alias"))?;
+    assert!(verify::read_trust_anchor(&dir.path().join("alias/pin")).is_err());
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o770))?;
+    assert!(verify::read_trust_anchor(&file).is_err());
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666))?;
+    assert!(verify::read_trust_anchor(&file).is_err());
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+    std::fs::hard_link(&file, parent.join("link"))?;
+    assert!(verify::read_trust_anchor(&file).is_err());
+    Ok(())
+}
+
+#[test]
+fn unsafe_usage_and_invisible_text_are_escaped() -> Test {
+    let bad = "\x1b\u{202e}\u{ad}\u{2061}\u{2062}\u{2063}\u{2064}\u{3164}";
+    assert!(render::safe(bad).is_ascii());
+    assert_eq!(render::safe("\\"), "\\\\");
+    let human = run(["cli", "status", &format!("--bad{bad}")]);
+    assert!(human.stderr.contains("\nUsage:"));
+    assert!(!human.stderr.contains(['\x1b', '\u{202e}']));
+    let out = run(["cli", "status", "--json", &format!("--bad{bad}")]);
+    assert_eq!(out.exit_code, EXIT_USAGE);
+    assert!(!out.stderr.contains(['\x1b', '\u{202e}']));
+    assert!(serde_json::from_str::<Value>(&out.stderr)?["error"].is_object());
+    Ok(())
+}
+
+#[test]
+fn browser_alias_and_failed_wipe_exit_codes() -> Test {
+    for (cmd, enabled) in [("enable", true), ("disable", false)] {
+        for state in [true, false] {
+            let (out, _) = Mock::ok(ResponsePayload::CapabilityUpdated(pack(state)))?.run(&[
+                "capability",
+                cmd,
+                "--pack-id",
+                "cap-browser",
+            ])?;
+            assert_eq!(out.exit_code == 0, state == enabled);
+        }
+    }
+    let (out, _) = Mock::ok(ResponsePayload::SessionWiped { wiped: false })?.run(&[
+        "session",
+        "wipe",
+        "--tenant",
+        &id("org"),
+        "--session",
+        &id("sess"),
+        "--json",
+    ])?;
+    assert_eq!(out.exit_code, EXIT_FAILURE);
+    assert_eq!(serde_json::from_str::<Value>(&out.stdout)?["wiped"], false);
     Ok(())
 }

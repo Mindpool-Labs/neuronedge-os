@@ -500,12 +500,31 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
+    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let json_requested = args
+        .iter()
+        .skip(1)
+        .take_while(|a| *a != "--")
+        .any(|a| a == "--json");
     let command = match Cli::try_parse_from(args) {
         Ok(cli) => cli.command,
         Err(e) if e.use_stderr() => {
             return CommandOutput {
                 stdout: String::new(),
-                stderr: e.to_string(),
+                stderr: if json_requested {
+                    let body =
+                        serde_json::json!({"error":{"code":"usage","message":e.to_string()}});
+                    format!("{}\n", render::safe_json(&body.to_string()))
+                } else {
+                    e.to_string()
+                        .split_terminator('\n')
+                        .map(|line| {
+                            let mut escaped = render::safe(line);
+                            escaped.push('\n');
+                            escaped
+                        })
+                        .collect()
+                },
                 exit_code: EXIT_USAGE,
             }
         }
@@ -639,6 +658,14 @@ fn pack_is_well_formed(p: &CapabilityPackSummary) -> bool {
         )
 }
 
+fn canonical_pack(id: &str) -> &str {
+    if id == "cap-browser" {
+        "cap_browser"
+    } else {
+        id
+    }
+}
+
 fn set_capability(
     daemon: &Daemon,
     request: &DaemonRequest,
@@ -647,7 +674,8 @@ fn set_capability(
 ) -> Result<String, CliError> {
     match call_daemon(daemon, request)? {
         ResponsePayload::CapabilityUpdated(p)
-            if p.pack_id == requested_pack && pack_is_well_formed(&p) =>
+            if canonical_pack(&p.pack_id) == canonical_pack(requested_pack)
+                && pack_is_well_formed(&p) =>
         {
             if p.enabled != enabled {
                 return Err(CliError::CapabilityStateNotApplied);
@@ -665,7 +693,7 @@ fn execute(command: Command, json: bool) -> Result<(String, u8), CliError> {
         } => match call(
             &connection.socket,
             connection.expected_daemon_uid,
-            &DaemonRequest::ModelStatus,
+            &DaemonRequest::ModelStatus {},
         )? {
             ResponsePayload::ModelStatus(m) => emit(json, &m, render::model)?,
             _ => return Err(CliError::ResponseMismatch),
@@ -705,9 +733,10 @@ fn execute(command: Command, json: bool) -> Result<(String, u8), CliError> {
                 },
             )? {
                 ResponsePayload::SessionWiped { wiped } => {
-                    emit(json, &serde_json::json!({"wiped":wiped}), |v| {
+                    let output = emit(json, &serde_json::json!({"wiped":wiped}), |v| {
                         format!("Wiped: {}\n", v["wiped"])
-                    })?
+                    })?;
+                    return Ok((output, if wiped { 0 } else { EXIT_FAILURE }));
                 }
                 _ => return Err(CliError::ResponseMismatch),
             }
@@ -811,7 +840,7 @@ fn execute(command: Command, json: bool) -> Result<(String, u8), CliError> {
             socket: Some(socket),
             expected_daemon_uid,
             ..
-        } => match call(&socket, expected_daemon_uid, &DaemonRequest::Status)? {
+        } => match call(&socket, expected_daemon_uid, &DaemonRequest::Status {})? {
             ResponsePayload::Status(s) => emit(json, &s, render::status)?,
             _ => return Err(CliError::ResponseMismatch),
         },
@@ -879,7 +908,7 @@ fn execute(command: Command, json: bool) -> Result<(String, u8), CliError> {
         }
         Command::Capability { command } => match command {
             CapabilityCommand::List { daemon } => {
-                match call_daemon(&daemon, &DaemonRequest::CapabilityList)? {
+                match call_daemon(&daemon, &DaemonRequest::CapabilityList {})? {
                     ResponsePayload::Capabilities {
                         abi_major,
                         abi_minor,

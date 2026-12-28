@@ -15,7 +15,7 @@ fn unsafe_to_display(c: char) -> bool {
             c,
             '\u{061C}'
                 | '\u{200B}'..='\u{200F}'
-                | '\u{2060}' | '\u{FEFF}' | '\u{E0000}'..='\u{E007F}'
+                | '\u{00AD}' | '\u{3164}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}' | '\u{E0000}'..='\u{E007F}'
                 | '\u{2028}'
                 | '\u{2029}'
                 | '\u{202A}'..='\u{202E}'
@@ -27,7 +27,7 @@ fn unsafe_to_display(c: char) -> bool {
 pub(crate) fn safe(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        if unsafe_to_display(c) {
+        if c == '\\' || unsafe_to_display(c) {
             out.extend(c.escape_default());
         } else {
             out.push(c);

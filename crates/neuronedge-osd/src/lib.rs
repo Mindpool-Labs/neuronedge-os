@@ -18,6 +18,7 @@ pub mod socket;
 
 pub use adapter::EgressActionAdapter;
 pub use capability::{capability_enable_hardware_challenge, CapabilityHost};
+pub use config::open_trust_anchor;
 pub use daemon::{DaemonError, NeuronEdgeOsDaemon, NeuronEdgeOsDaemonConfig};
 pub use socket::UnixSocketServer;
 
