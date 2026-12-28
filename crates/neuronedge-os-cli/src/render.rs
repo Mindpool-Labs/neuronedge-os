@@ -1,0 +1,300 @@
+//! Human-readable output.
+
+use crate::verify::{Outcome, VerifyReport};
+use crate::LocalStatus;
+use neuronedge_osd::ipc::{
+    ApprovedPayload, CapabilityPackSummary, GrantInspectPayload, StatusPayload,
+};
+use serde::Serialize;
+use std::fmt::Write;
+
+/// Characters that can drive a terminal, forge lines or reorder displayed text.
+fn unsafe_to_display(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2060}' | '\u{FEFF}' | '\u{E0000}'..='\u{E007F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Escape untrusted text so it cannot forge lines, reorder text or drive the terminal.
+pub(crate) fn safe(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if unsafe_to_display(c) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Apply the same escaping to serialized JSON without changing its value.
+/// serde_json already escapes C0 controls, so any other match is inside a string.
+pub(crate) fn safe_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c != '\n' && unsafe_to_display(c) {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                let _ = write!(out, "\\u{unit:04x}");
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn lines(rows: &[(&str, String)]) -> String {
+    let width = rows.iter().map(|(k, _)| k.len() + 1).max().unwrap_or(0);
+    let mut out = String::new();
+    for (k, v) in rows {
+        let key = format!("{k}:");
+        // Writing to a String cannot fail.
+        let _ = writeln!(out, "{key:<width$} {}", safe(v));
+    }
+    out
+}
+fn yes(b: bool) -> String {
+    if b { "yes" } else { "no" }.into()
+}
+fn or_none<T: ToString>(v: Option<&T>) -> String {
+    v.map_or_else(|| "none".into(), ToString::to_string)
+}
+
+pub(crate) fn receipt(r: &VerifyReport) -> String {
+    let mut rows = vec![("Verification status", r.status.as_str().into())];
+    if let Some(why) = &r.reason {
+        rows.push(("Reason", why.clone()));
+    }
+    rows.extend([
+        (
+            if r.status == Outcome::UnpinnedSelfConsistent {
+                "Self-consistent head sequence"
+            } else {
+                "Verified head sequence"
+            },
+            r.verified_head_seq.to_string(),
+        ),
+        (
+            "Confirmed checkpoint sequence",
+            or_none(r.confirmed_checkpoint_seq.as_ref()),
+        ),
+        (
+            "Checkpoint signer key ID",
+            or_none(r.checkpoint_key_id.as_ref()),
+        ),
+    ]);
+    if let Some(l) = &r.epoch_link {
+        rows.push((
+            "Epoch link",
+            format!(
+                "{} at sequence {} ({})",
+                l.previous_epoch, l.previous_confirmed_seq, l.previous_head_hash
+            ),
+        ));
+    }
+    rows.push((
+        "Unconfirmed suffix count",
+        r.unconfirmed_suffix_count.to_string(),
+    ));
+    rows.push(("Trust anchor source", r.trust_anchor_source.into()));
+    if let Some(id) = &r.writer_key_id {
+        rows.push(("Writer key ID", id.clone()));
+    }
+    if let Some(key) = &r.writer_public_key_hex {
+        rows.push(("Writer public key", key.clone()));
+    }
+    if let Some(key) = &r.checkpoint_public_key_hex {
+        rows.push(("Checkpoint public key", key.clone()));
+    }
+    rows.extend([
+        ("FIPS posture", r.fips_label.into()),
+        ("FIPS mode active", yes(r.fips_active)),
+        ("Built with FIPS feature", yes(r.compiled_with_fips_feature)),
+    ]);
+    let mut out = lines(&rows);
+    if !r.unconfirmed_entries.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nWARNING: {} entries are UNCONFIRMED. No external checkpoint covers them.",
+            r.unconfirmed_suffix_count
+        );
+        for e in &r.unconfirmed_entries {
+            let _ = writeln!(
+                out,
+                "  {} seq {} {} {}",
+                e.confirmation,
+                e.seq,
+                safe(&e.kind),
+                safe(&e.action_id)
+            );
+        }
+    }
+    match r.status {
+        Outcome::UnpinnedSelfConsistent => out.push_str(
+            "\nWARNING: NOT AUTHENTICATED. The bundle supplied its own keys and anchors, so \
+             anyone could have produced it. Use --trust-anchor to authenticate it.\n",
+        ),
+        Outcome::Verified | Outcome::VerifiedWithUnconfirmedSuffix if !r.freshness_checked => out
+            .push_str(
+                "\nNOTE: The trust anchor sets neither min_confirmed_seq nor \
+                 expected_previous_confirmed, so an older export would also pass.\n",
+            ),
+        _ => {}
+    }
+    out
+}
+
+pub(crate) fn local(s: &LocalStatus) -> String {
+    lines(&[
+        ("Source", "local binary (no daemon queried)".into()),
+        ("FIPS posture", s.fips_label.into()),
+        ("FIPS mode active", yes(s.fips_active)),
+        ("Built with FIPS feature", yes(s.compiled_with_fips_feature)),
+        (
+            "Development override used",
+            yes(s.unvalidated_dev_override_used),
+        ),
+        ("Platform posture", s.platform_posture.into()),
+        ("Confinement verified", yes(s.confinement_verified)),
+        (
+            "Live credentials permitted",
+            yes(s.live_credentials_permitted),
+        ),
+        (
+            "Untrusted tool launch disabled",
+            yes(s.untrusted_tool_launch_disabled),
+        ),
+    ])
+}
+
+pub(crate) fn status(s: &StatusPayload) -> String {
+    lines(&[
+        ("Source", "daemon".into()),
+        ("Lane A available", yes(s.lane_a_available)),
+        ("Lane B available", yes(s.lane_b_available)),
+        ("Inference threads", s.infer_threads.to_string()),
+        ("FIPS posture", s.fips_label.clone()),
+        ("FIPS mode active", yes(s.fips_active)),
+        ("Built with FIPS feature", yes(s.compiled_with_fips_feature)),
+        ("Platform posture", s.platform_posture.clone()),
+        (
+            "Live credentials permitted",
+            yes(s.live_credentials_permitted),
+        ),
+        ("Landlock active", yes(s.landlock_active)),
+        ("Seccomp active", yes(s.seccomp_active)),
+        ("Daemon UID", s.daemon_uid.to_string()),
+        ("Caller UID", s.caller_uid.to_string()),
+        ("Ledger ID", s.ledger_id.clone()),
+        ("Database epoch", s.database_epoch.clone()),
+        (
+            "Latest checkpoint sequence",
+            or_none(s.latest_checkpoint_seq.as_ref()),
+        ),
+        ("Checkpoint key ID", s.checkpoint_key_id.clone()),
+        (
+            "Untrusted tool launch disabled",
+            yes(s.untrusted_tool_launch_disabled),
+        ),
+    ])
+}
+
+pub(crate) fn grant(g: &GrantInspectPayload) -> String {
+    lines(&[
+        ("Organization ID", g.org_id.clone()),
+        ("Grant ID", g.grant_id.clone()),
+        ("Grant version", g.grant_version.to_string()),
+        ("Task ID", g.task_id.clone()),
+        ("Issuer", g.issuer_subject.clone()),
+        ("Subject", g.subject.clone()),
+        ("Audience", g.audience.clone()),
+        ("Actions", g.actions.join(", ")),
+        ("Targets", g.targets.join(", ")),
+        ("Required approval class", g.required_approval_class.clone()),
+        ("Policy digest", g.policy_digest.clone()),
+        ("Not before", g.not_before.clone()),
+        ("Expires at", g.expires_at.clone()),
+        ("Budget limits", g.budget_limits.to_string()),
+        ("Budget usage", or_none(g.budget_usage.as_ref())),
+    ])
+}
+
+pub(crate) fn approved(a: &ApprovedPayload) -> String {
+    lines(&[
+        ("Approval ID", a.approval_id.clone()),
+        ("Approver", a.approver.clone()),
+        ("Binding digest", a.binding_digest.clone()),
+        ("Approved at", a.approved_at.clone()),
+    ])
+}
+
+pub(crate) fn pack(p: &CapabilityPackSummary) -> String {
+    lines(&[
+        ("Pack ID", p.pack_id.clone()),
+        ("Enabled", yes(p.enabled)),
+        ("Version", p.version.clone()),
+        ("ABI version", format!("{}.{}", p.abi_major, p.abi_minor)),
+        ("Risk class", p.risk_class.clone()),
+        ("Binary digest", p.binary_sha256.clone()),
+        ("Signer key ID", p.signer_key_id.clone()),
+        ("Entitled", yes(p.entitled)),
+        ("Console enabled", yes(p.console_enabled)),
+        ("Locally allowed", yes(p.local_allowed)),
+    ])
+}
+
+/// Capability list output.
+#[derive(Debug, Serialize)]
+pub(crate) struct PackList {
+    pub(crate) abi_major: u16,
+    pub(crate) abi_minor: u16,
+    pub(crate) packs: Vec<CapabilityPackSummary>,
+}
+
+pub(crate) fn packs(l: &PackList) -> String {
+    let mut out = lines(&[
+        (
+            "Host ABI version",
+            format!("{}.{}", l.abi_major, l.abi_minor),
+        ),
+        ("Registered packs", l.packs.len().to_string()),
+    ]);
+    for p in &l.packs {
+        out.push('\n');
+        out.push_str(&pack(p));
+    }
+    out
+}
+
+pub(crate) fn model(m: &neuronedge_osd::ipc::ModelStatusPayload) -> String {
+    lines(&[
+        ("Loaded", yes(m.loaded)),
+        ("SHA-256", or_none(m.model_sha256.as_ref())),
+        ("Pinned", yes(m.pinned)),
+        (
+            "Sessions",
+            format!("{}/{}", m.active_sessions, m.max_sessions),
+        ),
+        ("Memory", m.memory_scrub_scope.clone()),
+    ])
+}
+pub(crate) fn bench(b: &crate::Benchmark) -> String {
+    lines(&[
+        ("SHA-256", b.model_sha256.clone()),
+        ("Pinned", yes(b.pinned)),
+        ("Backend", b.backend.into()),
+        ("Quantization", b.quant.clone()),
+        ("TTFT (ms)", format!("{:.3}", b.ttft_ms)),
+        ("Decode tokens", b.decode_tokens.to_string()),
+        ("Tokens/s", format!("{:.2}", b.decode_tok_per_sec)),
+    ])
+}

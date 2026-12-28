@@ -1,0 +1,57 @@
+[package]
+name = "neuronedge-os-cli"
+description = "NeuronEdge OS Phase 0 operator and auditor CLI (verify-receipt, status, grant inspect, approve, capability)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+rust-version = "1.98"
+build = "../../scripts/link-provider.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+neuronedge-os-lane-wasm.workspace = true
+neuronedge-os-lane-posix.workspace = true
+neuronedge-os-infer = { workspace = true, features = ["std", "simd"] }
+neuronedge-os-types.workspace = true
+neuronedge-os-crypto-traits.workspace = true
+neuronedge-os-policy.workspace = true
+neuronedge-os-receipts.workspace = true
+neuronedge-os-crypto-fips.workspace = true
+neuronedge-os-sandbox.workspace = true
+neuronedge-osd.workspace = true
+
+task-runtime-core.workspace = true
+task-runtime-runtime.workspace = true
+
+aws-lc-rs.workspace = true
+clap.workspace = true
+hex.workspace = true
+serde = { workspace = true, features = ["std"] }
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+neuronedge-os-infer = { path = "../neuronedge-os-infer", features = ["std", "simd", "test-fixtures"] }
+tempfile.workspace = true
+
+[[bin]]
+name = "neuronedge-os-cli"
+path = "src/main.rs"
+
+[features]
+default = []
+fips = [
+    "neuronedge-os-lane-wasm/fips",
+    "neuronedge-os-lane-posix/fips",
+    "neuronedge-os-crypto-fips/fips",
+    "neuronedge-osd/fips",
+    "task-runtime-runtime/fips",
+    "task-runtime-core/fips",
+    "aws-lc-rs/fips",
+]

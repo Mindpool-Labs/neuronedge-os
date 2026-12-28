@@ -1,0 +1,64 @@
+[package]
+name = "neuronedge-os-conformance"
+description = "NeuronEdge OS Phase 0 automated conformance suite verifying all 8 observable exit gates and published OAGS/OIPS vectors."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+rust-version = "1.98"
+build = "../../scripts/link-provider.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+neuronedge-os-types.workspace = true
+neuronedge-os-crypto-traits.workspace = true
+neuronedge-os-policy.workspace = true
+neuronedge-os-receipts.workspace = true
+neuronedge-os-oips.workspace = true
+neuronedge-os-crypto-fips.workspace = true
+neuronedge-os-egress.workspace = true
+neuronedge-os-sandbox.workspace = true
+neuronedge-osd.workspace = true
+
+task-runtime-core.workspace = true
+task-runtime-store.workspace = true
+task-runtime-adapters.workspace = true
+task-runtime-runtime.workspace = true
+
+async-trait.workspace = true
+aws-lc-rs.workspace = true
+hex.workspace = true
+rustls.workspace = true
+serde = { workspace = true, features = ["std"] }
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+neuronedge-os-lane-wasm.workspace = true
+neuronedge-os-lane-posix = { workspace = true, features = ["test-driver"] }
+rustix.workspace = true
+neuronedge-os-infer-simd.workspace = true
+base64 = "0.22"
+neuronedge-os-egress = { path = "../neuronedge-os-egress", features = ["test-loopback"] }
+neuronedge-os-infer = { path = "../neuronedge-os-infer", features = ["std", "simd", "test-fixtures"] }
+rcgen.workspace = true
+tempfile.workspace = true
+
+[features]
+default = []
+fips = [
+    "neuronedge-os-crypto-fips/fips",
+    "neuronedge-os-egress/fips",
+    "neuronedge-osd/fips",
+    "task-runtime-runtime/fips",
+    "task-runtime-adapters/fips",
+    "task-runtime-core/fips",
+    "aws-lc-rs/fips",
+]

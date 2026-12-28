@@ -1,0 +1,204 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    working-directory: neuronedge-os
+
+jobs:
+  tier1-and-workspace:
+    name: Tier-1 no_std & Workspace Gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: neuronedge-os
+      - uses: actions/checkout@v4
+        with:
+          repository: Mindpool-Labs/task-runtime
+          ref: ${{ vars.TASK_RUNTIME_REF || 'dev' }}
+          path: task-runtime
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-none
+          components: clippy, rustfmt
+      - name: Check Tier-1 crates for x86_64-unknown-none
+        run: |
+          cargo check --locked --target x86_64-unknown-none \
+            -p neuronedge-os-types \
+            -p neuronedge-os-crypto-traits \
+            -p neuronedge-os-policy \
+            -p neuronedge-os-receipts \
+            -p neuronedge-os-oips \
+            -p neuronedge-os-infer \
+            -p neuronedge-os-infer-simd \
+            -p neuronedge-os-hal
+          cargo check --locked --target x86_64-unknown-none \
+            -p neuronedge-os-infer --features simd
+          RUSTFLAGS='--cfg aes_force_soft --cfg polyval_force_soft --cfg curve25519_dalek_backend="serial"' \
+            cargo build --locked --release --target x86_64-unknown-none \
+            -p neuronedge-os-crypto-nostd \
+            -p neuronedge-os-hal \
+            -p neuronedge-os-pvh-core
+          cargo clippy --locked --target x86_64-unknown-none -p neuronedge-os-hal -- -D warnings
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy (-D warnings)
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked -p neuronedge-os-infer -p neuronedge-os-infer-simd --all-features --all-targets -- -D warnings
+      - name: Workspace tests
+        run: |
+          cargo test --locked --workspace
+          cargo test --locked -p neuronedge-os-infer --features std,simd,test-fixtures
+      - name: Test permit handoff to pinned TLS
+        run: python3 crates/neuronedge-osd/src/test_permit_tls.py
+      - name: Public boundary and safety check
+        run: ./scripts/check-public-boundary.sh
+
+  fips-capable-gate:
+    name: FIPS-Capable Crypto Gate (aws-lc-fips-sys)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: neuronedge-os
+      - uses: actions/checkout@v4
+        with:
+          repository: Mindpool-Labs/task-runtime
+          ref: ${{ vars.TASK_RUNTIME_REF || 'dev' }}
+          path: task-runtime
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: Install build tools (cmake)
+        run: sudo apt-get update && sudo apt-get install -y cmake
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Verify zero forbidden crypto dependencies or tls12 in FIPS graph
+        run: |
+          TREE="$(cargo tree --color never --locked -p neuronedge-os-crypto-fips -p neuronedge-os-egress -p neuronedge-os-lane-wasm -p neuronedge-os-lane-posix -p neuronedge-osd -p neuronedge-os-cli -p neuronedge-os-conformance --features fips -e normal -f '{p} {f}')"
+          echo "$TREE"
+          if echo "$TREE" | grep -E '(^|[[:space:]])(ring|ed25519-dalek|curve25519-dalek|x25519-dalek|neuronedge-os-crypto-nostd|neuronedge-os-pvh-core|oags-browser-core|wasmtime|wat)[[:space:]]|tls12|test-loopback|test-driver'; then
+            echo "ERROR: Forbidden dependency or feature in the production FIPS graph" >&2
+            exit 1
+          fi
+      - name: FIPS Clippy (-D warnings)
+        run: cargo clippy --locked -p neuronedge-os-crypto-fips --features fips --all-targets -- -D warnings
+      - name: FIPS startup self-test and provider tests
+        run: cargo test --locked -p neuronedge-os-crypto-fips --features fips
+      - name: FIPS egress lint and tests
+        run: |
+          cargo clippy --locked -p neuronedge-os-egress --features fips --all-targets -- -D warnings
+          cargo test --locked -p neuronedge-os-egress --features fips
+      - name: FIPS lane libraries
+        run: |
+          cargo clippy --locked -p neuronedge-os-lane-wasm -p neuronedge-os-lane-posix --features fips --all-targets -- -D warnings
+          cargo test --locked -p neuronedge-os-lane-wasm -p neuronedge-os-lane-posix --features fips
+      - name: FIPS daemon, CLI and conformance
+        run: |
+          cargo clippy --locked -p neuronedge-osd -p neuronedge-os-cli -p neuronedge-os-conformance --features fips --all-targets -- -D warnings
+          cargo test --locked -p neuronedge-osd -p neuronedge-os-cli --features fips
+          cargo test --locked -p neuronedge-os-conformance --features fips --lib --test phase0_exit_gates --test phase1_exit_gates
+
+  phase3-lanes-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: neuronedge-os
+      - uses: actions/checkout@v4
+        with:
+          repository: Mindpool-Labs/task-runtime
+          ref: ${{ vars.TASK_RUNTIME_REF || 'dev' }}
+          path: task-runtime
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build compiler-free worker and separate precompiler
+        run: |
+          cargo build --locked -p neuronedge-os-wasm-worker --bin neuronedge-os-wasm-worker
+          cp target/debug/neuronedge-os-wasm-worker "$RUNNER_TEMP/worker"
+          echo "NEURONEDGE_OS_TEST_RUNTIME_WORKER=$RUNNER_TEMP/worker" >> "$GITHUB_ENV"
+          cargo build --locked -p neuronedge-os-wasm-worker --bin neuronedge-os-wasm-precompile --features precompile
+      - name: Exercise both lanes and Phase 3 exit gates
+        run: |
+          cargo test --locked -p neuronedge-os-wasm-worker
+          cargo test --locked -p neuronedge-os-wasm-worker --features fips
+          cargo build --locked -p neuronedge-os-wasm-worker --bin neuronedge-os-wasm-worker --features fips
+          cp target/debug/neuronedge-os-wasm-worker "$RUNNER_TEMP/worker-fips"
+          NEURONEDGE_OS_TEST_RUNTIME_WORKER="$RUNNER_TEMP/worker-fips" cargo test --locked -p neuronedge-os-wasm-worker --features fips,precompile --test lane round_trip
+          cargo test --locked -p neuronedge-os-lane-wasm -p neuronedge-os-wasm-worker --features precompile
+          cargo test --locked -p neuronedge-os-lane-posix --features test-driver
+          cargo test --locked -p neuronedge-os-conformance --test phase3_exit_gates
+
+  llama-cpp-parity:
+    name: Pinned llama.cpp Greedy CPU Parity Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: neuronedge-os
+      - uses: actions/checkout@v4
+        with:
+          repository: Mindpool-Labs/task-runtime
+          ref: ${{ vars.TASK_RUNTIME_REF || 'dev' }}
+          path: task-runtime
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build pinned llama.cpp reference (commit 7b923e60a)
+        working-directory: .
+        run: |
+          sudo apt-get update && sudo apt-get install -y cmake g++
+          git clone --filter=blob:none https://github.com/ggml-org/llama.cpp.git llama.cpp
+          git -C llama.cpp checkout 7b923e60a
+          cmake -S llama.cpp -B llama.cpp/build -DBUILD_SHARED_LIBS=OFF -DLLAMA_CURL=OFF -DGGML_NATIVE=OFF -DLLAMA_BUILD_IS_DEV=OFF
+          cmake --build llama.cpp/build --target llama-completion llama-tokenize -j "$(nproc)"
+          ./llama.cpp/build/bin/llama-completion --version
+          ./llama.cpp/build/bin/llama-tokenize --version
+      - name: Run required greedy CPU parity suite
+        env:
+          LLAMA_CPP_BIN: ${{ github.workspace }}/llama.cpp/build/bin/llama-completion
+          NEURONEDGE_OS_REQUIRE_PARITY: "1"
+        run: |
+          cargo test --locked -p neuronedge-os-infer --all-features --test llama_cpp_parity -- --nocapture
+          cargo test --locked -p neuronedge-os-conformance --test phase1_exit_gates -- --nocapture
+
+  pvh-microvm-gate:
+    name: Phase 2 Zero-Linux PVH MicroVM Gate (QEMU)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: neuronedge-os
+      - uses: actions/checkout@v4
+        with:
+          repository: Mindpool-Labs/task-runtime
+          ref: ${{ vars.TASK_RUNTIME_REF || 'dev' }}
+          path: task-runtime
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-none
+          components: clippy, rustfmt
+      - name: Install QEMU x86-64
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86
+      - name: Format, Clippy, and release ELF build for neuronedge-os-pvh
+        run: |
+          cargo fmt --manifest-path crates/neuronedge-os-pvh/Cargo.toml -- --check
+          cargo clippy --locked --manifest-path crates/neuronedge-os-pvh/Cargo.toml --target x86_64-unknown-none -- -D warnings
+          cargo build --locked --manifest-path crates/neuronedge-os-pvh/Cargo.toml --release --target x86_64-unknown-none
+      - name: Run required live QEMU PVH conformance gates
+        env:
+          NEURONEDGE_OS_REQUIRE_QEMU: "1"
+        run: |
+          cargo test --locked -p neuronedge-os-hal -p neuronedge-os-crypto-nostd -p neuronedge-os-pvh-core
+          cargo test --locked -p neuronedge-os-conformance --test phase2_exit_gates -- --nocapture

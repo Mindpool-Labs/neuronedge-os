@@ -1,0 +1,45 @@
+[package]
+name = "neuronedge-os-wasm-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "../../scripts/link-provider.rs"
+
+[features]
+default = []
+precompile = ["wasmtime/cranelift", "wasmtime/wat"]
+fips = ["neuronedge-os-crypto-fips/fips", "neuronedge-os-lane-wasm/fips"]
+
+[dependencies]
+aws-lc-rs.workspace = true
+zeroize = { workspace = true, features = ["serde"] }
+neuronedge-os-crypto-fips.workspace = true
+neuronedge-os-crypto-traits.workspace = true
+hex.workspace = true
+serde_json.workspace = true
+base64 = "0.22"
+rustix = { workspace = true, features = ["thread"] }
+neuronedge-os-lane-wasm = { path = "../neuronedge-os-lane-wasm" }
+wasmtime = { version = "=52.0.1", default-features = false, features = ["runtime", "std"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"
+seccompiler = "0.5"
+libc = "0.2"
+
+[dev-dependencies]
+async-trait.workspace = true
+neuronedge-os-types.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+[[bin]]
+name = "neuronedge-os-wasm-precompile"
+path = "src/precompile.rs"
+required-features = ["precompile"]

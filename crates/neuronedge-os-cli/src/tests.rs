@@ -1,0 +1,1820 @@
+use super::*;
+use crate::verify::TrustAnchorFile;
+use neuronedge_os_crypto_fips::{FipsEd25519Signer, FipsHasher};
+use neuronedge_os_crypto_traits::Ed25519Signer;
+use neuronedge_os_receipts::{
+    state_roots, CheckpointAnchor, EpochLink, ExternalCheckpoint, ReceiptEntry, ReceiptError,
+    ReceiptKind,
+};
+use neuronedge_os_types::{ActionId, DatabaseEpoch, LedgerId, Sha256Digest, TimestampMs};
+use neuronedge_osd::ipc::*;
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+type Test<T = ()> = Result<T, Box<dyn std::error::Error>>;
+const ZERO: Sha256Digest = Sha256Digest::from_bytes([0; 32]);
+
+fn err<E: std::fmt::Debug>(e: E) -> Box<dyn std::error::Error> {
+    format!("{e:?}").into()
+}
+fn id(prefix: &str) -> String {
+    format!("{prefix}_{:032x}", 1)
+}
+
+struct Fixture {
+    writer: FipsEd25519Signer,
+    external: FipsEd25519Signer,
+    entries: Vec<ReceiptEntry>,
+}
+impl Fixture {
+    fn new() -> Test<Self> {
+        let writer = FipsEd25519Signer::generate("writer").map_err(err)?.0;
+        let external = FipsEd25519Signer::generate("external").map_err(err)?.0;
+        let entries = chain(&writer).map_err(err)?;
+        Ok(Self {
+            writer,
+            external,
+            entries,
+        })
+    }
+    fn checkpoint(
+        &self,
+        n: usize,
+        previous: Option<CheckpointAnchor>,
+        epoch_link: Option<EpochLink>,
+    ) -> Test<ExternalCheckpoint> {
+        let prefix = &self.entries[..n];
+        let last = prefix.last().ok_or("empty prefix")?;
+        let (approvals, holds) = state_roots(prefix, None, &FipsHasher);
+        ExternalCheckpoint {
+            ledger_id: last.ledger_id.clone(),
+            database_epoch: last.database_epoch.clone(),
+            confirmed_seq: last.seq,
+            head_hash: last.entry_hash,
+            previous_confirmed: None,
+            consumed_approvals_digest: approvals,
+            active_reservations_digest: holds,
+            checkpointed_at: last.timestamp_ms,
+            checkpoint_key_id: String::new(),
+            sink_challenge: [7; 32],
+            epoch_link,
+            signature: [0; 64],
+        }
+        .sign(previous, &FipsHasher, &self.external)
+        .map_err(err)
+    }
+    fn bundle(&self, n: usize, cp: Option<&ExternalCheckpoint>) -> ReceiptExportPayload {
+        ReceiptExportPayload {
+            has_more: false,
+            total_entries: n as u64,
+            schema_version: verify::BUNDLE_SCHEMA.into(),
+            ledger_id: id("ldg"),
+            database_epoch: id("ep"),
+            writer_key_id: "writer".into(),
+            writer_public_key_hex: hex::encode(self.writer.public_key()),
+            checkpoint_key_id: "external".into(),
+            checkpoint_public_key_hex: hex::encode(self.external.public_key()),
+            entries: self.entries[..n].iter().map(wire_entry).collect(),
+            checkpoint: cp.map(wire_checkpoint),
+            expected_previous_confirmed: None,
+            expected_epoch_link: None,
+        }
+    }
+}
+fn chain(writer: &FipsEd25519Signer) -> Result<Vec<ReceiptEntry>, ReceiptError> {
+    let mut entries: Vec<ReceiptEntry> = Vec::new();
+    for (i, kind) in [
+        ReceiptKind::IntentRecorded,
+        ReceiptKind::BudgetReserved,
+        ReceiptKind::ApprovalConsumed,
+        ReceiptKind::DispatchStarted,
+        ReceiptKind::DispatchOutcomeKnown,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        entries.push(
+            ReceiptEntry {
+                seq: i as u64 + 1,
+                ledger_id: LedgerId::parse(&id("ldg"))?,
+                database_epoch: DatabaseEpoch::parse(&id("ep"))?,
+                action_id: ActionId::parse(&id("act"))?,
+                kind,
+                timestamp_ms: TimestampMs::new(42)?,
+                payload_digest: ZERO,
+                consumed_nonce: (kind == ReceiptKind::ApprovalConsumed).then(|| "nonce".into()),
+                prev_hash: entries.last().map_or(ZERO, |e| e.entry_hash),
+                entry_hash: ZERO,
+                signer_key_id: String::new(),
+                signature: [0; 64],
+            }
+            .sign(&FipsHasher, writer)?,
+        );
+    }
+    Ok(entries)
+}
+fn wire_entry(e: &ReceiptEntry) -> SerializedReceiptEntry {
+    SerializedReceiptEntry {
+        seq: e.seq,
+        ledger_id: e.ledger_id.as_str().into(),
+        database_epoch: e.database_epoch.as_str().into(),
+        action_id: e.action_id.as_str().into(),
+        kind: match e.kind {
+            ReceiptKind::GrantIssued => "grant_issued",
+            ReceiptKind::IntentRecorded => "intent_recorded",
+            ReceiptKind::BudgetReserved => "budget_reserved",
+            ReceiptKind::ApprovalConsumed => "approval_consumed",
+            ReceiptKind::DispatchStarted => "dispatch_started",
+            ReceiptKind::DispatchOutcomeKnown => "dispatch_outcome_known",
+            ReceiptKind::DispatchOutcomeUnknown => "dispatch_outcome_unknown",
+            ReceiptKind::Reconciled => "reconciled",
+            ReceiptKind::Revoked => "revoked",
+        }
+        .into(),
+        timestamp_ms: e.timestamp_ms.get(),
+        payload_digest: e.payload_digest.to_oags_string(),
+        consumed_nonce: e.consumed_nonce.clone(),
+        prev_hash: e.prev_hash.to_oags_string(),
+        entry_hash: e.entry_hash.to_oags_string(),
+        signer_key_id: e.signer_key_id.clone(),
+        signature_hex: hex::encode(e.signature),
+    }
+}
+fn wire_anchor(a: &CheckpointAnchor) -> SerializedCheckpointAnchor {
+    SerializedCheckpointAnchor {
+        seq: a.seq,
+        head_hash: a.head_hash.to_oags_string(),
+    }
+}
+fn wire_link(l: &EpochLink) -> SerializedEpochLink {
+    SerializedEpochLink {
+        previous_epoch: l.previous_epoch.as_str().into(),
+        previous_confirmed_seq: l.previous_confirmed_seq,
+        previous_head_hash: l.previous_head_hash.to_oags_string(),
+    }
+}
+fn wire_checkpoint(c: &ExternalCheckpoint) -> SerializedExternalCheckpoint {
+    SerializedExternalCheckpoint {
+        ledger_id: c.ledger_id.as_str().into(),
+        database_epoch: c.database_epoch.as_str().into(),
+        confirmed_seq: c.confirmed_seq,
+        head_hash: c.head_hash.to_oags_string(),
+        previous_confirmed: c.previous_confirmed.as_ref().map(wire_anchor),
+        consumed_approvals_digest: c.consumed_approvals_digest.to_oags_string(),
+        active_reservations_digest: c.active_reservations_digest.to_oags_string(),
+        checkpointed_at: c.checkpointed_at.get(),
+        checkpoint_key_id: c.checkpoint_key_id.clone(),
+        sink_challenge_hex: hex::encode(c.sink_challenge),
+        epoch_link: c.epoch_link.as_ref().map(wire_link),
+        signature_hex: hex::encode(c.signature),
+    }
+}
+
+const UNPINNED: &str = "--unpinned-consistency-check";
+
+/// Run `verify-receipt` in both output modes. Exit codes must agree.
+fn verify_file(path: &Path, extra: &[&str]) -> Test<(Value, String, u8)> {
+    let mut args: Vec<OsString> = vec![
+        "neuronedge-os-cli".into(),
+        "verify-receipt".into(),
+        "--bundle".into(),
+        path.into(),
+    ];
+    args.extend(extra.iter().map(OsString::from));
+    let human = run(args.clone());
+    args.push("--json".into());
+    let machine = run(args);
+    assert_eq!(human.exit_code, machine.exit_code);
+    Ok((
+        serde_json::from_str(&machine.stdout)?,
+        human.stdout,
+        human.exit_code,
+    ))
+}
+/// The record an auditor would hold for this ledger.
+fn trust_anchor(p: &ReceiptExportPayload) -> TrustAnchorFile {
+    TrustAnchorFile {
+        ledger_id: p.ledger_id.clone(),
+        database_epoch: p.database_epoch.clone(),
+        writer_key_id: p.writer_key_id.clone(),
+        writer_public_key_hex: p.writer_public_key_hex.clone(),
+        checkpoint_key_id: p.checkpoint_key_id.clone(),
+        checkpoint_public_key_hex: p.checkpoint_public_key_hex.clone(),
+        expected_previous_confirmed: p.expected_previous_confirmed.clone(),
+        expected_epoch_link: p.expected_epoch_link.clone(),
+        min_confirmed_seq: None,
+    }
+}
+fn verify_pinned(
+    p: &ReceiptExportPayload,
+    anchor: &TrustAnchorFile,
+    extra: &[&str],
+) -> Test<(Value, String, u8)> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("bundle.json");
+    std::fs::write(&path, serde_json::to_vec(p)?)?;
+    let pin = dir.path().join("anchor.json");
+    std::fs::write(&pin, serde_json::to_vec(anchor)?)?;
+    let mut args = vec!["--trust-anchor", pin.to_str().ok_or("path")?];
+    args.extend(extra);
+    verify_file(&path, &args)
+}
+/// Verify against an anchor that agrees with the bundle.
+fn verify(p: &ReceiptExportPayload, extra: &[&str]) -> Test<(Value, String, u8)> {
+    verify_pinned(p, &trust_anchor(p), extra)
+}
+fn verify_unpinned(p: &ReceiptExportPayload, extra: &[&str]) -> Test<(Value, String, u8)> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("bundle.json");
+    std::fs::write(&path, serde_json::to_vec(p)?)?;
+    let mut args = vec![UNPINNED];
+    args.extend(extra);
+    verify_file(&path, &args)
+}
+
+#[test]
+fn argument_definitions_are_consistent() {
+    use clap::CommandFactory;
+    Cli::command().debug_assert();
+}
+
+#[test]
+fn fully_confirmed_chain_is_verified() -> Test {
+    let f = Fixture::new()?;
+    let p = f.bundle(5, Some(&f.checkpoint(5, None, None)?));
+    for extra in [&[][..], &["--strict-confirmed"]] {
+        let (report, human, exit) = verify(&p, extra)?;
+        assert_eq!(exit, 0);
+        assert_eq!(report["status"], "verified");
+        assert_eq!(report["verified_head_seq"], 5);
+        assert_eq!(report["confirmed_checkpoint_seq"], 5);
+        assert_eq!(report["checkpoint_key_id"], "external");
+        assert_eq!(report["unconfirmed_suffix_count"], 0);
+        assert_eq!(report["trust_anchor_source"], "pinned_trust_anchor");
+        assert!(!human.contains("UNCONFIRMED"));
+        assert!(!human.contains("NOT AUTHENTICATED"));
+    }
+    Ok(())
+}
+
+#[test]
+fn suffix_is_reported_as_unconfirmed() -> Test {
+    let f = Fixture::new()?;
+    let p = f.bundle(5, Some(&f.checkpoint(3, None, None)?));
+    let (report, human, exit) = verify(&p, &[])?;
+    assert_eq!(exit, 0);
+    assert_eq!(report["status"], "verified_with_unconfirmed_suffix");
+    assert_eq!(report["confirmed_checkpoint_seq"], 3);
+    assert_eq!(report["unconfirmed_suffix_count"], 2);
+    let suffix = report["unconfirmed_entries"].as_array().ok_or("no array")?;
+    assert_eq!(
+        suffix.iter().map(|e| &e["seq"]).collect::<Vec<_>>(),
+        [&json!(4), &json!(5)]
+    );
+    assert!(suffix.iter().all(|e| e["confirmation"] == "UNCONFIRMED"));
+    assert!(human.contains("WARNING: 2 entries are UNCONFIRMED"));
+    assert!(human.contains("UNCONFIRMED seq 4"));
+    assert!(human.contains("UNCONFIRMED seq 5"));
+    assert!(!human.contains("UNCONFIRMED seq 3"));
+    assert_eq!(
+        verify(&p, &["--strict-confirmed"])?.2,
+        EXIT_UNCONFIRMED_SUFFIX
+    );
+    // Without any checkpoint, nothing is confirmed.
+    let (report, _, exit) = verify(&f.bundle(5, None), &[])?;
+    assert_eq!((exit, &report["unconfirmed_suffix_count"]), (0, &json!(5)));
+    assert_eq!(report["confirmed_checkpoint_seq"], Value::Null);
+    Ok(())
+}
+
+#[test]
+fn tampering_is_detected() -> Test {
+    let f = Fixture::new()?;
+    let clean = f.bundle(5, Some(&f.checkpoint(5, None, None)?));
+    let other = format!("sha-256:{}", "11".repeat(32));
+    let mut payload = clean.clone();
+    payload.entries[1].payload_digest = other.clone();
+    let mut hash = clean.clone();
+    hash.entries[1].entry_hash = other;
+    let mut signature = clean.clone();
+    signature.entries[1].signature_hex = "00".repeat(64);
+    let mut dropped = clean;
+    dropped.entries.remove(1);
+    for p in [payload, hash, signature, dropped] {
+        let (report, _, exit) = verify(&p, &[])?;
+        assert_eq!(report["status"], "tampered");
+        assert_eq!(report["verified_head_seq"], 0);
+        assert_eq!(exit, EXIT_EVIDENCE_REJECTED);
+        let (report, _, exit) = verify_unpinned(&p, &[])?;
+        assert_eq!(report["status"], "tampered");
+        assert_eq!(exit, EXIT_EVIDENCE_REJECTED);
+    }
+    Ok(())
+}
+
+#[test]
+fn rollback_is_detected() -> Test {
+    let f = Fixture::new()?;
+    let behind = f.bundle(3, Some(&f.checkpoint(5, None, None)?));
+    // A withheld checkpoint cannot hide a known anchor.
+    let mut withheld = f.bundle(3, None);
+    withheld.expected_previous_confirmed = Some(wire_anchor(&CheckpointAnchor {
+        seq: 3,
+        head_hash: f.entries[2].entry_hash,
+    }));
+    for p in [behind, withheld] {
+        let (report, _, exit) = verify(&p, &[])?;
+        assert_eq!(report["status"], "rollback_detected");
+        assert_eq!(report["confirmed_checkpoint_seq"], Value::Null);
+        assert_eq!(exit, EXIT_EVIDENCE_REJECTED);
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_writer_and_checkpoint_key_is_refused() -> Test {
+    let mut f = Fixture::new()?;
+    let mut same_id = f.bundle(5, None);
+    same_id.checkpoint_key_id = "writer".into();
+    // Same key material under two identities, with a checkpoint it validly signs.
+    let (shared, der) = FipsEd25519Signer::generate("writer").map_err(err)?;
+    f.external = FipsEd25519Signer::from_pkcs8("external", der.as_slice()).map_err(err)?;
+    f.entries = chain(&shared).map_err(err)?;
+    f.writer = shared;
+    let cp = f.checkpoint(5, None, None)?;
+    for p in [same_id, f.bundle(5, Some(&cp)), f.bundle(5, None)] {
+        let (report, _, exit) = verify(&p, &[])?;
+        assert_eq!(report["status"], "invalid");
+        assert!(report["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("key separation")));
+        assert_eq!(exit, EXIT_EVIDENCE_REJECTED);
+    }
+    Ok(())
+}
+
+#[test]
+fn anchors_and_epoch_links_are_checked() -> Test {
+    let f = Fixture::new()?;
+    let previous = CheckpointAnchor {
+        seq: 3,
+        head_hash: f.entries[2].entry_hash,
+    };
+    let link = EpochLink {
+        previous_epoch: DatabaseEpoch::parse(&format!("ep_{:032x}", 2)).map_err(err)?,
+        previous_confirmed_seq: 9,
+        previous_head_hash: ZERO,
+    };
+    let cp = f.checkpoint(5, Some(previous), Some(link.clone()))?;
+    let mut p = f.bundle(5, Some(&cp));
+    // The anchor must state the link that the checkpoint signs.
+    assert_eq!(verify(&p, &[])?.2, EXIT_EVIDENCE_REJECTED);
+    p.expected_epoch_link = Some(wire_link(&link));
+    p.expected_previous_confirmed = Some(wire_anchor(&previous));
+    let (report, human, exit) = verify(&p, &[])?;
+    assert_eq!((exit, &report["status"]), (0, &json!("verified")));
+    assert_eq!(report["epoch_link"]["previous_confirmed_seq"], 9);
+    assert!(human.contains("Epoch link"));
+    Ok(())
+}
+
+#[test]
+fn malformed_bundles_fail_closed() -> Test {
+    let f = Fixture::new()?;
+    let clean = f.bundle(5, Some(&f.checkpoint(5, None, None)?));
+    let mut cases = vec![clean.clone(); 6];
+    cases[0].schema_version = "neuronedge-os-receipt-export/v2".into();
+    cases[1].writer_public_key_hex = "AB".repeat(32);
+    cases[2].entries[0].signature_hex.pop();
+    cases[3].entries[0].kind = "unknown".into();
+    cases[4].checkpoint_public_key_hex = "zz".repeat(32);
+    cases[5].entries[0].timestamp_ms = u64::MAX;
+    for p in &cases {
+        let (report, _, exit) = verify(p, &[])?;
+        assert_eq!(report["status"], "invalid");
+        assert_eq!(exit, EXIT_EVIDENCE_REJECTED);
+    }
+
+    let dir = tempfile::tempdir()?;
+    let good = dir.path().join("good.json");
+    std::fs::write(&good, serde_json::to_vec(&clean)?)?;
+    assert_eq!(verify_file(&good, &[UNPINNED])?.2, EXIT_UNPINNED);
+    let link = dir.path().join("link.json");
+    std::os::unix::fs::symlink(&good, &link)?;
+    let empty = dir.path().join("empty.json");
+    std::fs::write(&empty, "")?;
+    let garbage = dir.path().join("garbage.json");
+    std::fs::write(&garbage, "{")?;
+    let large = dir.path().join("large.json");
+    std::fs::File::create(&large)?.set_len(verify::MAX_BUNDLE_BYTES + 1)?;
+    for (path, why) in [
+        (link, "symbolic link"),
+        (empty, "empty"),
+        (garbage, "not valid JSON"),
+        (large, "limit"),
+        (dir.path().into(), "not a regular file"),
+        (dir.path().join("missing"), "cannot read"),
+    ] {
+        let (report, _, exit) = verify_file(&path, &[UNPINNED])?;
+        assert_eq!(report["status"], "invalid");
+        assert!(
+            report["reason"].as_str().is_some_and(|r| r.contains(why)),
+            "{report}"
+        );
+        assert_eq!(exit, EXIT_EVIDENCE_REJECTED);
+    }
+    Ok(())
+}
+
+#[test]
+fn untrusted_text_cannot_forge_output() -> Test {
+    let f = Fixture::new()?;
+    let mut p = f.bundle(5, None);
+    p.writer_key_id = "x\nVerification status: verified\u{1b}[2J".into();
+    let (_, human, exit) = verify(&p, &[])?;
+    assert_eq!(exit, EXIT_EVIDENCE_REJECTED);
+    assert_eq!(
+        human
+            .lines()
+            .filter(|l| l.starts_with("Verification status"))
+            .count(),
+        1
+    );
+    assert!(!human.contains('\u{1b}'));
+    Ok(())
+}
+
+#[test]
+fn local_status_is_honest() -> Test {
+    for args in [
+        &["neuronedge-os-cli", "status", "--local", "--json"][..],
+        &["neuronedge-os-cli", "status", "--json"],
+    ] {
+        let out = run(args.iter().copied());
+        assert_eq!(out.exit_code, 0);
+        let s: Value = serde_json::from_str(&out.stdout)?;
+        let label = s["fips_label"].as_str().ok_or("no label")?;
+        assert!(label.contains("not CMVP-validated"));
+        assert_eq!(s["fips_active"], cfg!(feature = "fips"));
+        assert_eq!(
+            label.starts_with("FIPS-capable via mindpool-fips"),
+            cfg!(feature = "fips")
+        );
+        assert_eq!(
+            s["platform_posture"],
+            if cfg!(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )) {
+                "linux_hardened_host"
+            } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                "macos_uncredentialed_preview"
+            } else {
+                "unsupported_platform"
+            }
+        );
+        assert_eq!(s["confinement_verified"], false);
+        assert_eq!(s["live_credentials_permitted"], false);
+        assert_eq!(s["untrusted_tool_launch_disabled"], true);
+    }
+    let human = run(["neuronedge-os-cli", "status", "--local"]);
+    assert!(human.stdout.contains("not CMVP-validated"));
+    let both = run(["neuronedge-os-cli", "status", "--local", "--socket", "s"]);
+    assert_eq!(both.exit_code, EXIT_USAGE);
+    Ok(())
+}
+
+struct Mock {
+    dir: tempfile::TempDir,
+    server: JoinHandle<std::io::Result<String>>,
+}
+impl Mock {
+    /// Serve one connection with raw response bytes.
+    fn raw(response: Vec<u8>) -> Test<Self> {
+        let dir = tempfile::tempdir()?;
+        let listener = UnixListener::bind(dir.path().join("d.sock"))?;
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept()?;
+            let mut line = String::new();
+            BufReader::new(stream.try_clone()?).read_line(&mut line)?;
+            // The client may hang up as soon as it rejects a frame.
+            let _ = stream.write_all(&response);
+            Ok(line)
+        });
+        Ok(Self { dir, server })
+    }
+    fn reply(response: &DaemonResponse) -> Test<Self> {
+        let mut bytes = serde_json::to_vec(response)?;
+        bytes.push(b'\n');
+        Self::raw(bytes)
+    }
+    fn ok(payload: ResponsePayload) -> Test<Self> {
+        Self::reply(&DaemonResponse::Ok { payload })
+    }
+    fn socket(&self) -> PathBuf {
+        self.dir.path().join("d.sock")
+    }
+    /// Run a command and return its output with the request the daemon received.
+    fn run(self, args: &[&str]) -> Test<(CommandOutput, Value)> {
+        let out = run_with_socket(&self.socket(), args);
+        let line = self.server.join().map_err(|_| "mock daemon panicked")??;
+        assert!(line.ends_with('\n'));
+        Ok((out, serde_json::from_str(&line)?))
+    }
+}
+fn run_with_socket(socket: &Path, args: &[&str]) -> CommandOutput {
+    let mut all: Vec<OsString> = vec!["neuronedge-os-cli".into()];
+    all.extend(args.iter().map(OsString::from));
+    all.extend(["--socket".into(), socket.into()]);
+    run(all)
+}
+fn status_payload() -> StatusPayload {
+    StatusPayload {
+        lane_a_available: false,
+        lane_b_available: false,
+        infer_threads: 1,
+        fips_label: "FIPS-capable via mindpool-fips (not CMVP-validated)".into(),
+        fips_active: true,
+        compiled_with_fips_feature: true,
+        platform_posture: "linux_hardened_host".into(),
+        live_credentials_permitted: false,
+        landlock_active: true,
+        seccomp_active: true,
+        daemon_uid: 990,
+        caller_uid: 1000,
+        ledger_id: id("ldg"),
+        database_epoch: id("ep"),
+        latest_checkpoint_seq: Some(17),
+        checkpoint_key_id: "external".into(),
+        untrusted_tool_launch_disabled: true,
+    }
+}
+fn pack(enabled: bool) -> CapabilityPackSummary {
+    CapabilityPackSummary {
+        pack_id: "cap_browser".into(),
+        version: "1.0.0".into(),
+        abi_major: CAPABILITY_ABI_MAJOR,
+        abi_minor: CAPABILITY_ABI_MINOR,
+        risk_class: "side_effecting".into(),
+        binary_sha256: ZERO.to_oags_string(),
+        signer_key_id: "publisher".into(),
+        entitled: true,
+        console_enabled: true,
+        local_allowed: true,
+        enabled,
+    }
+}
+fn assertion_json() -> Value {
+    json!({
+        "credential_id": "credential",
+        "authenticator_data": [1, 2],
+        "client_data_json": [3],
+        "signature": [4, 5],
+    })
+}
+fn refused() -> DaemonResponse {
+    DaemonResponse::Err {
+        code: "denied".into(),
+        message: "not permitted".into(),
+    }
+}
+
+#[test]
+fn status_round_trip() -> Test {
+    let payload = status_payload();
+    let (out, request) =
+        Mock::ok(ResponsePayload::Status(payload.clone()))?.run(&["status", "--json"])?;
+    assert_eq!(request, json!({"method": "status"}));
+    assert_eq!(out.exit_code, 0);
+    assert_eq!(serde_json::from_str::<StatusPayload>(&out.stdout)?, payload);
+    let (out, _) = Mock::ok(ResponsePayload::Status(payload))?.run(&["status"])?;
+    for text in [
+        "not CMVP-validated",
+        "linux_hardened_host",
+        "17",
+        "Lane A available",
+        "Lane B available",
+        "Inference threads",
+    ] {
+        assert!(out.stdout.contains(text));
+    }
+    Ok(())
+}
+
+const GRANT: &[&str] = &[
+    "grant",
+    "inspect",
+    "--org-id",
+    "org",
+    "--grant-id",
+    "grant",
+    "--version",
+    "7",
+    "--json",
+];
+
+#[test]
+fn grant_inspect_round_trip() -> Test {
+    let payload = GrantInspectPayload {
+        org_id: "org".into(),
+        grant_id: "grant".into(),
+        grant_version: 7,
+        task_id: "task".into(),
+        issuer_subject: "issuer".into(),
+        subject: "subject".into(),
+        audience: "audience".into(),
+        actions: vec!["read".into()],
+        targets: vec!["target".into()],
+        required_approval_class: "hardware_key".into(),
+        policy_digest: ZERO.to_oags_string(),
+        not_before: "2026-01-01T00:00:00Z".into(),
+        expires_at: "2026-01-02T00:00:00Z".into(),
+        budget_limits: json!({"calls": 3}),
+        budget_usage: None,
+    };
+    let (out, request) = Mock::ok(ResponsePayload::Grant(payload.clone()))?.run(GRANT)?;
+    assert_eq!(
+        request,
+        json!({"method": "grant_inspect", "org_id": "org", "grant_id": "grant", "grant_version": 7})
+    );
+    assert_eq!(out.exit_code, 0);
+    assert_eq!(
+        serde_json::from_str::<GrantInspectPayload>(&out.stdout)?,
+        payload
+    );
+    // An answer about another grant or of another kind is refused.
+    let mut other = payload;
+    other.grant_version = 8;
+    for wrong in [
+        ResponsePayload::Grant(other),
+        ResponsePayload::Status(status_payload()),
+    ] {
+        let (out, _) = Mock::ok(wrong)?.run(GRANT)?;
+        assert_eq!(out.exit_code, EXIT_FAILURE);
+        assert!(out.stdout.contains("response_mismatch"));
+    }
+    Ok(())
+}
+
+#[test]
+fn daemon_refusal_is_nonzero() -> Test {
+    let (out, _) = Mock::reply(&refused())?.run(GRANT)?;
+    assert_eq!(out.exit_code, EXIT_FAILURE);
+    let body: Value = serde_json::from_str(&out.stdout)?;
+    assert_eq!(body["error"]["code"], "daemon_refused");
+    assert!(out.stderr.contains("daemon refused request"));
+    Ok(())
+}
+
+fn approve_args(file: Option<&str>) -> Vec<&str> {
+    let mut args = vec![
+        "approve",
+        "--approval-id",
+        "approval",
+        "--nonce",
+        "secret-nonce",
+        "--idempotency-key",
+        "key",
+        "--expires-at",
+        "2026-01-01T00:00:00Z",
+    ];
+    if let Some(file) = file {
+        args.extend(["--assertion-file", file]);
+    }
+    args
+}
+
+#[test]
+fn approve_round_trip() -> Test {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("assertion.json");
+    std::fs::write(&file, assertion_json().to_string())?;
+    let file = file.to_str().ok_or("path")?;
+    let payload = ApprovedPayload {
+        approval_id: "approval".into(),
+        approver: "alice".into(),
+        binding_digest: ZERO.to_oags_string(),
+        approved_at: "2026-01-01T00:00:00Z".into(),
+    };
+    let (out, request) =
+        Mock::ok(ResponsePayload::Approved(payload))?.run(&approve_args(Some(file)))?;
+    assert_eq!(out.exit_code, 0);
+    assert!(out.stdout.contains("alice"));
+    assert_eq!(
+        request,
+        json!({
+            "method": "approve",
+            "approval_id": "approval",
+            "nonce_echo": "secret-nonce",
+            "request_idempotency_key": "key",
+            // The only timestamp form the daemon parses.
+            "expires_at": "2026-01-01T00:00:00.000+00:00",
+            "hardware_assertion": assertion_json(),
+        })
+    );
+    let (out, _) = Mock::reply(&refused())?.run(&approve_args(Some(file)))?;
+    assert_eq!(out.exit_code, EXIT_FAILURE);
+    assert!(!format!("{out:?}").contains("secret-nonce"));
+    Ok(())
+}
+
+#[test]
+fn approve_requires_a_usable_assertion() -> Test {
+    let dir = tempfile::tempdir()?;
+    // Nothing listens here, so reaching the socket would report ipc_failed.
+    let socket = dir.path().join("absent.sock");
+    let out = run_with_socket(&socket, &approve_args(None));
+    assert_eq!(out.exit_code, EXIT_USAGE);
+    assert!(out.stderr.contains("--assertion-file"));
+
+    let mut empty_signature = assertion_json();
+    empty_signature["signature"] = json!([]);
+    let mut blank_credential = assertion_json();
+    blank_credential["credential_id"] = json!(" ");
+    let oversized = format!("{}{}", assertion_json(), " ".repeat(64 * 1024));
+    for (i, body) in [
+        String::new(),
+        "{}".into(),
+        "null".into(),
+        empty_signature.to_string(),
+        blank_credential.to_string(),
+        oversized,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let file = dir.path().join(format!("{i}.json"));
+        std::fs::write(&file, body)?;
+        let mut args = approve_args(file.to_str());
+        args.push("--json");
+        let out = run_with_socket(&socket, &args);
+        assert_eq!(out.exit_code, EXIT_FAILURE);
+        assert!(out.stdout.contains("assertion_refused"), "case {i}");
+    }
+    let missing = dir.path().join("missing.json");
+    let out = run_with_socket(&socket, &approve_args(missing.to_str()));
+    assert_eq!(out.exit_code, EXIT_FAILURE);
+    assert!(out.stderr.contains("assertion refused"));
+    Ok(())
+}
+
+#[test]
+fn capability_round_trips() -> Test {
+    let (out, request) = Mock::ok(ResponsePayload::Capabilities {
+        abi_major: CAPABILITY_ABI_MAJOR,
+        abi_minor: CAPABILITY_ABI_MINOR,
+        packs: vec![pack(false)],
+    })?
+    .run(&["capability", "list", "--json"])?;
+    assert_eq!(request, json!({"method": "capability_list"}));
+    assert_eq!(out.exit_code, 0);
+    let list: Value = serde_json::from_str(&out.stdout)?;
+    assert_eq!(list["packs"][0]["pack_id"], "cap_browser");
+
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("assertion.json");
+    std::fs::write(&file, assertion_json().to_string())?;
+    let enable = ["capability", "enable", "--pack-id", "cap_browser"];
+    let mut with_assertion = enable.to_vec();
+    with_assertion.extend(["--assertion-file", file.to_str().ok_or("path")?]);
+    for (args, assertion) in [
+        (&enable[..], Value::Null),
+        (&with_assertion[..], assertion_json()),
+    ] {
+        let (out, request) = Mock::ok(ResponsePayload::CapabilityUpdated(pack(true)))?.run(args)?;
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(
+            request,
+            json!({
+                "method": "capability_enable",
+                "pack_id": "cap_browser",
+                "hardware_assertion": assertion,
+            })
+        );
+    }
+
+    let disable = ["capability", "disable", "--pack-id", "cap_browser"];
+    let (out, request) =
+        Mock::ok(ResponsePayload::CapabilityUpdated(pack(false)))?.run(&disable)?;
+    assert_eq!(out.exit_code, 0);
+    assert_eq!(
+        request,
+        json!({"method": "capability_disable", "pack_id": "cap_browser"})
+    );
+    // A pack left in the wrong state is not success.
+    for (args, enabled) in [(&enable, false), (&disable, true)] {
+        let (out, _) = Mock::ok(ResponsePayload::CapabilityUpdated(pack(enabled)))?.run(args)?;
+        assert_eq!(out.exit_code, EXIT_FAILURE);
+    }
+    Ok(())
+}
+
+#[test]
+fn bad_frames_are_rejected() -> Test {
+    let mut valid = serde_json::to_vec(&DaemonResponse::Ok {
+        payload: ResponsePayload::Status(status_payload()),
+    })?;
+    let truncated = valid.clone();
+    // Whitespace padding keeps the JSON valid, so only the size decides.
+    let mut largest = valid.clone();
+    largest.resize(MAX_IPC_FRAME_BYTES - 1, b' ');
+    let mut oversized = largest.clone();
+    oversized.push(b' ');
+    largest.push(b'\n');
+    oversized.push(b'\n');
+    valid.extend_from_slice(b"\n{}\n");
+    let (out, _) = Mock::raw(largest)?.run(&["status"])?;
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    for (bytes, why) in [
+        (oversized, "frame limit"),
+        (truncated, "before completing"),
+        (valid, "after its response"),
+        (b"{\"status\":\"maybe\"}\n".to_vec(), "not valid protocol"),
+        (b"\n".to_vec(), "not valid protocol"),
+    ] {
+        let (out, _) = Mock::raw(bytes)?.run(&["status"])?;
+        assert_eq!(out.exit_code, EXIT_FAILURE);
+        assert!(out.stderr.contains(why), "{}", out.stderr);
+    }
+    Ok(())
+}
+
+#[test]
+fn transport_failures_are_bounded() -> Test {
+    let dir = tempfile::tempdir()?;
+    let socket = dir.path().join("d.sock");
+    let out = run_with_socket(&socket, &["status"]);
+    assert_eq!(out.exit_code, EXIT_FAILURE);
+    assert!(out.stderr.contains("cannot connect"));
+    // Accepts connections in the backlog but never answers.
+    let _listener = UnixListener::bind(&socket)?;
+    let short = Duration::from_millis(50);
+    assert!(matches!(
+        client::send(&socket, &DaemonRequest::Status, None, short),
+        Err(client::ClientError::Timeout("read"))
+    ));
+    let huge = DaemonRequest::CapabilityDisable {
+        pack_id: "x".repeat(MAX_IPC_FRAME_BYTES),
+    };
+    assert!(matches!(
+        client::send(&socket, &huge, None, short),
+        Err(client::ClientError::RequestTooLarge)
+    ));
+    Ok(())
+}
+
+// H1, H2: pinned trust anchors and freshness.
+
+#[test]
+fn trust_source_must_be_explicit_and_single() -> Test {
+    // The bundle does not exist, so this must fail before any file is read.
+    for extra in [&[][..], &[UNPINNED, "--trust-anchor", "a"]] {
+        for json in [false, true] {
+            let mut args = vec!["neuronedge-os-cli", "verify-receipt", "--bundle", "absent"];
+            args.extend(extra);
+            if json {
+                args.push("--json");
+            }
+            let out = run(args);
+            assert_eq!(out.exit_code, EXIT_USAGE);
+            assert!(out.stdout.is_empty());
+            assert!(out.stderr.contains("--trust-anchor"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn self_signed_bundle_is_never_verified() -> Test {
+    let honest = Fixture::new()?;
+    let pinned = trust_anchor(&honest.bundle(5, None));
+    // An attacker with fresh keys and the same names builds a perfectly consistent bundle.
+    let forger = Fixture::new()?;
+    let forged = forger.bundle(5, Some(&forger.checkpoint(5, None, None)?));
+    let (report, _, exit) = verify_pinned(&forged, &pinned, &[])?;
+    assert_eq!(report["status"], "invalid");
+    assert_eq!(exit, EXIT_EVIDENCE_REJECTED);
+
+    let suffix = forger.bundle(5, Some(&forger.checkpoint(3, None, None)?));
+    for (p, unconfirmed) in [(&forged, 0), (&suffix, 2)] {
+        for extra in [&[][..], &["--strict-confirmed"]] {
+            let (report, human, exit) = verify_unpinned(p, extra)?;
+            assert_eq!(exit, 4);
+            assert_eq!(report["status"], "unpinned_self_consistent");
+            assert_eq!(report["trust_anchor_source"], "bundle_supplied");
+            assert_eq!(report["freshness_checked"], false);
+            assert_eq!(report["unconfirmed_suffix_count"], unconfirmed);
+            assert!(human.contains("NOT AUTHENTICATED"));
+            assert!(!human.contains("Verified"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn every_pinned_identity_field_is_enforced() -> Test {
+    let f = Fixture::new()?;
+    let p = f.bundle(5, Some(&f.checkpoint(5, None, None)?));
+    let good = trust_anchor(&p);
+    assert_eq!(verify_pinned(&p, &good, &[])?.2, 0);
+    type Change = fn(&mut TrustAnchorFile);
+    let cases: [(&str, Change); 6] = [
+        ("ledger_id", |a| a.ledger_id = format!("ldg_{:032x}", 2)),
+        ("database_epoch", |a| {
+            a.database_epoch = format!("ep_{:032x}", 2)
+        }),
+        ("writer_key_id", |a| a.writer_key_id = "other".into()),
+        ("writer_public_key_hex", |a| {
+            a.writer_public_key_hex = "11".repeat(32)
+        }),
+        ("checkpoint_key_id", |a| {
+            a.checkpoint_key_id = "other".into()
+        }),
+        ("checkpoint_public_key_hex", |a| {
+            a.checkpoint_public_key_hex = "11".repeat(32)
+        }),
+    ];
+    for (field, change) in cases {
+        let mut anchor = good.clone();
+        change(&mut anchor);
+        let (report, _, exit) = verify_pinned(&p, &anchor, &[])?;
+        assert_eq!(report["status"], "invalid");
+        assert_eq!(
+            report["reason"],
+            format!("bundle {field} does not match the trust anchor")
+        );
+        assert_eq!(exit, EXIT_EVIDENCE_REJECTED);
+    }
+    Ok(())
+}
+
+#[test]
+fn stale_export_is_refused_by_the_external_anchor() -> Test {
+    let f = Fixture::new()?;
+    let at = |n: usize| CheckpointAnchor {
+        seq: n as u64,
+        head_hash: f.entries[n - 1].entry_hash,
+    };
+    let old = f.bundle(3, Some(&f.checkpoint(3, None, None)?));
+    let new = f.bundle(5, Some(&f.checkpoint(5, Some(at(3)), None)?));
+    let base = trust_anchor(&old);
+
+    // Without a freshness bound the old export passes, and the report says so.
+    let (report, human, exit) = verify_pinned(&old, &base, &[])?;
+    assert_eq!((exit, &report["freshness_checked"]), (0, &json!(false)));
+    assert!(human.contains("older export would also pass"));
+
+    let mut min = base.clone();
+    min.min_confirmed_seq = Some(5);
+    let mut previous = base.clone();
+    previous.expected_previous_confirmed = Some(wire_anchor(&at(5)));
+    for anchor in [&min, &previous] {
+        let (report, _, exit) = verify_pinned(&old, anchor, &[])?;
+        assert_eq!(report["status"], "rollback_detected");
+        assert_eq!(report["confirmed_checkpoint_seq"], Value::Null);
+        assert_eq!(exit, EXIT_EVIDENCE_REJECTED);
+        let (report, human, exit) = verify_pinned(&new, anchor, &[])?;
+        assert_eq!((exit, &report["status"]), (0, &json!("verified")));
+        assert_eq!(report["freshness_checked"], true);
+        assert!(!human.contains("older export"));
+    }
+    // Withholding the checkpoint cannot satisfy the bound.
+    for p in [f.bundle(5, None), f.bundle(3, None)] {
+        assert_eq!(
+            verify_pinned(&p, &min, &[])?.0["status"],
+            "rollback_detected"
+        );
+    }
+    // A satisfied bound does not hide an unconfirmed suffix.
+    min.min_confirmed_seq = Some(3);
+    let suffix = f.bundle(5, Some(&f.checkpoint(3, None, None)?));
+    assert_eq!(verify_pinned(&suffix, &min, &[])?.2, 0);
+    assert_eq!(
+        verify_pinned(&suffix, &min, &["--strict-confirmed"])?.2,
+        EXIT_UNCONFIRMED_SUFFIX
+    );
+    // A bound never turns tampering into a mere rollback.
+    let mut tampered = old;
+    tampered.entries[0].signature_hex = "00".repeat(64);
+    min.min_confirmed_seq = Some(5);
+    assert_eq!(verify_pinned(&tampered, &min, &[])?.0["status"], "tampered");
+    Ok(())
+}
+
+#[test]
+fn bundle_supplied_expectations_are_ignored_when_pinned() -> Test {
+    let f = Fixture::new()?;
+    let link = EpochLink {
+        previous_epoch: DatabaseEpoch::parse(&format!("ep_{:032x}", 2)).map_err(err)?,
+        previous_confirmed_seq: 9,
+        previous_head_hash: ZERO,
+    };
+    let mut p = f.bundle(5, Some(&f.checkpoint(5, None, Some(link.clone()))?));
+    let mut anchor = trust_anchor(&p);
+    p.expected_epoch_link = Some(wire_link(&link));
+    assert_eq!(verify_unpinned(&p, &[])?.2, EXIT_UNPINNED);
+    // The bundle vouches for its own rollover, but the auditor's record does not.
+    assert_eq!(verify_pinned(&p, &anchor, &[])?.2, EXIT_EVIDENCE_REJECTED);
+    anchor.expected_epoch_link = Some(wire_link(&link));
+    assert_eq!(verify_pinned(&p, &anchor, &[])?.2, 0);
+
+    // A bogus bundle-supplied previous head has no influence either.
+    p.expected_previous_confirmed = Some(SerializedCheckpointAnchor {
+        seq: 4,
+        head_hash: ZERO.to_oags_string(),
+    });
+    assert_eq!(verify_unpinned(&p, &[])?.0["status"], "rollback_detected");
+    assert_eq!(verify_pinned(&p, &anchor, &[])?.2, 0);
+
+    anchor.expected_previous_confirmed = Some(SerializedCheckpointAnchor {
+        seq: 5,
+        head_hash: "sha-256:zz".into(),
+    });
+    let (report, _, exit) = verify_pinned(&p, &anchor, &[])?;
+    assert_eq!(exit, EXIT_EVIDENCE_REJECTED);
+    assert!(report["reason"]
+        .as_str()
+        .is_some_and(|r| r.contains("malformed trust anchor")));
+    Ok(())
+}
+
+#[test]
+fn unusable_trust_anchor_files_fail_closed() -> Test {
+    let f = Fixture::new()?;
+    let p = f.bundle(5, Some(&f.checkpoint(5, None, None)?));
+    let dir = tempfile::tempdir()?;
+    let bundle = dir.path().join("bundle.json");
+    std::fs::write(&bundle, serde_json::to_vec(&p)?)?;
+    let good = serde_json::to_value(trust_anchor(&p))?;
+    let mut misspelled = good.clone();
+    misspelled["min_confirmd_seq"] = json!(9);
+    let mut incomplete = good.clone();
+    incomplete
+        .as_object_mut()
+        .ok_or("object")?
+        .remove("ledger_id");
+    // Optional members may be left out entirely.
+    let mut minimal = good;
+    minimal
+        .as_object_mut()
+        .ok_or("object")?
+        .retain(|_, v| !v.is_null());
+    for (body, expected) in [
+        (misspelled.to_string(), EXIT_FAILURE),
+        (incomplete.to_string(), EXIT_FAILURE),
+        (String::new(), EXIT_FAILURE),
+        (minimal.to_string(), 0),
+    ] {
+        let pin = dir.path().join("anchor.json");
+        std::fs::write(&pin, body)?;
+        let args = ["--trust-anchor", pin.to_str().ok_or("path")?];
+        let (report, _, exit) = verify_file(&bundle, &args)?;
+        assert_eq!(exit, expected);
+        if expected != 0 {
+            assert_eq!(report["error"]["code"], "trust_anchor_refused");
+        }
+    }
+    Ok(())
+}
+
+// H3: socket and peer identity.
+
+/// Accept one connection and return everything the client sent before hanging up.
+fn recording_listener(socket: &Path) -> Test<JoinHandle<std::io::Result<Vec<u8>>>> {
+    let listener = UnixListener::bind(socket)?;
+    Ok(std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept()?;
+        let mut received = Vec::new();
+        std::io::Read::read_to_end(&mut stream, &mut received)?;
+        Ok(received)
+    }))
+}
+
+#[test]
+fn wrong_peer_uid_is_refused_before_any_write() -> Test {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("assertion.json");
+    std::fs::write(&file, assertion_json().to_string())?;
+    let actual = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&file)?);
+    let wrong = actual.wrapping_add(1).to_string();
+    let (t, s) = (id("org"), id("sess"));
+    let approve = approve_args(file.to_str());
+    let enable = ["capability", "enable", "--pack-id", "cap_browser"];
+    let disable = ["capability", "disable", "--pack-id", "cap_browser"];
+    for (i, args) in [
+        &approve[..],
+        &["status"],
+        GRANT,
+        &["capability", "list"],
+        &enable,
+        &disable,
+        &["model", "status"],
+        &["session", "wipe", "--tenant", &t, "--session", &s],
+        &["session", "revoke", "--tenant", &t, "--session", &s],
+        &[
+            "infer",
+            "--tenant",
+            &t,
+            "--session",
+            &s,
+            "--data-class",
+            "local-only",
+            "--prompt",
+            "private",
+        ],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let socket = dir.path().join(format!("{i}.sock"));
+        let server = recording_listener(&socket)?;
+        let mut args = args.to_vec();
+        args.extend(["--expected-daemon-uid", &wrong]);
+        let out = run_with_socket(&socket, &args);
+        assert_eq!(out.exit_code, EXIT_FAILURE);
+        assert!(
+            out.stderr
+                .contains(&format!("UID {actual}, expected {wrong}")),
+            "{}",
+            out.stderr
+        );
+        let received = server.join().map_err(|_| "listener panicked")??;
+        assert!(received.is_empty(), "case {i}");
+    }
+    // The matching UID, explicit or defaulted, is accepted.
+    let uid = actual.to_string();
+    for args in [&["status"][..], &["status", "--expected-daemon-uid", &uid]] {
+        let (out, _) = Mock::ok(ResponsePayload::Status(status_payload()))?.run(args)?;
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    }
+    // The option is meaningless without a daemon.
+    let out = run([
+        "neuronedge-os-cli",
+        "status",
+        "--local",
+        "--expected-daemon-uid",
+        "0",
+    ]);
+    assert_eq!(out.exit_code, EXIT_USAGE);
+    Ok(())
+}
+
+#[test]
+fn socket_path_must_be_a_real_socket() -> Test {
+    let dir = tempfile::tempdir()?;
+    let real = dir.path().join("real.sock");
+    let listener = UnixListener::bind(&real)?;
+    listener.set_nonblocking(true)?;
+    let link = dir.path().join("link.sock");
+    std::os::unix::fs::symlink(&real, &link)?;
+    let file = dir.path().join("file");
+    std::fs::write(&file, "x")?;
+    for (path, why) in [
+        (&link, "symbolic link"),
+        (&file, "not a Unix socket"),
+        (&dir.path().to_path_buf(), "not a Unix socket"),
+    ] {
+        let out = run_with_socket(path, &["status"]);
+        assert_eq!(out.exit_code, EXIT_FAILURE);
+        assert!(out.stderr.contains(why), "{}", out.stderr);
+    }
+    // No connection was even attempted through the link.
+    assert!(listener.accept().is_err());
+    Ok(())
+}
+
+// M1: peer text and malformed successes.
+
+#[test]
+fn daemon_error_text_is_never_reflected() -> Test {
+    for (code, shown) in [
+        ("request_denied", "request_denied"),
+        ("outcome_unknown_after_send", "outcome_unknown_after_send"),
+        ("invalid_request", "invalid_request"),
+        ("incomplete_frame", "incomplete_frame"),
+        ("frame_too_large", "frame_too_large"),
+        (
+            "untrusted_tool_launch_disabled_in_phase0",
+            "untrusted_tool_launch_disabled_in_phase0",
+        ),
+        ("secret-nonce", "daemon_refused"),
+    ] {
+        for json in [false, true] {
+            let response = DaemonResponse::Err {
+                code: code.into(),
+                message: "secret-nonce\u{1b}[2J".into(),
+            };
+            let args = if json {
+                &["status", "--json"][..]
+            } else {
+                &["status"]
+            };
+            let (out, _) = Mock::reply(&response)?.run(args)?;
+            assert_eq!(out.exit_code, EXIT_FAILURE);
+            assert!(out.stderr.contains(shown));
+            assert!(!format!("{out:?}").contains("secret-nonce"));
+            if json {
+                let body: Value = serde_json::from_str(&out.stdout)?;
+                assert_eq!(body["error"]["code"], shown);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn malformed_success_payloads_are_not_rendered() -> Test {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("assertion.json");
+    std::fs::write(&file, assertion_json().to_string())?;
+    let good = ApprovedPayload {
+        approval_id: "approval".into(),
+        approver: "alice".into(),
+        binding_digest: ZERO.to_oags_string(),
+        // The form the daemon emits.
+        approved_at: "2026-01-01T00:00:00.000+00:00".into(),
+    };
+    let approve = approve_args(file.to_str());
+    let (out, _) = Mock::ok(ResponsePayload::Approved(good.clone()))?.run(&approve)?;
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    let mut bad = vec![good; 5];
+    bad[0].approval_id = "secret-nonce".into();
+    bad[1].binding_digest = "secret-nonce".into();
+    bad[2].approved_at = "secret-nonce".into();
+    bad[3].approver = "alice secret-nonce".into();
+    bad[4].approver = " ".into();
+    for payload in bad {
+        let (out, _) = Mock::ok(ResponsePayload::Approved(payload))?.run(&approve)?;
+        assert_eq!(out.exit_code, EXIT_FAILURE);
+        assert!(out.stderr.contains("does not match the request"));
+        assert!(!format!("{out:?}").contains("secret-nonce"));
+    }
+
+    let mut digest = pack(false);
+    digest.binary_sha256 = "leaked".into();
+    let mut risk = pack(false);
+    risk.risk_class = "leaked".into();
+    for p in [digest, risk] {
+        let (out, _) = Mock::ok(ResponsePayload::CapabilityUpdated(p.clone()))?.run(&[
+            "capability",
+            "disable",
+            "--pack-id",
+            "cap_browser",
+        ])?;
+        assert_eq!(out.exit_code, EXIT_FAILURE);
+        assert!(!format!("{out:?}").contains("leaked"));
+        let (out, _) = Mock::ok(ResponsePayload::Capabilities {
+            abi_major: 1,
+            abi_minor: 0,
+            packs: vec![pack(true), p],
+        })?
+        .run(&["capability", "list"])?;
+        assert_eq!(out.exit_code, EXIT_FAILURE);
+        assert!(!format!("{out:?}").contains("leaked"));
+    }
+    Ok(())
+}
+
+// M2: input files.
+
+#[test]
+fn fifo_and_symlink_inputs_are_refused_without_blocking() -> Test {
+    let dir = tempfile::tempdir()?;
+    let fifo = dir.path().join("fifo");
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()?
+        .success());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let path = fifo.clone();
+    // A blocking open would wait forever, because nothing writes to the pipe.
+    std::thread::spawn(move || tx.send(input::read_bounded(&path, 16)));
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(10))?,
+        Err(input::InputError::NotRegular)
+    ));
+
+    let file = dir.path().join("file");
+    std::fs::write(&file, "0123456789abcdef")?;
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&file, &link)?;
+    let dangling = dir.path().join("dangling");
+    std::os::unix::fs::symlink(dir.path().join("absent"), &dangling)?;
+    let to_fifo = dir.path().join("to-fifo");
+    std::os::unix::fs::symlink(&fifo, &to_fifo)?;
+    for path in [link, dangling, to_fifo] {
+        assert!(matches!(
+            input::read_bounded(&path, 16),
+            Err(input::InputError::Symlink)
+        ));
+    }
+    assert_eq!(input::read_bounded(&file, 16)?.len(), 16);
+    assert!(matches!(
+        input::read_bounded(&file, 15),
+        Err(input::InputError::TooLarge(15))
+    ));
+    Ok(())
+}
+
+// M3: posture in the receipt report.
+
+#[test]
+fn receipt_report_states_the_fips_posture() -> Test {
+    let f = Fixture::new()?;
+    let p = f.bundle(5, Some(&f.checkpoint(5, None, None)?));
+    let anchor = trust_anchor(&p);
+    let expected = local_status()?;
+    // The library entry point runs the self-test itself.
+    let direct = verify::verify_receipt_bundle(&p, Trust::Pinned(&anchor))?;
+    assert_eq!(direct.status, verify::Outcome::Verified);
+    assert_eq!(direct.fips_label, expected.fips_label);
+
+    let mut rejected = p.clone();
+    rejected.schema_version = "other".into();
+    for p in [&p, &rejected] {
+        let (report, human, _) = verify(p, &[])?;
+        assert_eq!(report["fips_label"], expected.fips_label);
+        assert_eq!(report["fips_active"], cfg!(feature = "fips"));
+        assert_eq!(report["compiled_with_fips_feature"], cfg!(feature = "fips"));
+        assert!(human.contains(expected.fips_label));
+        assert!(human.contains("FIPS mode active"));
+        assert!(human.contains("Built with FIPS feature"));
+    }
+    Ok(())
+}
+
+// M4: nonce files.
+
+#[test]
+fn nonce_file_replaces_the_nonce_argument() -> Test {
+    let dir = tempfile::tempdir()?;
+    let assertion = dir.path().join("assertion.json");
+    std::fs::write(&assertion, assertion_json().to_string())?;
+    let nonce = dir.path().join("nonce");
+    let nonce_path = nonce.to_str().ok_or("path")?;
+    let base: Vec<&str> = approve_args(assertion.to_str())
+        .into_iter()
+        .filter(|a| !matches!(*a, "--nonce" | "secret-nonce"))
+        .collect();
+    let mut with_file = base.clone();
+    with_file.extend(["--nonce-file", nonce_path]);
+
+    std::fs::write(&nonce, "  secret-nonce\r\n")?;
+    let approved = ApprovedPayload {
+        approval_id: "approval".into(),
+        approver: "alice".into(),
+        binding_digest: ZERO.to_oags_string(),
+        approved_at: "2026-01-01T00:00:00Z".into(),
+    };
+    let (out, request) = Mock::ok(ResponsePayload::Approved(approved))?.run(&with_file)?;
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    assert_eq!(request["nonce_echo"], "secret-nonce");
+
+    // Exactly one source is required.
+    let absent = dir.path().join("absent.sock");
+    let mut both = with_file.clone();
+    both.extend(["--nonce", "secret-nonce"]);
+    for args in [&base, &both] {
+        let out = run_with_socket(&absent, args);
+        assert_eq!(out.exit_code, EXIT_USAGE);
+        assert!(out.stderr.contains("--nonce-file"));
+    }
+
+    with_file.push("--json");
+    let refused = |why: &str| -> Test {
+        let out = run_with_socket(&absent, &with_file);
+        assert_eq!(out.exit_code, EXIT_FAILURE, "{why}");
+        assert!(out.stdout.contains("nonce_refused"), "{why}");
+        assert!(!format!("{out:?}").contains("secret-nonce"), "{why}");
+        Ok(())
+    };
+    for body in [
+        Vec::new(),
+        b" \n".to_vec(),
+        b"secret-nonce\nsecond".to_vec(),
+        vec![0xff; 8],
+        vec![b'n'; 4097],
+    ] {
+        std::fs::write(&nonce, &body)?;
+        refused("contents")?;
+    }
+    std::fs::remove_file(&nonce)?;
+    refused("missing")?;
+    std::os::unix::fs::symlink(&assertion, &nonce)?;
+    refused("symlink")
+}
+
+// L1 to L4.
+
+/// Write each part after a pause, then hold the connection open for `hold`.
+fn slow_daemon(socket: &Path, parts: Vec<Vec<u8>>, hold: Duration) -> Test {
+    let listener = UnixListener::bind(socket)?;
+    std::thread::spawn(move || -> std::io::Result<()> {
+        let (mut stream, _) = listener.accept()?;
+        BufReader::new(stream.try_clone()?).read_line(&mut String::new())?;
+        for part in parts {
+            stream.write_all(&part)?;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::thread::sleep(hold);
+        Ok(())
+    });
+    Ok(())
+}
+
+#[test]
+fn late_trailing_data_and_missing_eof_are_rejected() -> Test {
+    let dir = tempfile::tempdir()?;
+    let mut frame = serde_json::to_vec(&DaemonResponse::Ok {
+        payload: ResponsePayload::Status(status_payload()),
+    })?;
+    frame.push(b'\n');
+    let socket = dir.path().join("late.sock");
+    slow_daemon(&socket, vec![frame.clone(), b"x".to_vec()], Duration::ZERO)?;
+    assert!(matches!(
+        client::send(
+            &socket,
+            &DaemonRequest::Status,
+            None,
+            Duration::from_secs(10)
+        ),
+        Err(client::ClientError::TrailingData)
+    ));
+    let socket = dir.path().join("open.sock");
+    slow_daemon(&socket, vec![frame], Duration::from_secs(3))?;
+    assert!(matches!(
+        client::send(
+            &socket,
+            &DaemonRequest::Status,
+            None,
+            Duration::from_millis(300)
+        ),
+        Err(client::ClientError::Timeout("read"))
+    ));
+    Ok(())
+}
+
+#[test]
+fn async_callers_get_an_error_or_use_the_async_client() -> Test {
+    let mock = Mock::ok(ResponsePayload::Status(status_payload()))?;
+    let socket = mock.socket();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let timeout = Duration::from_secs(10);
+            assert!(matches!(
+                client::send(&socket, &DaemonRequest::Status, None, timeout),
+                Err(client::ClientError::InsideRuntime)
+            ));
+            let out = run_with_socket(&socket, &["status"]);
+            assert_eq!(out.exit_code, EXIT_FAILURE);
+            assert!(out.stderr.contains("async runtime"));
+            // Only this call reaches the mock, which serves one connection.
+            assert!(matches!(
+                client::send_request_async(&socket, &DaemonRequest::Status, None, timeout).await,
+                Ok(DaemonResponse::Ok { .. })
+            ));
+        });
+    mock.server.join().map_err(|_| "mock daemon panicked")??;
+    Ok(())
+}
+
+const REORDERING: &str = "\u{061C}\u{200E}\u{200F}\u{2028}\u{2029}\u{202A}\u{202B}\u{202C}\
+    \u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}";
+
+#[test]
+fn bidirectional_and_separator_characters_are_escaped() -> Test {
+    for c in REORDERING.chars() {
+        assert_eq!(
+            render::safe(&format!("a{c}b")),
+            format!("a\\u{{{:x}}}b", u32::from(c))
+        );
+    }
+    assert_eq!(render::safe("Zoë 日本 עברית"), "Zoë 日本 עברית");
+
+    let mut payload = status_payload();
+    payload.ledger_id = format!("ldg{REORDERING}\u{9b}\u{7f}\n\"é");
+    let raw = |s: &str| {
+        s.chars()
+            .any(|c| REORDERING.contains(c) || (c.is_control() && c != '\n'))
+    };
+    let (out, _) = Mock::ok(ResponsePayload::Status(payload.clone()))?.run(&["status"])?;
+    assert!(!raw(&out.stdout));
+    // JSON output is escaped too and still decodes to the same value.
+    let (out, _) =
+        Mock::ok(ResponsePayload::Status(payload.clone()))?.run(&["status", "--json"])?;
+    assert!(!raw(&out.stdout));
+    assert_eq!(serde_json::from_str::<StatusPayload>(&out.stdout)?, payload);
+    Ok(())
+}
+
+#[test]
+fn blank_identifiers_are_usage_errors() -> Test {
+    let approve = approve_args(Some("absent"));
+    let pack = ["capability", "enable", "--pack-id", "cap_browser"];
+    let disable = ["capability", "disable", "--pack-id", "cap_browser"];
+    let mut checked = 0;
+    for args in [&approve[..], GRANT, &pack, &disable] {
+        for (i, flag) in args.iter().enumerate() {
+            if !matches!(
+                *flag,
+                "--approval-id"
+                    | "--nonce"
+                    | "--idempotency-key"
+                    | "--org-id"
+                    | "--grant-id"
+                    | "--pack-id"
+            ) {
+                continue;
+            }
+            for blank in ["", " ", "\t\n", "\u{2003}"] {
+                let mut args = args.to_vec();
+                args[i + 1] = blank;
+                let out = run_with_socket(Path::new("absent"), &args);
+                assert_eq!(out.exit_code, EXIT_USAGE, "{flag}");
+                assert!(out.stderr.contains("must not be blank"), "{flag}");
+            }
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 7);
+    Ok(())
+}
+
+#[test]
+fn expiry_must_be_rfc3339_utc() -> Test {
+    for (input, wire) in [
+        ("2026-01-31T12:00:00Z", "2026-01-31T12:00:00.000+00:00"),
+        ("2026-01-31T12:00:00.5Z", "2026-01-31T12:00:00.500+00:00"),
+        (
+            "2026-01-31T12:00:00.123456789Z",
+            "2026-01-31T12:00:00.123+00:00",
+        ),
+        ("2028-02-29T23:59:59Z", "2028-02-29T23:59:59.000+00:00"),
+        (
+            "2026-01-31T12:00:00.123+00:00",
+            "2026-01-31T12:00:00.123+00:00",
+        ),
+    ] {
+        assert_eq!(utc_timestamp(input), Ok(wire.into()));
+    }
+    for bad in [
+        "",
+        " ",
+        "tomorrow",
+        "2026-01-31",
+        "2026-01-31T12:00:00",
+        "2026-01-31 12:00:00Z",
+        "2026-01-31t12:00:00Z",
+        "2026-01-31T12:00:00z",
+        "2026-01-31T12:00:00.Z",
+        "2026-01-31T12:00:00.1234567890Z",
+        "2026-01-31T12:00:00.1.2Z",
+        "2026-01-31T12:00:00+01:00",
+        "2026-02-30T12:00:00Z",
+        "2027-02-29T12:00:00Z",
+        "2026-13-01T12:00:00Z",
+        "2026-01-31T24:00:00Z",
+        "2026-06-30T23:59:60Z",
+        "2026-01-31T12:00:00Z ",
+        "２026-01-31T12:00:00Z",
+    ] {
+        let mut args = approve_args(Some("absent"));
+        let at = args
+            .iter()
+            .position(|a| *a == "--expires-at")
+            .ok_or("no expiry")?;
+        args[at + 1] = bad;
+        let out = run_with_socket(Path::new("absent"), &args);
+        assert_eq!(out.exit_code, EXIT_USAGE, "{bad}");
+        assert!(out.stderr.contains("--expires-at"), "{bad}");
+    }
+    Ok(())
+}
+
+#[test]
+fn sealed_bench_and_pin_refusal() -> Test {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("tiny.gguf");
+    let bytes = neuronedge_os_infer::writer::tiny_llama(neuronedge_os_infer::GgmlType::Q4_0, 42);
+    std::fs::write(&path, &bytes)?;
+    let bench = |pin: &str| {
+        run([
+            "neuronedge-os-cli",
+            "bench",
+            "--model",
+            path.to_str().unwrap_or_default(),
+            "--expected-sha256",
+            pin,
+            "--decode-tokens",
+            "4",
+            "--json",
+        ])
+    };
+    let r = bench(&hex::encode(neuronedge_os_crypto_traits::Hasher::sha256(
+        &FipsHasher,
+        &bytes,
+    )));
+    assert_eq!(r.exit_code, 0, "{}", r.stderr);
+    let report: Value = serde_json::from_str(&r.stdout)?;
+    assert_eq!(report["decode_tokens"], 4);
+    assert_ne!(bench(&"00".repeat(32)).exit_code, 0);
+    Ok(())
+}
+
+#[test]
+fn inference_commands_redact_and_escape() -> Test {
+    let t = id("org");
+    let s = id("sess");
+    let (r, req) = Mock::ok(ResponsePayload::Infer(InferPayload {
+        output_text: "a\n\u{202e}\x1b".into(),
+        tokens_generated: 1,
+        ttft_ms: None,
+        decode_tok_per_sec: None,
+        endpoint_id: None,
+    }))?
+    .run(&[
+        "infer",
+        "--tenant",
+        &t,
+        "--session",
+        &s,
+        "--prompt",
+        "sensitive",
+        "--data-class",
+        "local-only",
+        "--close-session",
+    ])?;
+    assert_eq!(r.stdout, "endpoint_id: local\na\\n\\u{202e}\\u{1b}\n");
+    let request: DaemonRequest = serde_json::from_value(req)?;
+    assert!(!format!("{request:?}").contains("sensitive"));
+    assert!(matches!(
+        request,
+        DaemonRequest::Infer {
+            data_class: neuronedge_os_types::DataClass::LocalOnly,
+            close_session: true,
+            ..
+        }
+    ));
+    let (r, q) = Mock::ok(ResponsePayload::ModelStatus(Default::default()))?
+        .run(&["model", "status", "--json"])?;
+    assert_eq!(q["method"], "model_status");
+    assert_eq!(serde_json::from_str::<Value>(&r.stdout)?["loaded"], false);
+    let (r, q) = Mock::ok(ResponsePayload::SessionWiped { wiped: true })?.run(&[
+        "session",
+        "wipe",
+        "--tenant",
+        &t,
+        "--session",
+        &s,
+        "--json",
+    ])?;
+    assert_eq!(q["method"], "wipe_session");
+    assert_eq!(serde_json::from_str::<Value>(&r.stdout)?["wiped"], true);
+    Ok(())
+}
+
+#[test]
+fn invisible_characters_are_escaped_without_changing_json() -> Test {
+    let text = "\u{200b}\u{200c}\u{200d}\u{200e}\u{200f}\u{2060}\u{feff}\u{e0000}\u{e007f}";
+    assert!(render::safe(text).is_ascii());
+    let encoded = render::safe_json(&serde_json::to_string(text)?);
+    assert!(encoded.is_ascii());
+    assert_eq!(serde_json::from_str::<String>(&encoded)?, text);
+    Ok(())
+}
+
+#[test]
+fn prompt_file_and_route_checks() -> Test {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("prompt");
+    let link = dir.path().join("link");
+    std::fs::write(&file, "private\n")?;
+    std::os::unix::fs::symlink(&file, &link)?;
+    let (t, s) = (id("org"), id("sess"));
+    let args = |class, path| {
+        [
+            "infer",
+            "--tenant",
+            &t,
+            "--session",
+            &s,
+            "--data-class",
+            class,
+            "--prompt-file",
+            path,
+        ]
+    };
+    for class in [
+        "public",
+        "internal",
+        "confidential",
+        "restricted",
+        "local-only",
+    ] {
+        let (out, req) = Mock::ok(ResponsePayload::Infer(InferPayload {
+            endpoint_id: Some(neuronedge_os_types::EndpointId::parse("remote").map_err(err)?),
+            output_text: "answer".into(),
+            tokens_generated: 1,
+            ttft_ms: None,
+            decode_tok_per_sec: None,
+        }))?
+        .run(&args(class, file.to_str().ok_or("path")?))?;
+        assert_eq!(req["prompt"], "private\n");
+        if class == "local-only" {
+            assert_eq!(out.exit_code, EXIT_FAILURE);
+            assert!(!out.stdout.contains("answer"));
+        } else {
+            assert!(out.stdout.contains("endpoint_id: remote"));
+        }
+    }
+    let socket = dir.path().join("unused");
+    let refuse = |path| run_with_socket(&socket, &args("local-only", path));
+    assert!(refuse(link.to_str().ok_or("path")?)
+        .stderr
+        .contains("inference input"));
+    std::fs::write(&file, vec![b'x'; 65537])?;
+    assert!(refuse(file.to_str().ok_or("path")?)
+        .stderr
+        .contains("inference input"));
+    let mut both = args("local-only", "file").to_vec();
+    both.extend(["--prompt", "arg"]);
+    assert_eq!(run_with_socket(&socket, &both).exit_code, EXIT_USAGE);
+    Ok(())
+}
+
+#[test]
+fn inference_waits_past_the_control_request_timeout() -> Test {
+    let dir = tempfile::tempdir()?;
+    let socket = dir.path().join("infer.sock");
+    let mut frame = serde_json::to_vec(&DaemonResponse::Ok {
+        payload: ResponsePayload::Infer(InferPayload {
+            output_text: "answer".into(),
+            tokens_generated: 1,
+            endpoint_id: None,
+            ttft_ms: None,
+            decode_tok_per_sec: None,
+        }),
+    })?;
+    frame.push(b'\n');
+    slow_daemon(&socket, vec![frame], client::DEFAULT_TIMEOUT)?;
+    let out = run_with_socket(
+        &socket,
+        &[
+            "infer",
+            "--tenant",
+            &id("org"),
+            "--session",
+            &id("sess"),
+            "--prompt",
+            "Hello",
+            "--data-class",
+            "local-only",
+        ],
+    );
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    assert!(out.stdout.contains("answer"));
+    Ok(())
+}
+
+#[test]
+fn revoke_session_and_thread_limits() -> Test {
+    let t = id("org");
+    let s = id("sess");
+    let payload: ResponsePayload = serde_json::from_value(
+        json!({"kind":"lane_session_revoked","tenant_id":t,"session_id":s}),
+    )?;
+    let (out, req) = Mock::ok(payload)?.run(&[
+        "session",
+        "revoke",
+        "--tenant",
+        &t,
+        "--session",
+        &s,
+        "--json",
+    ])?;
+    assert_eq!(out.exit_code, 0);
+    assert_eq!(
+        req,
+        json!({"method":"revoke_lane_session","tenant_id":t,"session_id":s})
+    );
+    for n in ["0", "65"] {
+        assert_eq!(
+            run([
+                "neuronedge-os-cli",
+                "bench",
+                "--model",
+                "unused",
+                "--threads",
+                n
+            ])
+            .exit_code,
+            64
+        );
+    }
+    Ok(())
+}

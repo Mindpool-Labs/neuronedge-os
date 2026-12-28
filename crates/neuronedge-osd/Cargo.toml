@@ -1,0 +1,68 @@
+[package]
+name = "neuronedge-osd"
+description = "NeuronEdge OS Phase 0 hardened local daemon embedding Task Runtime strict authority, typed egress broker, and Capability Host ABI v1."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+rust-version = "1.98"
+build = "../../scripts/link-provider.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+neuronedge-os-lane-wasm.workspace = true
+neuronedge-os-lane-posix.workspace = true
+base64 = "0.22"
+scoped-tls-hkt = "0.1.5"
+neuronedge-os-infer = { workspace = true, features = ["std", "simd"] }
+neuronedge-os-types.workspace = true
+neuronedge-os-crypto-traits.workspace = true
+neuronedge-os-policy.workspace = true
+neuronedge-os-receipts.workspace = true
+neuronedge-os-oips.workspace = true
+neuronedge-os-crypto-fips.workspace = true
+neuronedge-os-egress.workspace = true
+neuronedge-os-sandbox.workspace = true
+
+task-runtime-core.workspace = true
+task-runtime-store.workspace = true
+task-runtime-adapters.workspace = true
+task-runtime-runtime.workspace = true
+
+async-trait.workspace = true
+aws-lc-rs.workspace = true
+clap.workspace = true
+hex.workspace = true
+rustix.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+serde = { workspace = true, features = ["std"] }
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+neuronedge-os-infer = { workspace = true, features = ["test-fixtures"] }
+rcgen.workspace = true
+tempfile.workspace = true
+tokio-rustls.workspace = true
+
+[features]
+default = []
+fips = [
+    "neuronedge-os-lane-wasm/fips",
+    "neuronedge-os-lane-posix/fips",
+    "neuronedge-os-crypto-fips/fips",
+    "neuronedge-os-egress/fips",
+    "task-runtime-runtime/fips",
+    "task-runtime-adapters/fips",
+    "task-runtime-core/fips",
+    "aws-lc-rs/fips",
+]

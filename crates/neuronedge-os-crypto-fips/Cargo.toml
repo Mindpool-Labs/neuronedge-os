@@ -1,0 +1,37 @@
+[package]
+name = "neuronedge-os-crypto-fips"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "AWS-LC cryptography, pinned TLS 1.3 and WebAuthn for NeuronEdge OS"
+
+[features]
+default = []
+fips = ["mindpool-fips/fips", "aws-lc-rs/fips", "rustls/fips"]
+
+[dependencies]
+neuronedge-os-crypto-traits.workspace = true
+mindpool-fips.workspace = true
+aws-lc-rs.workspace = true
+rustls.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+base64 = "0.22"
+ciborium = "0.2.2"
+hex-literal = "0.4"
+x509-cert = { version = "0.2.5", default-features = false }
+
+[dev-dependencies]
+neuronedge-os-types.workspace = true
+neuronedge-os-policy.workspace = true
+neuronedge-os-receipts.workspace = true
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs"] }
+
+[lints]
+workspace = true

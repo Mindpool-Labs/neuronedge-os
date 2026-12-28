@@ -1,0 +1,446 @@
+//! Signed ABI v1 manifests. Phase 0 records enablement but starts no process.
+use crate::{ipc::*, DaemonError};
+use neuronedge_os_crypto_fips::{FipsEd25519Verifier, FipsHardwareKeyVerifier, FipsHasher};
+use neuronedge_os_crypto_traits::{
+    Csprng, HardwareKeyAssertion, HardwareKeyPolicy, HardwareKeyVerifier, Hasher,
+};
+use neuronedge_os_policy::{verify_capability_pack, VerifiedCapabilityPack};
+use neuronedge_os_types::{CapabilityPackManifest, CapabilityRiskClass, Sha256Digest};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+use task_runtime_core::roles::Role;
+use task_runtime_runtime::{
+    EnrolledHardwareKey, HardwareKeyAlgorithm, HardwareKeySubmission, NeuronEdgeOsStrictConfig,
+};
+use DaemonError::Denied;
+
+/// Bind the registered artifact and epoch to a fresh single-use server nonce and expiry.
+/// Use the nonce and deadline issued by the host for this attempt.
+pub fn capability_enable_hardware_challenge(
+    pack_id: &str,
+    version: &str,
+    binary_sha256: &Sha256Digest,
+    ledger_id: &str,
+    database_epoch: &str,
+    nonce: &str,
+    expires_at_ms: u64,
+) -> Result<[u8; 32], DaemonError> {
+    let bytes = task_runtime_core::canonical::bytes(&(
+        "neuronedge-os.capability-enable.v2",
+        pack_id,
+        version,
+        binary_sha256.to_oags_string(),
+        ledger_id,
+        database_epoch,
+        nonce,
+        expires_at_ms,
+    ))
+    .map_err(|_| Denied)?;
+    Ok(FipsHasher.sha256(&bytes))
+}
+
+#[derive(Debug, Default)]
+struct State {
+    packs: BTreeMap<String, (VerifiedCapabilityPack, CapabilityPackSummary)>,
+    counts: BTreeMap<String, u32>,
+    challenges: BTreeMap<String, ([u8; 32], u64, std::time::Instant)>,
+}
+/// Trust roots and hardware enrollment are fixed for the lifetime of the host.
+#[derive(Debug)]
+pub struct CapabilityHost {
+    roots: BTreeMap<String, [u8; 32]>,
+    keys: BTreeMap<String, EnrolledHardwareKey>,
+    verifier: FipsHardwareKeyVerifier,
+    rp: [u8; 32],
+    identity: (String, String),
+    counters: PathBuf,
+    state: Arc<Mutex<State>>,
+}
+/// Read-only view of the current signed pack registry.
+#[derive(Clone)]
+pub struct LivePackGate(Arc<Mutex<State>>);
+impl neuronedge_os_lane_posix::browser::LiveCapabilityGate for LivePackGate {
+    fn is_enabled(
+        &self,
+        _: &neuronedge_os_types::TenantId,
+        _: &neuronedge_os_types::SessionId,
+        pack_id: &str,
+    ) -> bool {
+        self.0.lock().is_ok_and(|state| {
+            state.packs.get(pack_id).is_some_and(|(_, s)| {
+                s.enabled && s.entitled && s.console_enabled && s.local_allowed
+            })
+        })
+    }
+}
+// ABI v1 signed identifiers use hyphens. Only this reserved side-effecting
+// pack maps to the browser protocol's underscore spelling.
+fn registry_id(id: &str) -> &str {
+    if id == "cap-browser" {
+        "cap_browser"
+    } else {
+        id
+    }
+}
+impl CapabilityHost {
+    /// Check the live registry on each browser operation.
+    pub fn live_gate(&self) -> LivePackGate {
+        LivePackGate(self.state.clone())
+    }
+    pub(crate) fn new(
+        roots: BTreeMap<String, [u8; 32]>,
+        strict: &NeuronEdgeOsStrictConfig,
+        identity: (String, String),
+        counters: PathBuf,
+        provision: bool,
+    ) -> Result<Self, DaemonError> {
+        let counts = if provision {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&counters)?;
+            f.write_all(b"{}")?;
+            f.sync_all()?;
+            BTreeMap::new()
+        } else {
+            use std::os::unix::fs::MetadataExt;
+            let m = fs::symlink_metadata(&counters)?;
+            if !m.is_file()
+                || m.nlink() != 1
+                || m.mode() & 0o077 != 0
+                || m.uid() != rustix::process::geteuid().as_raw()
+            {
+                return Err(Denied);
+            }
+            serde_json::from_reader(fs::File::open(&counters)?).map_err(|_| Denied)?
+        };
+        Ok(Self {
+            roots,
+            keys: strict.enrolled_keys.clone(),
+            verifier: FipsHardwareKeyVerifier::new(&strict.expected_origin).map_err(|_| Denied)?,
+            rp: FipsHasher.sha256(strict.rp_id.as_bytes()),
+            identity,
+            counters,
+            state: Arc::new(Mutex::new(State {
+                counts,
+                ..State::default()
+            })),
+        })
+    }
+    pub(crate) fn set_identity(&mut self, identity: (String, String)) {
+        self.identity = identity;
+    }
+    /// Verify signed metadata and the exact artifact bytes before registration.
+    pub fn register(
+        &self,
+        m: CapabilityPackManifest,
+        artifact: &[u8],
+        entitled: bool,
+        console_enabled: bool,
+        local_allowed: bool,
+    ) -> Result<(), DaemonError> {
+        self.register_reader(m, artifact, entitled, console_enabled, local_allowed)
+    }
+    pub(crate) fn register_reader(
+        &self,
+        m: CapabilityPackManifest,
+        mut artifact: impl std::io::Read,
+        entitled: bool,
+        console_enabled: bool,
+        local_allowed: bool,
+    ) -> Result<(), DaemonError> {
+        use neuronedge_os_crypto_traits::StreamingHasher;
+        let mut digest = neuronedge_os_crypto_fips::FipsStreamingHasher::new();
+        let mut buf = [0; 8192];
+        loop {
+            let n = artifact.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            digest.update(&buf[..n]);
+        }
+        let signer = m.signer_key_id().to_owned();
+        let root = self.roots.get(&signer).ok_or(Denied)?;
+        if (m.abi_version().major, m.abi_version().minor)
+            != (CAPABILITY_ABI_MAJOR, CAPABILITY_ABI_MINOR)
+            || m.binary_sha256().as_bytes() != &digest.finalize()
+        {
+            return Err(Denied);
+        }
+        let pack =
+            verify_capability_pack(m, &signer, root, &FipsEd25519Verifier).map_err(|_| Denied)?;
+        let m = pack.manifest();
+        if m.pack_id().as_str() == "cap-browser"
+            && m.risk_class() != CapabilityRiskClass::SideEffecting
+        {
+            return Err(Denied);
+        }
+        let summary = CapabilityPackSummary {
+            pack_id: registry_id(m.pack_id().as_str()).into(),
+            version: m.version().into(),
+            abi_major: m.abi_version().major,
+            abi_minor: m.abi_version().minor,
+            risk_class: match m.risk_class() {
+                CapabilityRiskClass::ReadOnlyAdvisory => "read_only_advisory",
+                CapabilityRiskClass::SideEffecting => "side_effecting",
+            }
+            .into(),
+            binary_sha256: m.binary_sha256().to_oags_string(),
+            signer_key_id: signer,
+            entitled,
+            console_enabled,
+            local_allowed,
+            enabled: false,
+        };
+        let mut state = self.state.lock().map_err(|_| Denied)?;
+        state.challenges.remove(&summary.pack_id);
+        state.packs.insert(summary.pack_id.clone(), (pack, summary));
+        Ok(())
+    }
+    /// List the verified records in pack ID order.
+    pub fn list(&self) -> Result<Vec<CapabilityPackSummary>, DaemonError> {
+        Ok(self
+            .state
+            .lock()
+            .map_err(|_| Denied)?
+            .packs
+            .values()
+            .map(|(_, s)| s.clone())
+            .collect())
+    }
+    /// Issue one challenge for a registered pack. A new challenge cancels its predecessor.
+    pub fn challenge(&self, id: &str) -> Result<([u8; 32], u64), DaemonError> {
+        let mut state = self.state.lock().map_err(|_| Denied)?;
+        let id = registry_id(id);
+        let m = state.packs.get(id).ok_or(Denied)?.0.manifest();
+        let expires_at_ms = now_ms()?.checked_add(60_000).ok_or(Denied)?;
+        let mut nonce = [0; 32];
+        neuronedge_os_crypto_fips::FipsCsprng
+            .fill_bytes(&mut nonce)
+            .map_err(|_| Denied)?;
+        let challenge = capability_enable_hardware_challenge(
+            id,
+            m.version(),
+            &m.binary_sha256(),
+            &self.identity.0,
+            &self.identity.1,
+            &hex::encode(nonce),
+            expires_at_ms,
+        )?;
+        state.challenges.insert(
+            id.into(),
+            (
+                challenge,
+                expires_at_ms,
+                std::time::Instant::now() + std::time::Duration::from_secs(60),
+            ),
+        );
+        Ok((challenge, expires_at_ms))
+    }
+    fn audit(
+        &self,
+        method: &str,
+        uid: u32,
+        id: &str,
+        credential: Option<&str>,
+        outcome: &str,
+    ) -> Result<(), DaemonError> {
+        let safe = |s: &str| {
+            s.len() <= 128
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-:".contains(&c))
+        };
+        let pack_id = if safe(id) { id } else { "invalid" };
+        let credential_id = credential.filter(|s| safe(s) && self.keys.contains_key(*s));
+        tracing::info!(
+            method,
+            caller_uid = uid,
+            pack_id,
+            credential_id,
+            outcome,
+            "capability change"
+        );
+        let record = serde_json::json!({"timestamp_ms":now_ms()?,"method":method,"caller_uid":uid,"pack_id":pack_id,"credential_id":credential_id,"outcome":outcome});
+        let mut bytes = serde_json::to_vec(&record).map_err(|_| Denied)?;
+        bytes.push(b'\n');
+        let path = self.counters.with_extension("capability-audit.jsonl");
+        use rustix::fs::{open, Mode, OFlags};
+        use std::os::unix::fs::MetadataExt;
+        let mut file = fs::File::from(
+            open(
+                path,
+                OFlags::WRONLY
+                    | OFlags::CREATE
+                    | OFlags::APPEND
+                    | OFlags::NOFOLLOW
+                    | OFlags::NONBLOCK
+                    | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )
+            .map_err(|_| Denied)?,
+        );
+        let m = file.metadata()?;
+        if !m.is_file()
+            || m.nlink() != 1
+            || m.mode() & 0o077 != 0
+            || m.uid() != rustix::process::geteuid().as_raw()
+        {
+            return Err(Denied);
+        }
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        Ok(())
+    }
+    /// Revoke enablement without clearing hardware counter floors.
+    pub fn disable(&self, id: &str) -> Result<CapabilityPackSummary, DaemonError> {
+        self.disable_as(id, rustix::process::geteuid().as_raw(), true)
+    }
+    pub(crate) fn disable_as(
+        &self,
+        id: &str,
+        uid: u32,
+        authorized: bool,
+    ) -> Result<CapabilityPackSummary, DaemonError> {
+        let mut state = self.state.lock().map_err(|_| Denied)?;
+        let id = registry_id(id);
+        if !authorized || !state.packs.contains_key(id) {
+            self.audit("capability_disable", uid, id, None, "denied")?;
+            return Err(Denied);
+        }
+        state.challenges.remove(id);
+        let (_, summary) = state.packs.get_mut(id).ok_or(Denied)?;
+        summary.enabled = false;
+        self.audit("capability_disable", uid, id, None, "disabled")?;
+        Ok(summary.clone())
+    }
+    /// Serialize verification, durable counter advancement and activation.
+    pub fn enable(
+        &self,
+        id: &str,
+        proof: Option<&HardwareKeySubmission>,
+    ) -> Result<CapabilityPackSummary, DaemonError> {
+        self.enable_as(id, proof, rustix::process::geteuid().as_raw(), true)
+    }
+    pub(crate) fn enable_as(
+        &self,
+        id: &str,
+        proof: Option<&HardwareKeySubmission>,
+        uid: u32,
+        authorized: bool,
+    ) -> Result<CapabilityPackSummary, DaemonError> {
+        let mut state = self.state.lock().map_err(|_| Denied)?;
+        let id = registry_id(id);
+        let result = if authorized {
+            self.check_enable(&mut state, id, proof)
+        } else {
+            Err(Denied)
+        };
+        // Keep this lock until the audit is durable. An audit failure cannot publish enablement.
+        self.audit(
+            "capability_enable",
+            uid,
+            id,
+            proof.map(|p| p.credential_id.as_str()),
+            if result.is_ok() { "enabled" } else { "denied" },
+        )?;
+        result?;
+        let (_, summary) = state.packs.get_mut(id).ok_or(Denied)?;
+        summary.enabled = true;
+        Ok(summary.clone())
+    }
+    fn check_enable(
+        &self,
+        state: &mut State,
+        id: &str,
+        proof: Option<&HardwareKeySubmission>,
+    ) -> Result<(), DaemonError> {
+        let State {
+            packs,
+            counts,
+            challenges,
+        } = state;
+        let (pack, summary) = packs.get_mut(id).ok_or(Denied)?;
+        let m = pack.manifest();
+        if m.risk_class() == CapabilityRiskClass::SideEffecting || proof.is_some() {
+            let s = proof.ok_or(Denied)?;
+            let (challenge, expires_at_ms, deadline) = *challenges.get(id).ok_or(Denied)?;
+            if now_ms()? >= expires_at_ms || std::time::Instant::now() >= deadline {
+                return Err(Denied);
+            }
+            let key = self.keys.get(&s.credential_id).ok_or(Denied)?;
+            let encoded = match key.algorithm {
+                HardwareKeyAlgorithm::Ed25519 => [&[1][..], &key.public_key].concat(),
+                HardwareKeyAlgorithm::Es256 => key.public_key.clone(),
+            };
+            let index = hex::encode(FipsHasher.sha256(&encoded));
+            let header = s.authenticator_data.first_chunk::<37>().ok_or(Denied)?;
+            let count = u32::from_be_bytes(header[33..].try_into().map_err(|_| Denied)?);
+            let assertion = HardwareKeyAssertion {
+                credential_id: s.credential_id.clone(),
+                rp_id_hash: header[..32].try_into().map_err(|_| Denied)?,
+                flags: header[32],
+                sign_count: count,
+                challenge,
+                authenticator_data: s.authenticator_data.clone(),
+                client_data_json: s.client_data_json.clone(),
+                signature: s.signature.clone(),
+            };
+            self.verifier
+                .verify_assertion(
+                    &assertion,
+                    &challenge,
+                    &HardwareKeyPolicy::strict(
+                        self.rp,
+                        counts.get(&index).copied().unwrap_or_default(),
+                    ),
+                    &encoded,
+                )
+                .map_err(|_| Denied)?;
+            challenges.remove(id);
+            counts.insert(index, count);
+            let parent = self.counters.parent().ok_or(Denied)?;
+            let tmp = parent.join(task_runtime_runtime::ids::nonce());
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            serde_json::to_writer(&mut file, counts).map_err(|_| Denied)?;
+            file.sync_all()?;
+            fs::rename(tmp, &self.counters)?;
+            fs::File::open(parent)?.sync_all()?;
+            if !key
+                .allowed_roles
+                .iter()
+                .any(|r| matches!(r, Role::RuntimeAdministrator | Role::Approver))
+            {
+                return Err(Denied);
+            }
+        }
+        if !(summary.entitled && summary.console_enabled && summary.local_allowed) {
+            return Err(Denied);
+        }
+        Ok(())
+    }
+}
+
+fn now_ms() -> Result<u64, DaemonError> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| Denied)?
+        .as_millis()
+        .try_into()
+        .map_err(|_| Denied)
+}
+impl std::fmt::Debug for LivePackGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LivePackGate")
+    }
+}

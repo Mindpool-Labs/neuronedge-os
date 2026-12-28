@@ -1,0 +1,108 @@
+//! Run the hardened local authority.
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+use clap::Parser;
+use neuronedge_osd::{DaemonError, NeuronEdgeOsDaemon, NeuronEdgeOsDaemonConfig, UnixSocketServer};
+use std::{path::PathBuf, sync::Arc};
+use tokio::signal::unix::{signal, SignalKind};
+#[derive(Parser)]
+struct Args {
+    /// Trusted daemon JSON settings.
+    #[arg(long)]
+    config: PathBuf,
+    /// New socket name inside a protected directory.
+    #[arg(long)]
+    socket: PathBuf,
+    /// Grant access to the socket's operator group.
+    #[arg(long)]
+    group_access: bool,
+}
+struct Wipe;
+impl Drop for Wipe {
+    fn drop(&mut self) {
+        neuronedge_os_egress::SecretRegistry::global().wipe_all()
+    }
+}
+fn main() -> Result<(), DaemonError> {
+    use rustix::process::{self, Resource, Rlimit};
+    process::setrlimit(
+        Resource::Core,
+        Rlimit {
+            current: Some(0),
+            maximum: Some(0),
+        },
+    )
+    .map_err(std::io::Error::from)?;
+    #[cfg(target_os = "linux")]
+    process::set_dumpable_behavior(process::DumpableBehavior::NotDumpable)
+        .map_err(std::io::Error::from)?;
+    let args = Args::parse();
+    let _wipe = Wipe;
+    let daemon = Arc::new(NeuronEdgeOsDaemon::start(NeuronEdgeOsDaemonConfig::load(
+        &args.config,
+    )?)?);
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .init();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async move {
+            let mut interrupt = signal(SignalKind::interrupt())?;
+            let mut terminate = signal(SignalKind::terminate())?;
+            let mut hangup = signal(SignalKind::hangup())?;
+            let mut quit = signal(SignalKind::quit())?;
+            let server = UnixSocketServer::bind(&args.socket, args.group_access)?;
+            let ticker = tokio::spawn(tick(daemon.runtime().clone()));
+            let coordinator = tokio::spawn(coordinate(daemon.runtime().clone()));
+            server
+                .serve(daemon, async move {
+                    tokio::select! {
+                        _ = interrupt.recv() => {},
+                        _ = terminate.recv() => {},
+                        _ = hangup.recv() => {},
+                        _ = quit.recv() => {},
+                    }
+                })
+                .await?;
+            ticker.abort();
+            coordinator.abort();
+            Ok(())
+        })
+}
+
+async fn tick(runtime: task_runtime_runtime::runtime::Runtime) {
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        if let Err(e) = runtime.lease_tick() {
+            tracing::warn!(reason=%e.reason_code,"lease tick failed");
+        }
+        if let Err(e) = runtime.authority_tick().await {
+            tracing::warn!(reason=%e.reason_code,"authority tick failed");
+        }
+        if let Err(e) = runtime.lifecycle_poll().await {
+            tracing::warn!(reason=%e.reason_code,"lifecycle poll failed");
+        }
+    }
+}
+
+// Remote timeouts must never delay local lease expiry.
+async fn coordinate(runtime: task_runtime_runtime::runtime::Runtime) {
+    let Ok(service) = runtime.coordinator() else {
+        return;
+    };
+    let p = task_runtime_runtime::runtime::Principal {
+        uid: rustix::process::geteuid().as_raw(),
+    };
+    loop {
+        if let Err(e) = service.poll_once(&p).await {
+            tracing::warn!(reason=%e.reason_code,"coordinator poll failed");
+        }
+        if let Err(e) = service.flush_projections(&p).await {
+            tracing::warn!(reason=%e.reason_code,"projection flush failed");
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+}

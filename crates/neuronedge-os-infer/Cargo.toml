@@ -1,0 +1,32 @@
+[package]
+name = "neuronedge-os-infer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+test-fixtures = []
+std = ["dep:rustix", "neuronedge-os-infer-simd?/std"]
+simd = ["dep:neuronedge-os-infer-simd"]
+
+[lints]
+workspace = true
+
+[dependencies]
+neuronedge-os-types.workspace = true
+neuronedge-os-crypto-traits.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+rustix = { workspace = true, optional = true }
+half = { version = "2.7", default-features = false }
+libm = "0.2"
+neuronedge-os-infer-simd = { path = "../neuronedge-os-infer-simd", optional = true }
+
+[dev-dependencies]
+neuronedge-os-infer = { path = ".", features = ["test-fixtures"] }
+sha2 = "0.11"
+tempfile.workspace = true

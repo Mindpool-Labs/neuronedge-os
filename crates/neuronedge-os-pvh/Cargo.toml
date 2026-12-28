@@ -1,0 +1,32 @@
+[package]
+name = "neuronedge-os-pvh"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+rust-version = "1.88"
+
+[dependencies]
+sha2 = { version = "0.10.9", default-features = false }
+neuronedge-os-crypto-traits = { path = "../neuronedge-os-crypto-traits" }
+neuronedge-os-crypto-nostd = { path = "../neuronedge-os-crypto-nostd" }
+zeroize = {version="1",default-features=false}
+hex = {version="0.4",default-features=false,features=["alloc"]}
+neuronedge-os-hal = { path = "../neuronedge-os-hal" }
+neuronedge-os-pvh-core = { path = "../neuronedge-os-pvh-core" }
+linked_list_allocator = "0.10.6"
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
+
+[profile.release]
+panic = "abort"
+lto = "thin"
+opt-level = 2
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+[features]
+# Separate conformance image only. No fault controls in production.
+fault-injection = []

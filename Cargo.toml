@@ -1,0 +1,98 @@
+# NeuronEdge OS — Apache-2.0 Core & Developer Edition Workspace
+#
+# Tier-1 core crates are pure `#![no_std]` + `alloc` with `#![forbid(unsafe_code)]`
+# and compile for `x86_64-unknown-none` in CI from Commit 1.
+
+[workspace]
+resolver = "2"
+exclude = ["crates/neuronedge-os-pvh"]
+members = [
+    "crates/neuronedge-os-types",
+    "crates/neuronedge-os-crypto-traits",
+    "crates/neuronedge-os-policy",
+    "crates/neuronedge-os-receipts",
+    "crates/neuronedge-os-oips",
+    "crates/neuronedge-os-infer-simd",
+    "crates/neuronedge-os-infer",
+    "crates/neuronedge-os-crypto-nostd",
+    "crates/neuronedge-os-hal",
+    "crates/neuronedge-os-pvh-core",
+    "crates/neuronedge-os-crypto-fips",
+    "crates/neuronedge-os-egress",
+    "crates/neuronedge-os-sandbox",
+    "crates/neuronedge-os-lane-wasm",
+    "crates/neuronedge-os-wasm-worker",
+    "crates/neuronedge-os-lane-posix",
+    "crates/neuronedge-osd",
+    "crates/neuronedge-os-cli",
+    "crates/neuronedge-os-conformance",
+]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "Apache-2.0"
+repository = "https://github.com/Mindpool-Labs/neuronedge-os"
+rust-version = "1.88"
+publish = false
+
+[workspace.dependencies]
+neuronedge-os-types = { path = "crates/neuronedge-os-types" }
+neuronedge-os-crypto-traits = { path = "crates/neuronedge-os-crypto-traits" }
+neuronedge-os-policy = { path = "crates/neuronedge-os-policy" }
+neuronedge-os-receipts = { path = "crates/neuronedge-os-receipts" }
+neuronedge-os-oips = { path = "crates/neuronedge-os-oips" }
+neuronedge-os-infer-simd = { path = "crates/neuronedge-os-infer-simd" }
+neuronedge-os-infer = { path = "crates/neuronedge-os-infer" }
+neuronedge-os-crypto-nostd = { path = "crates/neuronedge-os-crypto-nostd" }
+neuronedge-os-pvh-core = { path = "crates/neuronedge-os-pvh-core" }
+neuronedge-os-hal = { path = "crates/neuronedge-os-hal" }
+neuronedge-os-crypto-fips = { path = "crates/neuronedge-os-crypto-fips" }
+neuronedge-os-egress = { path = "crates/neuronedge-os-egress" }
+neuronedge-os-sandbox = { path = "crates/neuronedge-os-sandbox" }
+neuronedge-os-lane-wasm = { path = "crates/neuronedge-os-lane-wasm" }
+neuronedge-os-lane-posix = { path = "crates/neuronedge-os-lane-posix" }
+neuronedge-osd = { path = "crates/neuronedge-osd" }
+
+# Sibling public Apache-2.0 Task Runtime crates (switch to pinned git rev on publication).
+task-runtime-core = { path = "../task-runtime/crates/task-runtime-core" }
+task-runtime-store = { path = "../task-runtime/crates/task-runtime-store" }
+task-runtime-adapters = { path = "../task-runtime/crates/task-runtime-adapters" }
+task-runtime-runtime = { path = "../task-runtime/crates/task-runtime-runtime" }
+
+mindpool-fips = { git = "https://github.com/Mindpool-Labs/mindpool-fips", rev = "38cc91cf9b1d7cea80623c89a916c97e1b8ca9a8", features = ["tls"] }
+async-trait = "0.1.92"
+aws-lc-rs = { version = "1.13", default-features = false, features = ["aws-lc-sys"] }
+clap = { version = "4.6.7", features = ["derive"] }
+hex = "0.4.3"
+rcgen = { version = "0.13.2", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustix = { version = "1", features = ["process", "fs", "net"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+rustls-native-certs = "0.8"
+serde = { version = "1.0", default-features = false, features = ["alloc", "derive"] }
+serde_json = "1.0"
+subtle = { version = "2.6", default-features = false }
+tempfile = "3.27.0"
+thiserror = "2"
+time = { version = "0.3.55", features = ["formatting", "parsing", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal"] }
+tokio-rustls = { version = "0.26", default-features = false }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["json"] }
+zeroize = { version = "1.8", default-features = false, features = ["alloc", "derive"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = "debuginfo"

@@ -1,0 +1,622 @@
+//! Local startup file and disabled execution backends.
+use crate::{DaemonError, NeuronEdgeOsDaemonConfig};
+use neuronedge_os_crypto_traits::SecretBytes;
+use neuronedge_os_sandbox::{ConfinementPolicy, CredentialMode};
+use serde::Deserialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use task_runtime_adapters::{
+    capabilities::{Capabilities, Capability},
+    config::PlacementConfig,
+    reference::*,
+    traits::*,
+};
+use task_runtime_core::{profile::InstanceIdentity, reason::ReasonCode, roles::Role};
+use task_runtime_runtime::{runtime::Adapters, EnrolledHardwareKey, HardwareKeyAlgorithm};
+use DaemonError::Denied;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ModelSettings {
+    #[serde(default)]
+    pub infer_threads: Option<usize>,
+    pub path: PathBuf,
+    pub expected_sha256: String,
+    pub max_sessions: usize,
+    pub max_kv_bytes_per_session: usize,
+    pub max_seq_len: usize,
+    #[serde(default)]
+    pub max_sessions_per_tenant: Option<usize>,
+    #[serde(default)]
+    pub session_idle_ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub max_infer_duration_secs: Option<u64>,
+}
+impl ModelSettings {
+    pub fn load(self) -> Result<Arc<crate::InferenceRouter>, DaemonError> {
+        let mut digest = [0; 32];
+        hex::decode_to_slice(self.expected_sha256, &mut digest).map_err(|_| Denied)?;
+        let weights = neuronedge_os_infer::SealedWeights::load_from_file(
+            &self.path,
+            16usize.saturating_mul(1 << 30),
+            &neuronedge_os_crypto_fips::FipsHasher,
+            Some(neuronedge_os_types::Sha256Digest::from_bytes(digest)),
+        )
+        .map_err(|_| Denied)?;
+        let defaults = crate::LocalInferenceConfig::default();
+        let max_sessions_per_tenant = self
+            .max_sessions_per_tenant
+            .unwrap_or_else(|| defaults.max_sessions_per_tenant.min(self.max_sessions));
+        let session_idle_ttl = self
+            .session_idle_ttl_secs
+            .map(std::time::Duration::from_secs)
+            .unwrap_or(defaults.session_idle_ttl);
+        let max_infer_duration = self
+            .max_infer_duration_secs
+            .map(std::time::Duration::from_secs)
+            .unwrap_or(defaults.max_infer_duration);
+        let local = crate::LocalInferenceEngine::new(
+            Arc::new(weights),
+            crate::LocalInferenceConfig {
+                infer_threads: self.infer_threads.unwrap_or(defaults.infer_threads),
+                max_sessions: self.max_sessions,
+                max_sessions_per_tenant,
+                session_idle_ttl,
+                max_infer_duration,
+                max_kv_bytes_per_session: self.max_kv_bytes_per_session,
+                max_seq_len: self.max_seq_len,
+            },
+        )?;
+        Ok(Arc::new(crate::InferenceRouter::new(
+            Some(Arc::new(local)),
+            None,
+            None,
+        )))
+    }
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WasmSettings {
+    worker: PathBuf,
+    worker_sha256: String,
+    compiler_roots: BTreeMap<String, String>,
+    #[serde(default)]
+    allow_dev_confinement: bool,
+    wasm_module_root: Option<PathBuf>,
+    #[serde(default)]
+    allowed_modules_by_tenant: Option<BTreeMap<neuronedge_os_types::TenantId, BTreeSet<String>>>,
+    max_concurrent_executions: usize,
+    max_concurrent_per_tenant: Option<usize>,
+    limits: neuronedge_os_lane_wasm::ExecutionLimits,
+    max_host_calls: usize,
+    max_host_call_bytes: usize,
+}
+impl WasmSettings {
+    fn supervisor(self) -> Result<Arc<neuronedge_os_lane_wasm::WasmLaneSupervisor>, DaemonError> {
+        use neuronedge_os_lane_wasm::*;
+        let mut roots = TrustRoots::new();
+        for (name, key) in self.compiler_roots {
+            let mut bytes = [0; 32];
+            hex::decode_to_slice(key, &mut bytes).map_err(|_| Denied)?;
+            roots.insert(name, bytes);
+        }
+        if self
+            .allowed_modules_by_tenant
+            .as_ref()
+            .is_some_and(BTreeMap::is_empty)
+            || roots.is_empty()
+            || !self
+                .wasm_module_root
+                .as_ref()
+                .is_some_and(|p| p.is_absolute())
+        {
+            return Err(Denied);
+        }
+        WasmLaneSupervisor::with_config(
+            self.worker,
+            roots,
+            WasmLanePolicy {
+                max_concurrent_executions: self.max_concurrent_executions,
+                max_concurrent_per_tenant: self
+                    .max_concurrent_per_tenant
+                    .unwrap_or(self.max_concurrent_executions.div_ceil(2)),
+                max_revoked_sessions_per_tenant: 256,
+                wasm_module_root: self.wasm_module_root,
+                allowed_modules_by_tenant: self.allowed_modules_by_tenant.unwrap_or_default(),
+                limits: self.limits,
+                max_host_calls: self.max_host_calls,
+                max_host_call_bytes: self.max_host_call_bytes,
+            },
+            WasmSupervisorConfig {
+                worker_sha256: Some(
+                    neuronedge_os_types::Sha256Digest::parse_oags(&self.worker_sha256)
+                        .map_err(|_| Denied)?,
+                ),
+                allow_dev_confinement: self.allow_dev_confinement,
+                ..Default::default()
+            },
+        )
+        .map(Arc::new)
+        .map_err(|_| Denied)
+    }
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Settings {
+    pub local_model: Option<ModelSettings>,
+    pub wasm_lane: Option<WasmSettings>,
+    pub state_dir: PathBuf,
+    pub checkpoint_path: PathBuf,
+    pub writer_seed: PathBuf,
+    pub checkpoint_seed: PathBuf,
+    pub writer_key_id: String,
+    pub checkpoint_key_id: String,
+    pub rp_id: String,
+    pub expected_origin: String,
+    pub hardware_keys: Vec<Key>,
+    pub sources_dir: PathBuf,
+    #[serde(default)]
+    pub approval_scopes: BTreeMap<u32, Scope>,
+    #[serde(default)]
+    pub pack_roots: BTreeMap<String, String>,
+    #[serde(default)]
+    pub packs: Vec<Pack>,
+    pub coordinator: Option<Coordinator>,
+    pub expected_uid: u32,
+    pub expected_gid: u32,
+    #[serde(default)]
+    pub supplementary_gids: BTreeSet<u32>,
+    #[serde(default)]
+    pub read_only_paths: Vec<PathBuf>,
+    pub read_write_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub live_credentials: bool,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Pack {
+    pack_id: String,
+    version: String,
+    abi_major: u16,
+    abi_minor: u16,
+    risk_class: String,
+    binary_sha256: String,
+    signer_key_id: String,
+    signature_hex: String,
+    artifact: PathBuf,
+    entitled: bool,
+    console_enabled: bool,
+    local_allowed: bool,
+}
+impl Pack {
+    pub fn register(self, host: &crate::CapabilityHost) -> Result<(), DaemonError> {
+        use neuronedge_os_types::{
+            CapabilityAbiVersion, CapabilityPackId, CapabilityPackManifest, CapabilityRiskClass,
+            Sha256Digest,
+        };
+        let manifest = CapabilityPackManifest::new(
+            CapabilityPackId::parse(&self.pack_id).map_err(|_| Denied)?,
+            self.version,
+            CapabilityAbiVersion {
+                major: self.abi_major,
+                minor: self.abi_minor,
+            },
+            match self.risk_class.as_str() {
+                "read_only_advisory" => CapabilityRiskClass::ReadOnlyAdvisory,
+                "side_effecting" => CapabilityRiskClass::SideEffecting,
+                _ => return Err(Denied),
+            },
+            Sha256Digest::parse_oags(&self.binary_sha256).map_err(|_| Denied)?,
+            self.signer_key_id,
+            self.signature_hex,
+        )
+        .map_err(|_| Denied)?;
+        if !fs::symlink_metadata(&self.artifact)?.is_file() {
+            return Err(Denied);
+        }
+        host.register_reader(
+            manifest,
+            fs::File::open(self.artifact)?,
+            self.entitled,
+            self.console_enabled,
+            self.local_allowed,
+        )
+    }
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Scope {
+    pub methods: Vec<String>,
+    pub targets: Vec<String>,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Coordinator {
+    pub coordinator_id: String,
+    pub origin: String,
+    pub key_id: String,
+    pub seed: PathBuf,
+    pub timeout_ms: u64,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Key {
+    credential_id: String,
+    owner_subject: String,
+    algorithm: String,
+    public_key_hex: String,
+    allowed_roles: BTreeSet<Role>,
+}
+impl Settings {
+    pub fn enrollment(&self) -> Result<BTreeMap<String, EnrolledHardwareKey>, DaemonError> {
+        let mut keys = BTreeMap::new();
+        for k in &self.hardware_keys {
+            let key = EnrolledHardwareKey {
+                credential_id: k.credential_id.clone(),
+                owner_subject: k.owner_subject.clone(),
+                algorithm: match k.algorithm.as_str() {
+                    "ed25519" => HardwareKeyAlgorithm::Ed25519,
+                    "es256" => HardwareKeyAlgorithm::Es256,
+                    _ => return Err(Denied),
+                },
+                public_key: hex::decode(&k.public_key_hex).map_err(|_| Denied)?,
+                allowed_roles: k.allowed_roles.clone(),
+            };
+            if keys.insert(key.credential_id.clone(), key).is_some() {
+                return Err(Denied);
+            }
+        }
+        Ok(keys)
+    }
+}
+impl NeuronEdgeOsDaemonConfig {
+    /// Optional `local_model` requires `path`, hex `expected_sha256`, `max_sessions`,
+    /// `max_kv_bytes_per_session` and `max_seq_len`.
+    /// Parse a trusted JSON file. Seeds are paths to owner-only raw 32-byte files.
+    /// Required JSON keys are `state_dir`, `checkpoint_path`, `writer_seed`,
+    /// `checkpoint_seed`, `writer_key_id`, `checkpoint_key_id`, `rp_id`,
+    /// `expected_origin`, `hardware_keys`, `sources_dir`, `expected_uid`,
+    /// `expected_gid` and `read_write_paths`. A hardware key has `credential_id`,
+    /// `owner_subject`, `algorithm` (ed25519 or es256), `public_key_hex` and
+    /// `allowed_roles`. Use `approval_scopes` to map UIDs to methods and targets.
+    /// The sources directory holds role-map.toml, policies/, profiles/, trust.json,
+    /// revocation.json, observations.json and lifecycle.json. Optional `pack_roots`
+    /// maps signer IDs to public key hex. Each entry of `packs` uses the pack
+    /// summary fields except enabled, plus artifact (file path) and signature_hex.
+    pub fn load(path: &Path) -> Result<Self, DaemonError> {
+        let mut file = trusted_file(path)?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes)?;
+        Self::from_json(&bytes)
+    }
+    /// Parse strict JSON. Only descriptors 0 through 2 are admitted by default.
+    pub fn from_json(bytes: &[u8]) -> Result<Self, DaemonError> {
+        let mut settings: Settings = serde_json::from_slice(bytes).map_err(|_| Denied)?;
+        let confinement_policy = ConfinementPolicy {
+            expected_uid: settings.expected_uid,
+            expected_gid: settings.expected_gid,
+            allowed_supplementary_gids: settings.supplementary_gids.clone(),
+            read_only_paths: settings.read_only_paths.clone(),
+            read_write_paths: settings.read_write_paths.clone(),
+            credential_mode: if settings.live_credentials {
+                CredentialMode::Live
+            } else {
+                CredentialMode::SyntheticPreview
+            },
+            ..Default::default()
+        };
+        let lane_a = settings
+            .wasm_lane
+            .take()
+            .map(WasmSettings::supervisor)
+            .transpose()?;
+        Ok(Self {
+            settings,
+            confinement_policy,
+            connectors: Default::default(),
+            bindings: Vec::new(),
+            #[cfg(test)]
+            test_transport: None,
+            inference_router: None,
+            lane_a,
+            lane_b: None,
+            tls_roots: rustls::RootCertStore::empty(),
+        })
+    }
+}
+pub(crate) fn seed(path: &Path) -> Result<SecretBytes, DaemonError> {
+    let mut file = trusted_file(path)?;
+    let m = file.metadata()?;
+    if !m.is_file()
+        || m.uid() != rustix::process::geteuid().as_raw()
+        || m.mode() & 0o077 != 0
+        || m.len() != 32
+    {
+        return Err(Denied);
+    }
+    let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
+    std::io::Read::read_exact(&mut file, &mut *bytes)?;
+    Ok(SecretBytes::new(bytes.to_vec()))
+}
+struct Disabled;
+#[async_trait::async_trait]
+impl WorkspaceAdapter for Disabled {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::of(&[Capability::WorkspaceStart])
+    }
+    fn instance(&self) -> Result<InstanceIdentity, ReasonCode> {
+        Err(ReasonCode::AuthorityDenied)
+    }
+    async fn start(&self, _: WorkspaceSpec) -> Result<Box<dyn WorkspaceHandle>, ReasonCode> {
+        Err(ReasonCode::AuthorityDenied)
+    }
+}
+#[async_trait::async_trait]
+impl InferenceAdapter for Disabled {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::none()
+    }
+    async fn complete(
+        &self,
+        _: &InferenceRequest,
+        _: &Secret,
+    ) -> Result<InferenceResult, DispatchError> {
+        Err(DispatchError::NotSent(ReasonCode::AuthorityDenied))
+    }
+}
+#[async_trait::async_trait]
+impl SecretSource for Disabled {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::none()
+    }
+    async fn available(&self, _: &str) -> Result<bool, ReasonCode> {
+        Ok(false)
+    }
+    async fn resolve(&self, _: &str) -> Result<Secret, ReasonCode> {
+        Err(ReasonCode::AuthorityDenied)
+    }
+}
+pub(crate) fn trusted_file(path: &Path) -> Result<fs::File, DaemonError> {
+    use rustix::fs::{open, Mode, OFlags};
+    let file = fs::File::from(
+        open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(|_| Denied)?,
+    );
+    let m = file.metadata()?;
+    if !m.is_file()
+        || m.mode() & 0o022 != 0
+        || (m.uid() != 0 && m.uid() != rustix::process::geteuid().as_raw())
+    {
+        return Err(Denied);
+    }
+    Ok(file)
+}
+fn check_source(path: &Path) -> Result<(), ReasonCode> {
+    protected_directory(path.parent().ok_or(ReasonCode::AuthorityDenied)?)
+        .map_err(|_| ReasonCode::AuthorityDenied)?;
+    trusted_file(path).map_err(|_| ReasonCode::AuthorityDenied)?;
+    Ok(())
+}
+struct LocalPolicy(policy::FilePolicySource);
+#[async_trait::async_trait]
+impl PolicySource for LocalPolicy {
+    fn capabilities(&self) -> Capabilities {
+        self.0.capabilities()
+    }
+    async fn current(
+        &self,
+        org: &task_runtime_core::ids::Id,
+    ) -> Result<task_runtime_core::records::policy::PolicyRecord, ReasonCode> {
+        check_source(&self.0.dir.join(format!("{org}.json")))?;
+        self.0.current(org).await
+    }
+}
+struct LocalProfiles(profile_source::FileProfileSource);
+#[async_trait::async_trait]
+impl ExecutionProfileSource for LocalProfiles {
+    fn capabilities(&self) -> Capabilities {
+        self.0.capabilities()
+    }
+    async fn load(
+        &self,
+        id: &task_runtime_core::ids::Id,
+        version: &str,
+    ) -> Result<Vec<u8>, ReasonCode> {
+        if version.contains('/') {
+            return Err(ReasonCode::AuthorityDenied);
+        }
+        protected_directory(&self.0.profiles_dir).map_err(|_| ReasonCode::AuthorityDenied)?;
+        check_source(
+            &self
+                .0
+                .profiles_dir
+                .join(id.as_str())
+                .join(format!("{version}.json")),
+        )?;
+        self.0.load(id, version).await
+    }
+    async fn trust_source(&self) -> Result<task_runtime_core::profile::TrustSource, ReasonCode> {
+        check_source(&self.0.trust_path)?;
+        self.0.trust_source().await
+    }
+}
+struct LocalRevocations(revocation::FileRevocationSource);
+impl LocalRevocations {
+    fn check(&self) -> Result<(), ReasonCode> {
+        check_source(&self.0.path)?;
+        let side = self.0.path.with_file_name("runtime-revocations.json");
+        match fs::symlink_metadata(&side) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            _ => check_source(&side),
+        }
+    }
+}
+#[async_trait::async_trait]
+impl RevocationSource for LocalRevocations {
+    fn capabilities(&self) -> Capabilities {
+        self.0.capabilities()
+    }
+    async fn version(&self, id: &task_runtime_core::ids::Id) -> Result<u64, ReasonCode> {
+        self.check()?;
+        self.0.version(id).await
+    }
+    async fn is_revoked(&self, id: &task_runtime_core::ids::Id) -> Result<bool, ReasonCode> {
+        self.check()?;
+        self.0.is_revoked(id).await
+    }
+    async fn revoke(&self, id: &task_runtime_core::ids::Id) -> Result<(), ReasonCode> {
+        self.check()?;
+        self.0.revoke(id).await
+    }
+}
+
+struct LocalLifecycle(lifecycle::FileLifecycleStatus);
+#[async_trait::async_trait]
+impl LifecycleStatus for LocalLifecycle {
+    fn capabilities(&self) -> Capabilities {
+        self.0.capabilities()
+    }
+    async fn current(&self) -> Result<LifecycleReading, ReasonCode> {
+        check_source(&self.0.path)?;
+        self.0.current().await
+    }
+    async fn acknowledge_drain(
+        &self,
+        generation: u64,
+        state: task_runtime_core::records::lease::DrainState,
+    ) -> Result<(), ReasonCode> {
+        check_source(&self.0.path)?;
+        let ack = self.0.path.with_file_name("lifecycle.json.ack.json");
+        if !matches!(fs::symlink_metadata(&ack),Err(e) if e.kind()==std::io::ErrorKind::NotFound) {
+            check_source(&ack)?;
+        }
+        self.0.acknowledge_drain(generation, state).await
+    }
+}
+struct LocalObservations(observations::FileObservationSource);
+#[async_trait::async_trait]
+impl AdmissionEvidenceSource for LocalObservations {
+    fn capabilities(&self) -> Capabilities {
+        self.0.capabilities()
+    }
+    async fn observations(
+        &self,
+        instance: &InstanceIdentity,
+    ) -> Result<Vec<task_runtime_core::records::admission::Observation>, ReasonCode> {
+        check_source(&self.0.path)?;
+        self.0.observations(instance).await
+    }
+}
+struct LocalRoles(identity::FileIdentitySource);
+#[async_trait::async_trait]
+impl IdentitySource for LocalRoles {
+    fn capabilities(&self) -> Capabilities {
+        self.0.capabilities()
+    }
+    async fn role_map(&self) -> Result<RoleMap, ReasonCode> {
+        check_source(&self.0.path)?;
+        self.0.role_map().await
+    }
+}
+pub(crate) fn adapters(dir: &Path) -> Result<Adapters, DaemonError> {
+    Ok(Adapters {
+        identity: Arc::new(LocalRoles(identity::FileIdentitySource {
+            path: dir.join("role-map.toml"),
+        })),
+        policy: Arc::new(LocalPolicy(policy::FilePolicySource {
+            dir: dir.join("policies"),
+        })),
+        revocation: Arc::new(LocalRevocations(revocation::FileRevocationSource {
+            path: dir.join("revocation.json"),
+        })),
+        secrets: Arc::new(Disabled),
+        profile_source: Arc::new(LocalProfiles(profile_source::FileProfileSource {
+            profiles_dir: dir.join("profiles"),
+            trust_path: dir.join("trust.json"),
+        })),
+        lifecycle: Arc::new(LocalLifecycle(lifecycle::FileLifecycleStatus {
+            path: dir.join("lifecycle.json"),
+        })),
+        time: Arc::new(trusted_time::SystemTrustedTime::new(1000).map_err(|_| Denied)?),
+        workspace: Arc::new(Disabled),
+        observations: Arc::new(LocalObservations(observations::FileObservationSource {
+            path: dir.join("observations.json"),
+        })),
+        placement: Arc::new(placement_static::StaticPlacement::new(PlacementConfig {
+            endpoint_ref: "disabled".into(),
+            model_ref: "disabled".into(),
+            placement_source_revision: "disabled".into(),
+        })),
+        inference: Arc::new(Disabled),
+        actions: BTreeMap::new(),
+        target_status: BTreeMap::new(),
+    })
+}
+
+/// Resolve platform aliases, then check the directory chain from the root down.
+/// A sticky shared ancestor can protect an existing service-owned child.
+pub(crate) fn protected_directory(path: &Path) -> std::io::Result<PathBuf> {
+    let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    let original = fs::symlink_metadata(path)?;
+    let uid = rustix::process::geteuid().as_raw();
+    if !original.is_dir() || original.uid() != uid || original.mode() & 0o022 != 0 {
+        return Err(denied());
+    }
+    let resolved = path.canonicalize()?;
+    for part in resolved.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        let m = fs::symlink_metadata(part)?;
+        if !m.is_dir()
+            || (m.uid() != 0 && m.uid() != uid)
+            || (m.mode() & 0o022 != 0 && m.mode() & 0o1000 == 0)
+        {
+            return Err(denied());
+        }
+        if part == resolved && (m.dev(), m.ino()) != (original.dev(), original.ino()) {
+            return Err(denied());
+        }
+    }
+    Ok(resolved)
+}
+pub(crate) fn state_directory(path: &Path) -> Result<PathBuf, DaemonError> {
+    use std::os::unix::fs::DirBuilderExt;
+    if !path.is_absolute() {
+        return Err(Denied);
+    }
+    if !path.try_exists()? {
+        let parent = protected_directory(path.parent().ok_or(Denied)?)?;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(parent.join(path.file_name().ok_or(Denied)?))?;
+    }
+    let root = protected_directory(path)?;
+    if root.metadata()?.mode() & 0o077 != 0 {
+        return Err(Denied);
+    }
+    for name in [
+        "lock",
+        "store.db",
+        "store.db-wal",
+        "store.db-shm",
+        "store.db-journal",
+    ] {
+        match fs::symlink_metadata(root.join(name)) {
+            Ok(m)
+                if m.is_file()
+                    && m.nlink() == 1
+                    && m.uid() == rustix::process::geteuid().as_raw()
+                    && m.mode() & 0o022 == 0 => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(Denied),
+        }
+    }
+    Ok(root)
+}

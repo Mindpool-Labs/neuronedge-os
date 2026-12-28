@@ -1,0 +1,37 @@
+[package]
+name = "neuronedge-os-crypto-nostd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+neuronedge-os-crypto-traits.workspace = true
+sha2 = { version = "0.10.9", default-features = false }
+hmac = { version = "0.12.1", default-features = false }
+hkdf = { version = "0.12.4", default-features = false }
+# Enable erasure of the AES key schedule, including the one used by GCM.
+aes = { version = "0.8.4", default-features = false, features = ["zeroize"] }
+aes-gcm = { version = "0.10.3", default-features = false, features = ["aes", "alloc", "zeroize"] }
+ed25519-dalek = { version = "2.2.0", default-features = false, features = ["alloc", "fast", "zeroize", "pkcs8"] }
+x25519-dalek = { version = "2.0.1", default-features = false, features = ["alloc", "precomputed-tables", "zeroize", "static_secrets"] }
+p256 = { version = "0.13.2", default-features = false, features = ["alloc", "arithmetic", "ecdsa", "ecdh", "pkcs8"] }
+rustls = { version = "0.23.49", default-features = false, features = ["custom-provider", "hashbrown"] }
+rustls-webpki = { version = "0.103.17", default-features = false, features = ["alloc"] }
+rustls-pki-types = { version = "1.16.0", default-features = false, features = ["alloc"] }
+subtle.workspace = true
+zeroize.workspace = true
+# 0.2.5 enables der/alloc internally and has no alloc feature.
+x509-cert = { version = "0.2.5", default-features = false }
+
+# Bare-metal x86 has no SIMD ABI. Disable SHA-2 runtime SIMD dispatch.
+[target.'cfg(all(target_arch = "x86_64", target_os = "none"))'.dependencies]
+sha2 = { version = "0.10.9", default-features = false, features = ["force-soft"] }
+
+[dev-dependencies]
+neuronedge-os-crypto-fips.workspace = true
+rcgen.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,29 @@
+[package]
+name = "neuronedge-os-lane-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+fips = ["neuronedge-os-crypto-fips/fips"]
+
+[dependencies]
+memchr = "2"
+zeroize = { workspace = true, features = ["serde"] }
+neuronedge-os-crypto-fips.workspace = true
+neuronedge-os-crypto-traits.workspace = true
+hex.workspace = true
+serde_json.workspace = true
+base64 = "0.22"
+rustix = { workspace = true, features = ["thread"] }
+neuronedge-os-types.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+tokio = { workspace = true, features = ["process"] }
+tempfile.workspace = true
+thiserror.workspace = true
+parking_lot = "0.12"
+
+[lints]
+workspace = true

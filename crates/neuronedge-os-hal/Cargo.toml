@@ -1,0 +1,24 @@
+[package]
+name = "neuronedge-os-hal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+neuronedge-os-crypto-traits.workspace = true
+sha2 = { version = "0.10.9", default-features = false }
+zeroize.workspace = true
+subtle.workspace = true
+spin = { version = "0.9", default-features = false, features = ["mutex", "spin_mutex"] }
+
+[target.'cfg(all(target_arch = "x86_64", target_os = "none"))'.dependencies]
+x86_64 = { version = "0.15.5", default-features = false, features = ["instructions"] }
+sha2 = { version = "0.10.9", default-features = false, features = ["force-soft"] }
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
