@@ -14,6 +14,9 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Transport or framing failure. Messages never include frame contents.
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
+    /// System endpoints must have a pinned service identity.
+    #[error("system sockets require --expected-daemon-uid")]
+    DaemonUidRequired,
     /// The client runtime could not start.
     #[error("cannot start the IPC client: {0}")]
     Runtime(std::io::Error),
@@ -112,6 +115,24 @@ pub async fn send_request_async(
     expected_daemon_uid: Option<u32>,
     timeout: Duration,
 ) -> Result<DaemonResponse, ClientError> {
+    let absolute = std::path::absolute(socket).map_err(ClientError::Connect)?;
+    let mut normalized = std::path::PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other),
+        }
+    }
+    let system = |path: &Path| {
+        ["/run", "/var/run", "/private/var/run"]
+            .iter()
+            .any(|root| path.starts_with(root))
+    };
+    if expected_daemon_uid.is_none() && system(&normalized) {
+        return Err(ClientError::DaemonUidRequired);
+    }
     let mut frame = Zeroizing::new(Vec::with_capacity(MAX_IPC_FRAME_BYTES));
     serde_json::to_writer(&mut *frame, request).map_err(|_| ClientError::Encode)?;
     frame.push(b'\n');
@@ -122,6 +143,17 @@ pub async fn send_request_async(
         Some(uid) => uid,
         None => effective_uid().await?,
     };
+    // Resolve only the parent, so the final component is still checked for symlinks.
+    let parent = absolute
+        .parent()
+        .ok_or(ClientError::NotSocket)?
+        .canonicalize()
+        .map_err(ClientError::Connect)?;
+    let resolved = parent.join(absolute.file_name().ok_or(ClientError::NotSocket)?);
+    if expected_daemon_uid.is_none() && system(&resolved) {
+        return Err(ClientError::DaemonUidRequired);
+    }
+    let socket = resolved.as_path();
     let kind = std::fs::symlink_metadata(socket)
         .map_err(ClientError::Connect)?
         .file_type();

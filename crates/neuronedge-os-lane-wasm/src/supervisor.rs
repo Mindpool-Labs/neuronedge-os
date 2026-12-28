@@ -318,6 +318,48 @@ impl WasmLaneSupervisor {
     fn lock(&self) -> std::sync::MutexGuard<'_, RevocationRegistry> {
         self.registry.lock().unwrap_or_else(|e| e.into_inner())
     }
+    /// Hold an active registration at the pre-launch cancellation point.
+    #[cfg(test)]
+    pub fn hold_registration(
+        &self,
+        tenant: TenantId,
+        session: SessionId,
+    ) -> tokio::task::JoinHandle<()> {
+        let key = (tenant, session, ExecutionHandleId(1));
+        let (cancel, mut revoked) = watch::channel(false);
+        let (finish, done) = watch::channel(false);
+        let lane = self.clone();
+        assert!(lane
+            .lock()
+            .active
+            .insert(
+                key.clone(),
+                Active {
+                    cancel,
+                    done,
+                    child: None
+                }
+            )
+            .is_none());
+        tokio::spawn(async move {
+            let _registration = Registration {
+                lane: &lane,
+                key,
+                finish,
+                armed: true,
+            };
+            assert!(revoked.changed().await.is_ok() && *revoked.borrow());
+        })
+    }
+    /// Inspect the actual tenant revocation budget in the loopback tests.
+    #[cfg(test)]
+    pub fn revoked_count(&self, tenant: &TenantId) -> usize {
+        self.lock()
+            .sessions
+            .iter()
+            .filter(|(t, _)| t == tenant)
+            .count()
+    }
     /// Permanently cancel an invocation and wait for reaping.
     pub async fn revoke_handle(
         &self,

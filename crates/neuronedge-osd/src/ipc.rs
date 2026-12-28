@@ -3,7 +3,9 @@
 //! Peer UID credentials (`SO_PEERCRED` / `LOCAL_PEERCRED`) identify and audit callers ONLY;
 //! they NEVER authorize approvals, grant issuance, or enabling side-effecting capability packs.
 
-use neuronedge_os_types::{DataClass, EndpointId, SessionId, TenantId};
+use neuronedge_os_types::{
+    BootSessionEpoch, ContainmentDisposition, DataClass, EndpointId, SessionId, TaskId, TenantId,
+};
 use serde::{Deserialize, Serialize};
 use task_runtime_runtime::HardwareKeySubmission;
 
@@ -44,6 +46,79 @@ impl std::fmt::Debug for RedactedText {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DaemonRequest {
+    /// Open session.
+    OpenSession {
+        /// Tenant id.
+        tenant_id: TenantId,
+        /// Task id.
+        task_id: TaskId,
+    },
+    /// Close session.
+    CloseSession {
+        /// Tenant id.
+        tenant_id: TenantId,
+        /// Session id.
+        session_id: SessionId,
+    },
+    /// Contain session.
+    ContainSession {
+        /// Tenant id.
+        tenant_id: TenantId,
+        /// Task id.
+        task_id: TaskId,
+        /// Session id.
+        session_id: SessionId,
+        /// Reason.
+        reason: String,
+    },
+    /// Approval list.
+    ApprovalList {
+        /// Org id.
+        org_id: String,
+    },
+    /// Approval inspect.
+    ApprovalInspect {
+        /// Approval id.
+        approval_id: String,
+    },
+    /// Approval deny.
+    ApprovalDeny {
+        /// Approval id.
+        approval_id: String,
+        /// Nonce echo.
+        nonce_echo: String,
+        /// Reason.
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    /// Task create.
+    TaskCreate {
+        /// Task id.
+        task_id: String,
+        /// Org id.
+        org_id: String,
+        /// Workflow id.
+        workflow_id: String,
+        /// Workflow version.
+        workflow_version: u64,
+        /// Input.
+        input: serde_json::Value,
+        /// Context refs.
+        #[serde(default)]
+        context_refs: Vec<serde_json::Value>,
+        /// Trigger kind.
+        trigger_kind: String,
+        /// Trigger ref.
+        trigger_ref: String,
+        /// Retention class.
+        retention_class: String,
+    },
+    /// Task start.
+    TaskStart {
+        /// Task id.
+        task_id: String,
+    },
+
     /// Query the configured model.
     ModelStatus {},
     /// Generate text under the caller's custody policy.
@@ -101,6 +176,12 @@ pub enum DaemonRequest {
         /// Maximum number of entries. The server caps pages at 150.
         #[serde(default)]
         limit: Option<u32>,
+        /// Auditor nonce hex.
+        #[serde(default)]
+        auditor_nonce_hex: Option<String>,
+        /// Snapshot head seq.
+        #[serde(default)]
+        snapshot_head_seq: Option<u64>,
     },
     /// List registered Capability Packs and their current enablement state.
     CapabilityList {},
@@ -163,6 +244,14 @@ pub enum DaemonRequest {
 impl DaemonRequest {
     pub(crate) fn method(&self) -> &'static str {
         match self {
+            Self::OpenSession { .. } => "OpenSession",
+            Self::CloseSession { .. } => "CloseSession",
+            Self::ContainSession { .. } => "ContainSession",
+            Self::ApprovalList { .. } => "ApprovalList",
+            Self::ApprovalInspect { .. } => "ApprovalInspect",
+            Self::ApprovalDeny { .. } => "ApprovalDeny",
+            Self::TaskCreate { .. } => "TaskCreate",
+            Self::TaskStart { .. } => "TaskStart",
             Self::ModelStatus { .. } => "ModelStatus",
             Self::Infer { .. } => "Infer",
             Self::WipeSession { .. } => "WipeSession",
@@ -211,6 +300,57 @@ pub enum DaemonResponse {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum ResponsePayload {
+    /// Session opened.
+    SessionOpened {
+        /// Tenant id.
+        tenant_id: TenantId,
+        /// Task id.
+        task_id: TaskId,
+        /// Session id.
+        session_id: SessionId,
+        /// Boot session epoch.
+        boot_session_epoch: BootSessionEpoch,
+    },
+    /// Session closed.
+    SessionClosed {
+        /// Tenant id.
+        tenant_id: TenantId,
+        /// Session id.
+        session_id: SessionId,
+    },
+    /// Session contained.
+    SessionContained(ContainmentPayload),
+    /// Approval list.
+    ApprovalList {
+        /// Approvals.
+        approvals: Vec<PendingApprovalSummary>,
+    },
+    /// Approval inspect.
+    ApprovalInspect(ApprovalInspectPayload),
+    /// Approval denied.
+    ApprovalDenied {
+        /// Approval id.
+        approval_id: String,
+        /// State.
+        state: String,
+    },
+    /// Task created.
+    TaskCreated {
+        /// Task id.
+        task_id: String,
+        /// Org id.
+        org_id: String,
+        /// State.
+        state: String,
+    },
+    /// Task started.
+    TaskStarted {
+        /// Task id.
+        task_id: String,
+        /// State.
+        state: String,
+    },
+
     /// Metered guest result.
     WasmToolResult(WasmToolResultPayload),
     /// Both configured lanes have completed revocation.
@@ -376,6 +516,16 @@ pub struct ApprovedPayload {
 /// Offline-verifiable exported NeuronEdge OS receipt chain and external checkpoint bundle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReceiptExportPayload {
+    /// Export head.
+    #[serde(default)]
+    pub export_head: Option<SerializedExportHeadV1>,
+    /// Snapshot head seq.
+    #[serde(default)]
+    pub snapshot_head_seq: Option<u64>,
+    /// Snapshot head hash.
+    #[serde(default)]
+    pub snapshot_head_hash: Option<String>,
+
     /// Further entries follow the last sequence in this page.
     pub has_more: bool,
     /// Entry count in the current epoch at read time.
@@ -407,6 +557,16 @@ pub struct ReceiptExportPayload {
 /// JSON wire form of `neuronedge_os_receipts::ReceiptEntry`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SerializedReceiptEntry {
+    /// Schema version.
+    #[serde(default)]
+    pub schema_version: Option<u32>,
+    /// Subject.
+    #[serde(default)]
+    pub subject: Option<SerializedSubject>,
+    /// Defense.
+    #[serde(default)]
+    pub defense: Option<SerializedDefense>,
+
     /// Sequence number (1-based).
     pub seq: u64,
     /// Ledger ID.
@@ -414,6 +574,7 @@ pub struct SerializedReceiptEntry {
     /// Database epoch ID.
     pub database_epoch: String,
     /// Action ID.
+    #[serde(default)]
     pub action_id: String,
     /// Receipt kind (`grant_issued`, `intent_recorded`, `budget_reserved`, `approval_consumed`,
     /// `dispatch_started`, `dispatch_outcome_known`, `dispatch_outcome_unknown`, `reconciled`, `revoked`).
@@ -549,4 +710,151 @@ impl std::fmt::Debug for InferPayload {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("InferPayload([redacted])")
     }
+}
+/// PendingApprovalSummary on the local socket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingApprovalSummary {
+    /// Approval id.
+    pub approval_id: String,
+    /// Org id.
+    pub org_id: String,
+    /// Task id.
+    pub task_id: String,
+    /// Action id.
+    pub action_id: String,
+    /// Attempt id.
+    pub attempt_id: String,
+    /// Method.
+    pub method: String,
+    /// Normalized target.
+    pub normalized_target: String,
+    /// Expires at.
+    pub expires_at: String,
+}
+/// ApprovalInspectPayload on the local socket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalInspectPayload {
+    /// Approval id.
+    pub approval_id: String,
+    /// Org id.
+    pub org_id: String,
+    /// Task id.
+    pub task_id: String,
+    /// Action id.
+    pub action_id: String,
+    /// Attempt id.
+    pub attempt_id: String,
+    /// Method.
+    pub method: String,
+    /// Normalized target.
+    pub normalized_target: String,
+    /// Expires at.
+    pub expires_at: String,
+    /// Nonce.
+    pub nonce: String,
+    /// Canonical digest.
+    pub canonical_digest: String,
+    /// Canonical action.
+    pub canonical_action: serde_json::Value,
+}
+/// SubsystemContainmentStatus on the local socket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubsystemContainmentStatus {
+    /// Whether this daemon has the subsystem enabled.
+    pub configured: bool,
+    /// Subsystem.
+    pub subsystem: String,
+    /// Success.
+    pub success: bool,
+}
+/// ContainmentPayload on the local socket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainmentPayload {
+    /// Tenant id.
+    pub tenant_id: TenantId,
+    /// Task id.
+    pub task_id: TaskId,
+    /// Session id.
+    pub session_id: SessionId,
+    /// Disposition.
+    pub disposition: ContainmentDisposition,
+    /// In flight sends.
+    pub in_flight_sends: usize,
+    /// Tombstone committed.
+    pub tombstone_committed: bool,
+    /// Checkpoint confirmed.
+    pub checkpoint_confirmed: bool,
+    /// Subsystems.
+    pub subsystems: Vec<SubsystemContainmentStatus>,
+}
+/// SerializedDefense on the local socket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SerializedDefense {
+    /// Kind.
+    pub kind: neuronedge_os_types::DefenseEventKind,
+    /// Severity.
+    pub severity: neuronedge_os_types::DefenseSeverity,
+    /// Ttp id.
+    #[serde(default)]
+    pub ttp_id: Option<String>,
+    /// Metadata digest.
+    pub metadata_digest: String,
+}
+/// SerializedExportHeadV1 on the local socket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SerializedExportHeadV1 {
+    /// Signer key id.
+    pub signer_key_id: String,
+    /// Ledger id.
+    pub ledger_id: String,
+    /// Database epoch.
+    pub database_epoch: String,
+    /// Epoch link.
+    #[serde(default)]
+    pub epoch_link: Option<SerializedEpochLink>,
+    /// First seq.
+    pub first_seq: u64,
+    /// Last seq.
+    pub last_seq: u64,
+    /// Head hash.
+    pub head_hash: String,
+    /// Total entries.
+    pub total_entries: u64,
+    /// Confirmed seq.
+    pub confirmed_seq: u64,
+    /// Confirmed head hash.
+    #[serde(default)]
+    pub confirmed_head_hash: Option<String>,
+    /// Checkpoint digest.
+    #[serde(default)]
+    pub checkpoint_digest: Option<String>,
+    /// Exported at ms.
+    pub exported_at_ms: u64,
+    /// Auditor nonce hex.
+    pub auditor_nonce_hex: String,
+    /// Signature hex.
+    pub signature_hex: String,
+}
+/// Signed receipt subject.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum SerializedSubject {
+    /// Action.
+    Action {
+        /// Action id.
+        action_id: neuronedge_os_types::ActionId,
+    },
+    /// Session.
+    Session {
+        /// Session id.
+        session_id: SessionId,
+        /// Task id.
+        task_id: TaskId,
+    },
 }

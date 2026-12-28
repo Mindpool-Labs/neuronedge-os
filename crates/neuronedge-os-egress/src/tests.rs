@@ -348,6 +348,8 @@ fn request(key: &SecretRef) -> TypedCallRequest {
     }
 }
 struct Fixture {
+    spec: ConnectorSpec,
+    roots: rustls::RootCertStore,
     binding: Option<AttestationBinding>,
     pin: Sha256Digest,
     broker: EgressBroker,
@@ -404,10 +406,10 @@ impl Fixture {
         };
         let vault = Arc::new(vault);
         let mut broker = EgressBroker::new(
-            ConnectorRegistry::new([spec]).unwrap(),
+            ConnectorRegistry::new([spec.clone()]).unwrap(),
             vault.clone(),
             POLICY,
-            roots,
+            roots.clone(),
         );
         broker.test_addr = Some(addr);
         let m = meta(scope);
@@ -437,7 +439,9 @@ impl Fixture {
             credential_version: 1,
         };
         Self {
+            spec,
             binding: None,
+            roots,
             pin: Sha256Digest::from_bytes(FipsHasher.sha256(&id.key_pair.public_key_der())),
             broker,
             vault,
@@ -449,7 +453,14 @@ impl Fixture {
     }
     async fn call(&self, p: &DispatchPermit) -> Result<TypedCallResponse, EgressError> {
         self.broker
-            .execute_typed_call(p, &self.record, request(&self.key), self.binding.as_ref())
+            .execute_typed_call_fenced(
+                p,
+                &self.record,
+                None,
+                request(&self.key),
+                self.binding.as_ref(),
+                || Ok(()),
+            )
             .await
     }
     async fn denied_after_tls(&self, p: &DispatchPermit) -> Result<TypedCallResponse, EgressError> {
@@ -582,7 +593,9 @@ async fn denial_before_lookup() {
         let mut req = request(&f.key);
         req.headers.push((k.into(), v.into()));
         assert_eq!(
-            f.broker.execute_typed_call(&p, &f.record, req, None).await,
+            f.broker
+                .execute_typed_call_fenced(&p, &f.record, None, req, None, || Ok(()))
+                .await,
             Err(ForbiddenHeader)
         );
     }
@@ -986,12 +999,12 @@ async fn final_fence_denies_after_tls_without_http_bytes() {
     let f = Fixture::new(Trusted, Reusable).await;
     let p = permit(&f.record);
     let mut checked = false;
-    let call = f
-        .broker
-        .execute_typed_call_fenced(&p, &f.record, request(&f.key), None, || {
-            checked = true;
-            Err(RequestDenied)
-        });
+    let call =
+        f.broker
+            .execute_typed_call_fenced(&p, &f.record, None, request(&f.key), None, || {
+                checked = true;
+                Err(RequestDenied)
+            });
     let server = async {
         let mut tls = f
             .server
@@ -1007,4 +1020,636 @@ async fn final_fence_denies_after_tls_without_http_bytes() {
     .unwrap();
     assert!(checked);
     assert_eq!(result, Err(RequestDenied));
+}
+
+#[test]
+fn containment_counts_distinct_sends_and_links_aliases() -> Result<(), EgressError> {
+    use ContainmentDisposition::*;
+    let fence = Arc::new(ContainmentFence::new());
+    let m = meta(Reusable);
+    let t = &m.tenant_id;
+    let s = &m.session_id;
+    let task = TaskId::parse(&format!("task_{:032x}", 2)).map_err(|_| RequestDenied)?;
+    let alias = SessionId::parse(&format!("sess_{:032x}", 2)).map_err(|_| RequestDenied)?;
+    let other = TenantId::parse(&format!("ten_{:032x}", 2)).map_err(|_| RequestDenied)?;
+    let both = fence.try_acquire_send_guard(t, Some(&task), Some(s))?;
+    let direct = fence.try_acquire_send_guard(t, None, Some(s))?;
+    let lane = fence.try_acquire_send_guard(t, None, Some(&alias))?;
+    assert_eq!(fence.disposition(t, Some(&task), Some(s)), None);
+    assert_eq!(
+        fence.fence_pair(t.clone(), Some(task.clone()), Some(s.clone()))?,
+        FenceSnapshot {
+            in_flight_sends: 3,
+            disposition: Draining
+        }
+    );
+    assert!(fence.is_fenced(t, None, Some(&alias)));
+    assert!(!fence.is_fenced(&other, Some(&task), Some(s)));
+    drop((direct, lane));
+    assert_eq!(fence.in_flight_sends(t, Some(&task), Some(s)), 1);
+    drop(both);
+    assert_eq!(fence.disposition(t, Some(&task), Some(s)), Some(Contained));
+    fence.fence_session(other.clone(), alias);
+    assert!(matches!(
+        fence.try_acquire_send_guard(&other, Some(&task), None),
+        Err(RequestDenied)
+    ));
+    Ok(())
+}
+
+impl Fixture {
+    // A fresh broker shares the process claim table, but has an open fence.
+    async fn retry_unfenced(mut self, permit: &DispatchPermit) -> TestResult {
+        self.broker = EgressBroker::new(
+            ConnectorRegistry::new([self.spec.clone()]).unwrap(),
+            self.vault.clone(),
+            POLICY,
+            self.roots.clone(),
+        );
+        self.broker.test_addr = Some(self.listener.local_addr()?);
+        self.exchange(permit, "200 OK", "{}").await.unwrap();
+        Ok(())
+    }
+
+    async fn assert_no_connection(&self) {
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), self.listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    async fn assert_no_request(&self) -> std::io::Result<()> {
+        let mut tls = self.server.accept(self.listener.accept().await?.0).await?;
+        let mut bytes = Vec::new();
+        let result = tls.read_to_end(&mut bytes).await;
+        assert!(bytes.is_empty());
+        if let Err(e) = result {
+            assert!(matches!(
+                e.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+            ));
+        }
+        Ok(())
+    }
+}
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+#[tokio::test]
+async fn containment_precedes_admission_and_blocks_all_routes() -> TestResult {
+    use ContainmentDisposition::Contained;
+    let task = TaskId::parse(&format!("task_{:032x}", 1)).map_err(|_| "task")?;
+    for mode in ["pair", "alias", "session", "halt"] {
+        let f = Fixture::new(Trusted, Reusable).await;
+        let fence = f.broker.containment_fence();
+        let t = &f.record.tenant_id;
+        let s = &f.record.session_id;
+        match mode {
+            "pair" => {
+                assert_eq!(
+                    fence
+                        .fence_pair(t.clone(), Some(task.clone()), Some(s.clone()))
+                        .unwrap()
+                        .disposition,
+                    Contained
+                );
+            }
+            "alias" => {
+                fence.fence_task(t.clone(), task.clone());
+            }
+            "session" => {
+                fence.fence_session(t.clone(), s.clone());
+            }
+            _ => {
+                fence.halt_all_dispatch();
+                assert!(fence.is_globally_halted());
+                let other = TenantId::parse(&format!("ten_{:032x}", 9)).map_err(|_| "tenant")?;
+                let session =
+                    SessionId::parse(&format!("sess_{:032x}", 9)).map_err(|_| "session")?;
+                assert!(matches!(
+                    fence.try_acquire_send_guard(&other, None, Some(&session)),
+                    Err(RequestDenied)
+                ));
+            }
+        }
+        let p = permit(&f.record);
+        let mut checked = false;
+        let call = f.broker.execute_typed_call_fenced(
+            &p,
+            &f.record,
+            (mode == "pair").then_some(&task),
+            request(&f.key),
+            None,
+            || {
+                checked = true;
+                Ok(())
+            },
+        );
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), call).await?;
+        f.assert_no_connection().await;
+        assert!(!checked);
+        assert_eq!(result, Err(RequestDenied));
+        assert_eq!(fence.disposition(t, None, Some(s)), Some(Contained));
+        f.retry_unfenced(&p).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn admitted_send_drains_until_response_and_denies_second_permit() -> TestResult {
+    use ContainmentDisposition::*;
+    let f = Fixture::new(Trusted, Reusable).await;
+    let task = TaskId::parse(&format!("task_{:032x}", 2)).map_err(|_| "task")?;
+    let fence = f.broker.containment_fence();
+    let t = &f.record.tenant_id;
+    let s = &f.record.session_id;
+    let p = permit(&f.record);
+    let call = f.broker.execute_typed_call_fenced(
+        &p,
+        &f.record,
+        Some(&task),
+        request(&f.key),
+        None,
+        || {
+            assert_eq!(fence.in_flight_sends(t, Some(&task), Some(s)), 1);
+            Ok(())
+        },
+    );
+    let peer = async {
+        let mut tls = f.server.accept(f.listener.accept().await?.0).await?;
+        // Receipt of the request is the barrier. Hold the response until the second denial.
+        let mut bytes = Vec::new();
+        while !bytes.ends_with(b"\r\n\r\n{}") {
+            bytes.push(tls.read_u8().await?);
+            assert!(bytes.len() < 1024);
+        }
+        assert_eq!(
+            fence
+                .fence_pair(t.clone(), Some(task.clone()), Some(s.clone()))
+                .unwrap(),
+            FenceSnapshot {
+                in_flight_sends: 1,
+                disposition: Draining
+            }
+        );
+        let mut second = f.record.clone();
+        second.action_id = ActionId::parse(&format!("act_{:032x}", 98765)).map_err(|_| "action")?;
+        let permit = permit(&second);
+        let denied = f.broker.execute_typed_call_fenced(
+            &permit,
+            &second,
+            None,
+            request(&f.key),
+            None,
+            || Ok(()),
+        );
+        let result = denied.await;
+        f.assert_no_connection().await;
+        assert_eq!(result, Err(RequestDenied));
+        assert_eq!(fence.disposition(t, Some(&task), Some(s)), Some(Draining));
+        tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+            .await?;
+        tls.flush().await?;
+        TestResult::Ok(())
+    };
+    let (result, peer) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(call, peer)
+    })
+    .await?;
+    peer?;
+    assert!(result.is_ok());
+    assert_eq!(fence.in_flight_sends(t, Some(&task), Some(s)), 0);
+    assert_eq!(fence.disposition(t, Some(&task), Some(s)), Some(Contained));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_response_releases_admission() -> TestResult {
+    let f = Fixture::new(Trusted, Reusable).await;
+    let fence = f.broker.containment_fence();
+    let p = permit(&f.record);
+    let t = &f.record.tenant_id;
+    let s = &f.record.session_id;
+    let mut call = Box::pin(f.call(&p));
+    let peer = async {
+        let mut tls = f.server.accept(f.listener.accept().await?.0).await?;
+        assert_eq!(tls.read_u8().await?, b'P');
+        Ok::<_, std::io::Error>(tls)
+    };
+    let _connection = tokio::select! {
+        result = &mut call => return Err(format!("unexpected completion {result:?}").into()),
+        peer = tokio::time::timeout(std::time::Duration::from_secs(5),peer) => peer??,
+    };
+    assert_eq!(fence.fence_session(t.clone(), s.clone()).in_flight_sends, 1);
+    drop(call);
+    assert_eq!(
+        fence.disposition(t, None, Some(s)),
+        Some(ContainmentDisposition::Contained)
+    );
+    Ok(())
+}
+
+type Reports = std::collections::BTreeMap<EndpointId, RemoteAttestationEvidence>;
+fn relay_fixture(
+    f: &Fixture,
+    clock: Arc<dyn BrokerClock>,
+) -> Result<(AttestedInferenceRelay, RemoteInferenceRequest, Reports), Box<dyn std::error::Error>> {
+    use neuronedge_os_crypto_fips::RecipientKeypair;
+    use neuronedge_os_crypto_traits::{channel_key_binding_digest, TlsSpkiSha256};
+    use neuronedge_os_oips::*;
+    struct VerifyDigest;
+    impl AttestationVerifier for VerifyDigest {
+        fn verify(&self, digest: &[u8; 32], evidence: &[u8]) -> bool {
+            digest == evidence
+        }
+    }
+    let addr = f.listener.local_addr()?;
+    let id = EndpointId::parse("remote").map_err(|_| "endpoint")?;
+    let hash = |b| Sha256Digest::from_bytes([b; 32]);
+    let ep = RemoteInferenceEndpoint {
+        id: id.clone(),
+        canonical_host: "example.org".into(),
+        port: addr.port(),
+        owner: "owner".into(),
+        deployment_id: "deployment".into(),
+        route: "/infer".into(),
+        tls_pins: SpkiPinSet::new(vec![*f.pin.as_bytes()]).map_err(|_| "pin")?,
+        protocol: Protocol::Responses,
+        available: true,
+        quality_bps: 9000,
+        cost_micro_usd: Some(1),
+        expected_workload_digest: hash(1),
+        loopback_addr: Some(addr),
+    };
+    let hpke_public_key = RecipientKeypair::generate()
+        .map_err(|_| "key")?
+        .public_key()
+        .public_key();
+    let binding = AttestationBinding {
+        endpoint_id: id.clone(),
+        deployment_owner: ep.owner.clone(),
+        workload_digest: ep.expected_workload_digest,
+        bound_channel_key_digest: Sha256Digest::from_bytes(channel_key_binding_digest(
+            &FipsHasher,
+            &TlsSpkiSha256::from_bytes(*f.pin.as_bytes()),
+            &hpke_public_key,
+        )),
+        fresh_nonce: hash(3),
+        attested_at_ms: ts(10),
+        expires_at_ms: ts(100),
+    };
+    let evidence = FipsHasher
+        .sha256(
+            &binding
+                .canonical_bytes(&ep.deployment_id)
+                .map_err(|_| "binding")?,
+        )
+        .to_vec();
+    let reports = [(
+        id.clone(),
+        RemoteAttestationEvidence {
+            binding,
+            evidence,
+            hpke_public_key,
+        },
+    )]
+    .into();
+    let data_class = DataClass::Confidential;
+    let custody = CustodyPolicy {
+        remote_rules: vec![RemoteRule {
+            owner: ep.owner.clone(),
+            deployment_id: ep.deployment_id.clone(),
+            data_class,
+            workload_digest: ep.expected_workload_digest,
+        }],
+    };
+    let relay = AttestedInferenceRelay::new(
+        [ep],
+        custody,
+        Arc::new(VerifyDigest),
+        clock,
+        POLICY,
+        f.roots.clone(),
+    )
+    .map_err(|_| "relay")?
+    .with_containment_fence(f.broker.containment_fence());
+    let req = RemoteInferenceRequest {
+        tenant_id: f.record.tenant_id.clone(),
+        session_id: f.record.session_id.clone(),
+        data_class,
+        placement_input: PlacementInput {
+            request: PlacementRequestV1 {
+                schema_version: 1,
+                workload: Default::default(),
+                protocol: Protocol::Responses,
+                declared_task_class: Some(TaskClass::Mechanical),
+                est_input_tokens: 8,
+                est_output_tokens: 4,
+                stage: None,
+            },
+            decision_id: hash(4),
+            policy_digest: hash(5),
+            registry_digest: hash(6),
+            data_class,
+            floor_bps: 8000,
+            now_ms: ts(42),
+            fresh_nonce: hash(3),
+        },
+        prompt: zeroize::Zeroizing::new("hello".into()),
+        max_new_tokens: 4,
+        target_endpoint_id: Some(id),
+    };
+    Ok((relay, req, reports))
+}
+
+#[derive(Debug, Default)]
+struct FenceClock {
+    trigger: std::sync::Mutex<Option<(usize, Arc<ContainmentFence>)>>,
+}
+impl FenceClock {
+    fn arm(&self, reads_before_fence: usize, fence: Arc<ContainmentFence>) {
+        *self.trigger.lock().unwrap() = Some((reads_before_fence, fence));
+    }
+}
+impl BrokerClock for FenceClock {
+    fn now_ms(&self) -> Result<TimestampMs, EgressError> {
+        let mut trigger = self.trigger.lock().unwrap();
+        if let Some((left, fence)) = trigger.as_mut() {
+            if *left == 0 {
+                let m = meta(Reusable);
+                fence.fence_pair(m.tenant_id, None, Some(m.session_id))?;
+                *trigger = None;
+            } else {
+                *left -= 1;
+            }
+        }
+        Ok(ts(42))
+    }
+}
+
+const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[tokio::test]
+async fn broker_fenced_after_tls_preserves_claim_and_sends_nothing() -> TestResult {
+    let clock = Arc::new(FenceClock::default());
+    let mut vault = vault_fixture();
+    vault.clock = clock.clone();
+    let f = Fixture::with_vault(Trusted, Reusable, vault).await;
+    let p = permit(&f.record);
+    // Skip initial validation and connection deadline. Next read is after TLS.
+    clock.arm(2, f.broker.containment_fence());
+    let (result, peer) = tokio::time::timeout(WAIT, async {
+        tokio::join!(f.call(&p), f.assert_no_request())
+    })
+    .await?;
+    peer?;
+    assert_eq!(result, Err(RequestDenied));
+    assert_eq!(f.vault.lookup_count(), 0);
+    f.retry_unfenced(&p).await
+}
+
+#[tokio::test]
+async fn live_broker_isolates_tenants_until_global_halt() -> TestResult {
+    let f = Fixture::new(Trusted, Reusable).await;
+    let fence = f.broker.containment_fence();
+    let other = TenantId::parse(&format!("ten_{:032x}", 2)).unwrap();
+    fence.fence_session(other, f.record.session_id.clone());
+    f.exchange(&permit(&f.record), "200 OK", "{}")
+        .await
+        .unwrap();
+    assert_eq!(fence.halt_all_dispatch().in_flight_sends, 0);
+    let p = permit(&f.record);
+    assert_eq!(
+        tokio::time::timeout(WAIT, f.call(&p)).await?,
+        Err(RequestDenied)
+    );
+    f.assert_no_connection().await;
+    Ok(())
+}
+
+#[test]
+fn global_halt_counts_guards_once_across_tenants() -> Result<(), EgressError> {
+    use ContainmentDisposition::*;
+    let f = Arc::new(ContainmentFence::new());
+    let m = meta(Reusable);
+    let t = &m.tenant_id;
+    let other = TenantId::parse(&format!("ten_{:032x}", 2)).unwrap();
+    let task = TaskId::parse(&format!("task_{:032x}", 2)).unwrap();
+    assert_eq!(f.fence_pair(t.clone(), None, None), Err(RequestDenied));
+    let a = f.try_acquire_send_guard(t, Some(&task), Some(&m.session_id))?;
+    let b = f.try_acquire_send_guard(&other, None, Some(&m.session_id))?;
+    assert_eq!(f.disposition(t, None, None), None);
+    assert_eq!(
+        f.halt_all_dispatch(),
+        FenceSnapshot {
+            in_flight_sends: 2,
+            disposition: Draining
+        }
+    );
+    drop(a);
+    assert_eq!(f.disposition(t, None, None), Some(Draining));
+    drop(b);
+    assert_eq!(f.disposition(&other, None, None), Some(Contained));
+    assert_eq!(f.halt_all_dispatch().disposition, Contained);
+    Ok(())
+}
+
+#[tokio::test]
+async fn relay_denies_before_connect_or_after_tls_without_consuming_nonce() -> TestResult {
+    for mode in ["session", "alias", "halt", "after_tls"] {
+        let f = Fixture::new(Trusted, Reusable).await;
+        let clock = Arc::new(FenceClock::default());
+        let (relay, r, reports) = relay_fixture(&f, clock.clone())?;
+        let fence = relay.containment_fence();
+        match mode {
+            "session" => {
+                fence.fence_session(r.tenant_id.clone(), r.session_id.clone());
+            }
+            "alias" => {
+                fence.fence_task(
+                    r.tenant_id.clone(),
+                    TaskId::parse(&format!("task_{:032x}", 1)).unwrap(),
+                );
+            }
+            "halt" => {
+                fence.halt_all_dispatch();
+            }
+            _ => clock.arm(0, fence.clone()),
+        }
+        let call = relay.execute_remote_inference(&r, &reports);
+        let result = if mode == "after_tls" {
+            let (result, peer) =
+                tokio::time::timeout(WAIT, async { tokio::join!(call, f.assert_no_request()) })
+                    .await?;
+            peer?;
+            result
+        } else {
+            let result = tokio::time::timeout(WAIT, call).await?;
+            f.assert_no_connection().await;
+            result
+        };
+        assert!(matches!(result, Err(RequestDenied)));
+        assert!(fence.is_fenced(&r.tenant_id, None, Some(&r.session_id)));
+        // Retry on the same nonce table. Receiving a POST proves admission.
+        let relay = relay.with_containment_fence(Arc::default());
+        let mut retry = Box::pin(relay.send_fenced(&r, &reports, None));
+        tokio::select! {
+            _ = &mut retry => return Err("nonce retry failed before POST".into()),
+            peer = tokio::time::timeout(WAIT,f.accept_post()) => {peer??;}
+        }
+    }
+    Ok(())
+}
+
+impl Fixture {
+    async fn accept_post(
+        &self,
+    ) -> std::io::Result<tokio_rustls::server::TlsStream<tokio::net::TcpStream>> {
+        let mut peer = self.server.accept(self.listener.accept().await?.0).await?;
+        let mut method = [0; 4];
+        peer.read_exact(&mut method).await?;
+        assert_eq!(&method, b"POST");
+        Ok(peer)
+    }
+}
+
+#[tokio::test]
+async fn relay_drains_until_response_or_cancellation() -> TestResult {
+    use ContainmentDisposition::*;
+    for mode in ["response", "cancel", "halt"] {
+        let f = Fixture::new(Trusted, Reusable).await;
+        let (relay, r, reports) = relay_fixture(&f, Arc::new(Fixed))?;
+        let fence = relay.containment_fence();
+        let t = &r.tenant_id;
+        let s = &r.session_id;
+        let mut call = Box::pin(relay.send_fenced(&r, &reports, None));
+        let mut peer = tokio::select! {
+            _ = &mut call => return Err("relay completed before response".into()),
+            peer = tokio::time::timeout(WAIT,f.accept_post()) => peer??,
+        };
+        let snapshot = if mode == "halt" {
+            let snapshot = fence.halt_all_dispatch();
+            assert_eq!(fence.disposition(t, None, None), Some(Draining));
+            assert!(matches!(
+                tokio::time::timeout(WAIT, relay.send_fenced(&r, &reports, None)).await?,
+                Err(RequestDenied)
+            ));
+            f.assert_no_connection().await;
+            snapshot
+        } else {
+            fence.fence_session(t.clone(), s.clone())
+        };
+        assert_eq!(
+            snapshot,
+            FenceSnapshot {
+                in_flight_sends: 1,
+                disposition: Draining
+            }
+        );
+        if mode == "cancel" {
+            drop(call);
+        } else {
+            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await?;
+            peer.flush().await?;
+            // A framed response with an invalid envelope ends the exchange.
+            assert!(matches!(
+                tokio::time::timeout(WAIT, call).await?,
+                Err(OutcomeUnknownAfterSend)
+            ));
+        }
+        assert_eq!(fence.disposition(t, None, Some(s)), Some(Contained));
+        if mode == "halt" {
+            assert_eq!(fence.disposition(t, None, None), Some(Contained));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn broker_releases_guard_on_write_response_and_timeout_errors() -> TestResult {
+    use ContainmentDisposition::*;
+    for mode in ["write", "malformed", "oversized", "timeout"] {
+        let mut f = Fixture::new(Trusted, Reusable).await;
+        f.broker.close_write_half = mode == "write";
+        if mode == "timeout" {
+            f.record.expires_at = ts(1042);
+        }
+        let p = permit(&f.record);
+        let fence = f.broker.containment_fence();
+        let t = &f.record.tenant_id;
+        let s = &f.record.session_id;
+        let call =
+            f.broker
+                .execute_typed_call_fenced(&p, &f.record, None, request(&f.key), None, || {
+                    assert_eq!(
+                        fence.fence_session(t.clone(), s.clone()).disposition,
+                        Draining
+                    );
+                    Ok(())
+                });
+        let peer = async {
+            if mode == "write" {
+                return f.assert_no_request().await;
+            }
+            let mut peer = f.accept_post().await?;
+            assert_eq!(fence.disposition(t, None, Some(s)), Some(Draining));
+            if mode == "timeout" {
+                let mut buf = [0; 1024];
+                while let Ok(n) = peer.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            } else {
+                let response: &[u8] = if mode == "oversized" {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 129\r\n\r\n"
+                } else {
+                    b"bad status\r\n\r\n"
+                };
+                peer.write_all(response).await?;
+                peer.flush().await?;
+            }
+            Ok(())
+        };
+        let (result, peer) = tokio::time::timeout(WAIT, async { tokio::join!(call, peer) }).await?;
+        peer?;
+        assert_eq!(result, Err(OutcomeUnknownAfterSend), "{mode}");
+        assert_eq!(fence.disposition(t, None, Some(s)), Some(Contained));
+    }
+    Ok(())
+}
+
+#[test]
+fn fence_capacity_halts_globally_only_for_new_keys() -> Result<(), EgressError> {
+    let tenant = |i: usize| TenantId::parse(&format!("ten_{i:032x}")).unwrap();
+    let session = |i: usize| SessionId::parse(&format!("sess_{i:032x}")).unwrap();
+    for tenants in [1, 4] {
+        let fence = Arc::new(ContainmentFence::new());
+        let active = fence.try_acquire_send_guard(&tenant(9), None, Some(&session(1)))?;
+        for i in 1..=tenants {
+            for j in 1..=65_536 {
+                fence.fence_session(tenant(i), session(j));
+            }
+        }
+        // The task alias of an existing session costs no additional capacity.
+        fence.fence_task(
+            tenant(1),
+            TaskId::parse(&format!("task_{:032x}", 1)).unwrap(),
+        );
+        assert!(!fence.is_globally_halted());
+        let target = if tenants == 1 { 1 } else { 5 };
+        let snapshot = fence.fence_session(tenant(target), session(65_537));
+        assert!(fence.is_globally_halted());
+        assert_eq!(snapshot.in_flight_sends, 1);
+        assert_eq!(snapshot.disposition, ContainmentDisposition::Draining);
+        assert!(fence.is_fenced(&tenant(8), None, Some(&session(1))));
+        drop(active);
+        assert_eq!(
+            fence.disposition(&tenant(9), None, None),
+            Some(ContainmentDisposition::Contained)
+        );
+    }
+    Ok(())
 }

@@ -64,7 +64,12 @@ pub struct CapabilityHost {
     state: Arc<Mutex<State>>,
     motion: Option<MotionStop>,
 }
-struct MotionStop(task_runtime_runtime::runtime::Runtime);
+struct MotionStop {
+    runtime: task_runtime_runtime::runtime::Runtime,
+    reader: Arc<task_runtime_store::Store>,
+    // The receiver keeps its tenant binding alive until motion ends.
+    owners: Mutex<BTreeMap<String, std::sync::Weak<str>>>,
+}
 impl std::fmt::Debug for MotionStop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("MotionStop")
@@ -117,16 +122,33 @@ impl CapabilityHost {
         receiver: Arc<dyn SimReceiver>,
         key: task_runtime_core::ed25519::SigningKey,
     ) -> Result<SignedEnvelope<EnvelopeOpenV1>, DaemonError> {
-        let MotionStop(runtime) = self.motion.as_ref().ok_or(Denied)?;
+        let motion = self.motion.as_ref().ok_or(Denied)?;
+        let org = motion
+            .reader
+            .read(|tx| tx.get_task(task))?
+            .ok_or(Denied)?
+            .org_id;
+        let owner = {
+            let mut owners = motion.owners.lock().map_err(|_| Denied)?;
+            owners.retain(|_, v| v.strong_count() > 0);
+            let owner = owners
+                .get(task.as_str())
+                .and_then(std::sync::Weak::upgrade)
+                .unwrap_or_else(|| Arc::<str>::from(org.as_str()));
+            owners.insert(task.to_string(), Arc::downgrade(&owner));
+            owner
+        };
         let activation = {
             let state = self.state.lock().map_err(|_| Denied)?;
             Arc::downgrade(state.activation.as_ref().ok_or(Denied)?)
         };
         let endpoint = Arc::new(ApprovedReceiver {
             activation,
+            _owner: owner,
             receiver,
         });
-        Ok(runtime
+        Ok(motion
+            .runtime
             .open_motion_envelope(task, action, endpoint, key)
             .await?)
     }
@@ -134,13 +156,36 @@ impl CapabilityHost {
     pub fn live_gate(&self) -> LivePackGate {
         LivePackGate(self.state.clone())
     }
-    /// Bind the runtime. The reader is retained in the API for compatibility.
+    pub(crate) fn with_motion_owner<T>(
+        &self,
+        task: &str,
+        tenant: &str,
+        stop: impl FnOnce() -> Result<T, DaemonError>,
+    ) -> Result<T, DaemonError> {
+        let motion = self.motion.as_ref().ok_or(Denied)?;
+        let owners = motion.owners.lock().map_err(|_| Denied)?;
+        // An existing task has an immutable tenant. Otherwise serialize the
+        // stop with registration so a new foreign envelope cannot slip in.
+        if let Some(org) = owners.get(task).and_then(std::sync::Weak::upgrade) {
+            if org.as_ref() != tenant {
+                return Err(Denied);
+            }
+            drop(owners);
+        }
+        stop()
+    }
+
+    /// Bind the runtime and the reader used to identify motion owners at open.
     pub fn bind_motion(
         &mut self,
         runtime: task_runtime_runtime::runtime::Runtime,
-        _reader: Arc<task_runtime_store::Store>,
+        reader: Arc<task_runtime_store::Store>,
     ) {
-        self.motion = Some(MotionStop(runtime));
+        self.motion = Some(MotionStop {
+            runtime,
+            reader,
+            owners: Default::default(),
+        });
     }
     /// Create a registry with installation trust roots and durable counter storage.
     pub fn new(
@@ -393,7 +438,7 @@ impl CapabilityHost {
         let (_, summary) = state.packs.get_mut(id).ok_or(Denied)?;
         summary.enabled = false;
         if id == "cap-actuation-ros" {
-            if let Some(MotionStop(runtime)) = &self.motion {
+            if let Some(MotionStop { runtime, .. }) = &self.motion {
                 // Frozen locks have no live slot. Only reconciliation may release them.
                 runtime
                     .stop_all_motion_envelopes(task_runtime_core::motion::StopReason::PackDisabled);
@@ -532,6 +577,7 @@ use task_runtime_core::{
 use task_runtime_runtime::motion::SimReceiver;
 
 struct ApprovedReceiver {
+    _owner: Arc<str>,
     activation: std::sync::Weak<()>,
     receiver: Arc<dyn SimReceiver>,
 }

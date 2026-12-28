@@ -6,13 +6,14 @@
 use crate::input;
 use neuronedge_os_crypto_fips::{FipsEd25519Verifier, FipsError, FipsHasher, FipsStatus};
 use neuronedge_os_receipts::{
-    verify_receipt_chain, CheckpointAnchor, EpochLink, ExternalCheckpoint, ReceiptEntry,
-    ReceiptError, ReceiptKind, TrustKeys, TrustedKey, VerificationStatus,
+    verify_receipt_chain_ledger, CheckpointAnchor, EpochLink, ExportHeadV1, ExternalCheckpoint,
+    LedgerReceiptEntry, ReceiptEntry, ReceiptEntryV2, ReceiptError, ReceiptKind, ReceiptKindV2,
+    ReceiptSubject, TrustKeys, TrustedKey, VerificationStatus,
 };
 use neuronedge_os_types::{ActionId, DatabaseEpoch, LedgerId, Sha256Digest, TimestampMs};
 use neuronedge_osd::ipc::{
-    ReceiptExportPayload, SerializedCheckpointAnchor, SerializedEpochLink,
-    SerializedExternalCheckpoint, SerializedReceiptEntry,
+    ReceiptExportPayload, SerializedCheckpointAnchor, SerializedEpochLink, SerializedExportHeadV1,
+    SerializedExternalCheckpoint, SerializedReceiptEntry, SerializedSubject,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -118,6 +119,10 @@ pub struct UnconfirmedEntry {
 /// Auditor-facing verification report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VerifyReport {
+    /// A signed export head matched the supplied auditor nonce.
+    pub nonce_checked: bool,
+    /// SHA-256 of the exact trust anchor bytes read from disk.
+    pub trust_anchor_sha256: Option<String>,
     /// Overall outcome.
     pub status: Outcome,
     /// Why the evidence was rejected.
@@ -155,6 +160,8 @@ pub struct VerifyReport {
 impl VerifyReport {
     fn new(fips: FipsStatus, trust: Trust<'_>, status: Outcome, reason: Option<String>) -> Self {
         Self {
+            nonce_checked: false,
+            trust_anchor_sha256: None,
             status,
             reason,
             verified_head_seq: 0,
@@ -194,7 +201,7 @@ struct Bundle {
     epoch: DatabaseEpoch,
     writer_key: [u8; 32],
     checkpoint_key: [u8; 32],
-    entries: Vec<ReceiptEntry>,
+    entries: Vec<LedgerReceiptEntry>,
     checkpoint: Option<ExternalCheckpoint>,
     previous: Option<CheckpointAnchor>,
     epoch_link: Option<EpochLink>,
@@ -250,8 +257,51 @@ fn link(l: &SerializedEpochLink) -> Result<EpochLink, Malformed> {
         previous_head_hash: digest(&l.previous_head_hash, "epoch_link.previous_head_hash")?,
     })
 }
-fn entry(e: &SerializedReceiptEntry) -> Result<ReceiptEntry, Malformed> {
-    Ok(ReceiptEntry {
+fn entry(e: &SerializedReceiptEntry) -> Result<LedgerReceiptEntry, Malformed> {
+    if e.schema_version == Some(2) {
+        if !e.action_id.is_empty() {
+            return Err("action_id");
+        }
+        let subject = match e.subject.clone().ok_or("subject")? {
+            SerializedSubject::Action { action_id } => ReceiptSubject::Action { action_id },
+            SerializedSubject::Session {
+                session_id,
+                task_id,
+            } => ReceiptSubject::Session {
+                session_id,
+                task_id,
+            },
+        };
+        let kind = match (&e.defense, e.kind.as_str()) {
+            (Some(d), "defense_event") => ReceiptKindV2::DefenseEvent {
+                kind: d.kind,
+                severity: d.severity,
+                ttp_id: d.ttp_id.clone(),
+                metadata_digest: digest(&d.metadata_digest, "metadata_digest")?,
+            },
+            (None, k) => kind(k)?.into(),
+            _ => return Err("defense"),
+        };
+        return Ok(LedgerReceiptEntry::V2(ReceiptEntryV2 {
+            schema_version: 2,
+            seq: e.seq,
+            ledger_id: ledger(&e.ledger_id)?,
+            database_epoch: epoch(&e.database_epoch, "database_epoch")?,
+            subject,
+            kind,
+            timestamp_ms: timestamp(e.timestamp_ms, "timestamp_ms")?,
+            payload_digest: digest(&e.payload_digest, "payload_digest")?,
+            consumed_nonce: e.consumed_nonce.clone(),
+            prev_hash: digest(&e.prev_hash, "prev_hash")?,
+            entry_hash: digest(&e.entry_hash, "entry_hash")?,
+            signer_key_id: e.signer_key_id.clone(),
+            signature: hex_bytes(&e.signature_hex, "signature_hex")?,
+        }));
+    }
+    if e.schema_version.unwrap_or(1) != 1 || e.subject.is_some() || e.defense.is_some() {
+        return Err("schema_version");
+    }
+    Ok(LedgerReceiptEntry::V1(ReceiptEntry {
         seq: e.seq,
         ledger_id: ledger(&e.ledger_id)?,
         database_epoch: epoch(&e.database_epoch, "database_epoch")?,
@@ -264,6 +314,32 @@ fn entry(e: &SerializedReceiptEntry) -> Result<ReceiptEntry, Malformed> {
         entry_hash: digest(&e.entry_hash, "entry_hash")?,
         signer_key_id: e.signer_key_id.clone(),
         signature: hex_bytes(&e.signature_hex, "signature_hex")?,
+    }))
+}
+fn head(h: &SerializedExportHeadV1) -> Result<ExportHeadV1, Malformed> {
+    Ok(ExportHeadV1 {
+        ledger_id: ledger(&h.ledger_id)?,
+        database_epoch: epoch(&h.database_epoch, "database_epoch")?,
+        signer_key_id: h.signer_key_id.clone(),
+        epoch_link: h.epoch_link.as_ref().map(link).transpose()?,
+        first_seq: h.first_seq,
+        last_seq: h.last_seq,
+        total_entries: h.total_entries,
+        head_hash: digest(&h.head_hash, "head_hash")?,
+        confirmed_seq: h.confirmed_seq,
+        confirmed_head_hash: h
+            .confirmed_head_hash
+            .as_deref()
+            .map(|v| digest(v, "confirmed_head_hash"))
+            .transpose()?,
+        checkpoint_digest: h
+            .checkpoint_digest
+            .as_deref()
+            .map(|v| digest(v, "checkpoint_digest"))
+            .transpose()?,
+        exported_at_ms: timestamp(h.exported_at_ms, "exported_at_ms")?,
+        auditor_nonce_hex: h.auditor_nonce_hex.clone(),
+        signature: hex_bytes(&h.signature_hex, "signature_hex")?,
     })
 }
 fn checkpoint(c: &SerializedExternalCheckpoint) -> Result<ExternalCheckpoint, Malformed> {
@@ -289,7 +365,15 @@ fn checkpoint(c: &SerializedExternalCheckpoint) -> Result<ExternalCheckpoint, Ma
     })
 }
 fn decode(p: &ReceiptExportPayload) -> Result<Bundle, String> {
-    if p.schema_version != BUNDLE_SCHEMA {
+    if p.schema_version == BUNDLE_SCHEMA {
+        if p.export_head.is_some()
+            || p.snapshot_head_seq.is_some()
+            || p.snapshot_head_hash.is_some()
+            || p.entries.iter().any(|e| e.schema_version == Some(2))
+        {
+            return Err("unexpected version two evidence".into());
+        }
+    } else if p.schema_version != "neuronedge-os-receipt-export/v2" || p.export_head.is_none() {
         return Err("unsupported schema_version".into());
     }
     let top = |field: Malformed| format!("malformed {field}");
@@ -339,9 +423,9 @@ fn reason(e: ReceiptError) -> &'static str {
         }
         ReceiptError::ReconciliationRequired => "reconciliation required",
         ReceiptError::NotCovered => "not covered by the checkpoint",
-        ReceiptError::InvalidSequence => "no receipt entries",
-        ReceiptError::ExportHeadMismatch => "export head does not match the receipt chain",
-        ReceiptError::NonceMismatch => "export head nonce does not match the expected nonce",
+        ReceiptError::ExportHeadMismatch => "export head mismatch",
+        ReceiptError::NonceMismatch => "auditor nonce mismatch",
+        ReceiptError::InvalidSequence => "invalid receipt sequence or version downgrade",
     }
 }
 const KEY_SEPARATION: &str =
@@ -374,17 +458,40 @@ fn identity_mismatch(p: &ReceiptExportPayload, a: &TrustAnchorFile) -> Option<Ma
     .find_map(|(field, bundle, pinned)| (bundle != pinned).then_some(field))
 }
 
-/// Run the cryptographic self-test, then verify a decoded bundle.
+/// Fail closed when no auditor nonce or explicit opt-out has been supplied.
+/// Use [verify_receipt_bundle_with_nonce] to provide the verification policy.
 ///
 /// `Err` means the cryptographic module is unusable, so the evidence was not examined.
 pub fn verify_receipt_bundle(
     p: &ReceiptExportPayload,
     trust: Trust<'_>,
 ) -> Result<VerifyReport, FipsError> {
-    Ok(verify_with(crate::self_test()?, p, trust))
+    verify_receipt_bundle_with_nonce(p, trust, None, false)
 }
 
-fn verify_with(fips: FipsStatus, p: &ReceiptExportPayload, trust: Trust<'_>) -> VerifyReport {
+/// Verify a decoded bundle with an expected nonce or an explicit freshness opt-out.
+pub fn verify_receipt_bundle_with_nonce(
+    p: &ReceiptExportPayload,
+    trust: Trust<'_>,
+    expected_nonce: Option<&str>,
+    allow_unverified_nonce: bool,
+) -> Result<VerifyReport, FipsError> {
+    Ok(verify_with(
+        crate::self_test()?,
+        p,
+        trust,
+        expected_nonce,
+        allow_unverified_nonce,
+    ))
+}
+
+fn verify_with(
+    fips: FipsStatus,
+    p: &ReceiptExportPayload,
+    trust: Trust<'_>,
+    nonce: Option<&str>,
+    allow_unverified: bool,
+) -> VerifyReport {
     let invalid = |why: String| VerifyReport::new(fips, trust, Outcome::Invalid, Some(why));
     if p.has_more {
         return invalid(
@@ -443,28 +550,62 @@ fn verify_with(fips: FipsStatus, p: &ReceiptExportPayload, trust: Trust<'_>) -> 
     if p.writer_key_id == p.checkpoint_key_id || b.writer_key == b.checkpoint_key {
         return invalid(KEY_SEPARATION.into());
     }
-    let mut core = verify_receipt_chain(
-        &b.entries,
-        b.checkpoint.as_ref(),
-        &b.ledger,
-        &b.epoch,
-        b.previous.as_ref(),
-        b.epoch_link.as_ref(),
-        // The export format carries no closing state of a previous epoch.
-        None,
-        TrustKeys {
-            writer: TrustedKey {
-                id: &p.writer_key_id,
-                public_key: &b.writer_key,
-            },
-            checkpoint: TrustedKey {
-                id: &p.checkpoint_key_id,
-                public_key: &b.checkpoint_key,
-            },
+    let keys = TrustKeys {
+        writer: TrustedKey {
+            id: &p.writer_key_id,
+            public_key: &b.writer_key,
         },
-        &FipsHasher,
-        &FipsEd25519Verifier,
-    );
+        checkpoint: TrustedKey {
+            id: &p.checkpoint_key_id,
+            public_key: &b.checkpoint_key,
+        },
+    };
+    let mut core = if let Some(h) = &p.export_head {
+        if nonce.is_none() && !allow_unverified {
+            return invalid("missing --expected-nonce".into());
+        }
+        if p.snapshot_head_seq != Some(h.last_seq)
+            || p.snapshot_head_hash.as_ref() != Some(&h.head_hash)
+        {
+            return invalid("snapshot head mismatch".into());
+        }
+        let Ok(h) = head(h) else {
+            return invalid("invalid export head".into());
+        };
+        match neuronedge_os_receipts::verify_receipt_export(
+            &h,
+            &b.entries,
+            b.checkpoint.as_ref(),
+            nonce,
+            &b.ledger,
+            &b.epoch,
+            b.previous.as_ref(),
+            b.epoch_link.as_ref(),
+            None,
+            keys,
+            &FipsHasher,
+            &FipsEd25519Verifier,
+        ) {
+            Ok(report) => report.chain,
+            Err(e) => return invalid(reason(e).into()),
+        }
+    } else {
+        if !allow_unverified || nonce.is_some() {
+            return invalid("expected a signed export head; legacy bundles require --allow-unverified-nonce without --expected-nonce".into());
+        }
+        verify_receipt_chain_ledger(
+            &b.entries,
+            b.checkpoint.as_ref(),
+            &b.ledger,
+            &b.epoch,
+            b.previous.as_ref(),
+            b.epoch_link.as_ref(),
+            None,
+            keys,
+            &FipsHasher,
+            &FipsEd25519Verifier,
+        )
+    };
     let accepted = matches!(
         core.status,
         VerificationStatus::Verified | VerificationStatus::VerifiedWithUnconfirmedSuffix
@@ -515,6 +656,7 @@ fn verify_with(fips: FipsStatus, p: &ReceiptExportPayload, trust: Trust<'_>) -> 
         status = Outcome::UnpinnedSelfConsistent;
     }
     VerifyReport {
+        nonce_checked: p.export_head.is_some() && nonce.is_some(),
         verified_head_seq: core.verified_head_seq,
         confirmed_checkpoint_seq: core.confirmed_checkpoint_seq,
         checkpoint_key_id: core.checkpoint_key_id,
@@ -541,16 +683,37 @@ pub fn read_trust_anchor(path: &Path) -> Result<TrustAnchorFile, input::InputErr
     input::read_anchor_json(path, MAX_TRUST_ANCHOR_BYTES)
 }
 
-/// Load and verify a bundle file. An unreadable or malformed bundle is `Invalid`.
+/// Load a bundle with no nonce or opt-out. Use [verify_file] to provide a nonce.
 pub fn verify_receipt_bundle_file(
     path: &Path,
     trust: Trust<'_>,
 ) -> Result<VerifyReport, FipsError> {
+    verify_file(path, trust, None, false)
+}
+/// Verify a bundle file with an expected nonce or an explicit freshness opt-out.
+pub fn verify_file(
+    path: &Path,
+    trust: Trust<'_>,
+    nonce: Option<&str>,
+    allow_unverified: bool,
+) -> Result<VerifyReport, FipsError> {
     let fips = crate::self_test()?;
     Ok(
         match input::read_json::<ReceiptExportPayload>(path, MAX_BUNDLE_BYTES) {
-            Ok(p) => verify_with(fips, &p, trust),
+            Ok(p) => verify_with(fips, &p, trust, nonce, allow_unverified),
             Err(e) => VerifyReport::new(fips, trust, Outcome::Invalid, Some(e.to_string())),
         },
     )
+}
+
+pub(crate) fn export_consistent(p: &ReceiptExportPayload, nonce: &str) -> Result<bool, FipsError> {
+    Ok(verify_with(
+        crate::self_test()?,
+        p,
+        Trust::UnpinnedConsistencyCheck,
+        Some(nonce),
+        false,
+    )
+    .status
+        == Outcome::UnpinnedSelfConsistent)
 }

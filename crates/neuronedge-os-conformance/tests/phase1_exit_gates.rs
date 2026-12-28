@@ -228,7 +228,7 @@ fn start(root: &Path) -> std::process::Child {
     write(
         "role-map.toml",
         format!(
-            "[[entries]]\nuid={uid}\nroles=[\"runtime_administrator\"]\norg_ids=[\"{}\"]\n",
+            "[[entries]]\nuid={uid}\nroles=[\"runtime_administrator\"]\nperson_subject=\"local:operator-4\"\norg_ids=[\"{}\"]\n",
             tenant(1).as_str()
         )
         .as_bytes(),
@@ -359,7 +359,7 @@ fn gate2_kv_cache_zeroization_and_session_isolation() {
     ));
     fs::write(
         root.join("role-map.toml"),
-        "[[entries]]\nuid=4000000000\nroles=[\"runtime_administrator\"]\n",
+        "[[entries]]\nuid=4000000000\nroles=[\"runtime_administrator\"]\nperson_subject=\"local:operator-4\"\n",
     )
     .unwrap();
     for req in [DaemonRequest::ModelStatus {}, wipe, infer(t)] {

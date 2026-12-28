@@ -74,22 +74,37 @@ impl FencedEgressBroker<'_> {
         if self.deadline.is_some_and(DispatchDeadline::expired) {
             return Err(Denied);
         }
-        self.broker
-            .execute_typed_call_fenced(permit, record, request, attestation, || {
+        let sending = AtomicBool::new(false);
+        let call = self.broker.execute_typed_call_fenced(
+            permit,
+            record,
+            None,
+            request,
+            attestation,
+            || {
                 if self.execution.check().is_err()
                     || self.deadline.is_some_and(DispatchDeadline::expired)
                 {
                     return Err(neuronedge_os_egress::EgressError::RequestDenied);
                 }
+                sending.store(true, Ordering::Release);
                 Ok(())
-            })
-            .await
-            .map_err(|err| match err {
+            },
+        );
+        // Dropping the transport releases its send guard and the runtime handoff.
+        // After the pre-send check a partial write is possible, so never retry it.
+        tokio::select! {
+            biased;
+            result = call => result.map_err(|err| match err {
                 neuronedge_os_egress::EgressError::OutcomeUnknownAfterSend => {
                     PosixLaneError::OutcomeUnknownAfterSend
                 }
                 _ => Denied,
-            })
+            }),
+            _ = self.execution.cancelled() => Err(if sending.load(Ordering::Acquire) {
+                PosixLaneError::OutcomeUnknownAfterSend
+            } else { Denied }),
+        }
     }
 }
 /// Trusted daemon integration. Reserve budget, authenticate the hardware key,

@@ -7,7 +7,7 @@
 //! or side-effecting remote prompts in Task Runtime permit and budget accounting.
 use crate::{
     connector::{valid_host, valid_route},
-    http, validate_resolved_ip, BrokerClock,
+    http, validate_resolved_ip, BrokerClock, ContainmentFence,
     EgressError::{self, *},
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -24,7 +24,8 @@ use neuronedge_os_oips::{
     SupplyLocation,
 };
 use neuronedge_os_types::{
-    AttestationBinding, DataClass, EndpointId, SessionId, Sha256Digest, TenantId, TimestampMs,
+    AttestationBinding, DataClass, EndpointId, SessionId, Sha256Digest, TaskId, TenantId,
+    TimestampMs,
 };
 use rustls::{pki_types::ServerName, RootCertStore};
 use serde::{Deserialize, Serialize};
@@ -197,6 +198,7 @@ struct Output {
 
 /// Immutable remote registry and trust configuration.
 pub struct AttestedInferenceRelay {
+    fence: Arc<ContainmentFence>,
     claims: Mutex<BTreeMap<[u8; 32], (TenantId, TimestampMs)>>,
     endpoints: BTreeMap<EndpointId, RemoteInferenceEndpoint>,
     custody_policy: CustodyPolicy,
@@ -234,6 +236,7 @@ impl AttestedInferenceRelay {
             }
         }
         Ok(Self {
+            fence: Arc::new(ContainmentFence::new()),
             claims: Mutex::default(),
             endpoints: registry,
             custody_policy,
@@ -249,6 +252,33 @@ impl AttestedInferenceRelay {
         req: &RemoteInferenceRequest,
         evidence_by_endpoint: &BTreeMap<EndpointId, RemoteAttestationEvidence>,
     ) -> Result<RemoteInferenceResponse, EgressError> {
+        self.send_fenced(req, evidence_by_endpoint, None).await
+    }
+
+    /// Share dispatch restrictions with a broker before starting the relay.
+    pub fn with_containment_fence(mut self, fence: Arc<ContainmentFence>) -> Self {
+        self.fence = fence;
+        self
+    }
+
+    /// Return the fence used for every inference request.
+    pub fn containment_fence(&self) -> Arc<ContainmentFence> {
+        Arc::clone(&self.fence)
+    }
+
+    /// Apply session containment and, when available, task containment.
+    pub async fn send_fenced(
+        &self,
+        req: &RemoteInferenceRequest,
+        evidence_by_endpoint: &BTreeMap<EndpointId, RemoteAttestationEvidence>,
+        task_id: Option<&TaskId>,
+    ) -> Result<RemoteInferenceResponse, EgressError> {
+        if self
+            .fence
+            .is_fenced(&req.tenant_id, task_id, Some(&req.session_id))
+        {
+            return Err(RequestDenied);
+        }
         let input = &req.placement_input;
         if !req.data_class.allows_remote_egress()
             || input.data_class != req.data_class
@@ -300,7 +330,7 @@ impl AttestedInferenceRelay {
         let mut sending = false;
         tokio::time::timeout(
             Duration::from_secs(60),
-            self.exchange(e, a, req, &mut sending),
+            self.exchange(e, a, req, task_id, &mut sending),
         )
         .await
         .map_err(|_| {
@@ -317,6 +347,7 @@ impl AttestedInferenceRelay {
         e: &RemoteInferenceEndpoint,
         a: &RemoteAttestationEvidence,
         r: &RemoteInferenceRequest,
+        task_id: Option<&TaskId>,
         sending: &mut bool,
     ) -> Result<RemoteInferenceResponse, EgressError> {
         let addr = resolve(e).await?;
@@ -364,6 +395,12 @@ impl AttestedInferenceRelay {
             return Err(AttestationRequired);
         }
 
+        if self
+            .fence
+            .is_fenced(&r.tenant_id, task_id, Some(&r.session_id))
+        {
+            return Err(RequestDenied);
+        }
         {
             const MAX_NONCE_CLAIMS: usize = 4096;
             const MAX_NONCE_CLAIMS_PER_TENANT: usize = 512;
@@ -414,6 +451,9 @@ impl AttestedInferenceRelay {
             e.port,
             body.len()
         );
+        let _send_guard =
+            self.fence
+                .try_acquire_send_guard(&r.tenant_id, task_id, Some(&r.session_id))?;
         *sending = true;
         tls.write_all(head.as_bytes())
             .await

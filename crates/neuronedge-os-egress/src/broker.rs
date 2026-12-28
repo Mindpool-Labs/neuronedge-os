@@ -6,8 +6,8 @@ use neuronedge_os_crypto_traits::Hasher;
 use neuronedge_os_policy::{CredentialScope, ImmutableActionRecord, RecipientTrust};
 use neuronedge_os_receipts::DispatchPermit;
 use neuronedge_os_types::{
-    ActionId, AttestationBinding, DatabaseEpoch, LedgerId, SecretRef, Sha256Digest, TenantId,
-    TimestampMs,
+    ActionId, AttestationBinding, DatabaseEpoch, LedgerId, SecretRef, Sha256Digest, TaskId,
+    TenantId, TimestampMs,
 };
 use std::{
     collections::BTreeMap,
@@ -113,8 +113,11 @@ pub struct EgressBroker {
     registry: ConnectorRegistry,
     vault: Arc<SecretVault>,
     client: Tls13ConnectorClient,
+    fence: Arc<ContainmentFence>,
     #[cfg(test)]
     pub(crate) test_addr: Option<SocketAddr>,
+    #[cfg(test)]
+    pub(crate) close_write_half: bool,
 }
 impl EgressBroker {
     /// Configure a broker at process startup.
@@ -124,13 +127,38 @@ impl EgressBroker {
         policy: FipsPolicy,
         roots: RootCertStore,
     ) -> Self {
+        Self::new_with_fence(
+            registry,
+            vault,
+            policy,
+            roots,
+            Arc::new(ContainmentFence::new()),
+        )
+    }
+
+    /// Return the fence used by this broker.
+    pub fn containment_fence(&self) -> Arc<ContainmentFence> {
+        Arc::clone(&self.fence)
+    }
+
+    /// Configure a broker with a fence shared with other dispatchers.
+    pub fn new_with_fence(
+        registry: ConnectorRegistry,
+        vault: Arc<SecretVault>,
+        policy: FipsPolicy,
+        roots: RootCertStore,
+        fence: Arc<ContainmentFence>,
+    ) -> Self {
         SecretRegistry::install_panic_wipe_hook();
         Self {
             registry,
             vault,
+            fence,
             client: Tls13ConnectorClient { policy, roots },
             #[cfg(test)]
             test_addr: None,
+            #[cfg(test)]
+            close_write_half: false,
         }
     }
     async fn resolve(&self, c: &ConnectorSpec) -> Result<SocketAddr, EgressError> {
@@ -156,25 +184,22 @@ impl EgressBroker {
     /// authorization must store the canonical record digest as the ApprovalConsumed
     /// and DispatchStarted payloads. Supply only evidence authenticated by the
     /// trusted evidence provider. Reconcile any unknown outcome before retrying.
-    pub async fn execute_typed_call(
-        &self,
-        permit: &DispatchPermit,
-        r: &ImmutableActionRecord,
-        req: TypedCallRequest,
-        attestation: Option<&AttestationBinding>,
-    ) -> Result<TypedCallResponse, EgressError> {
-        self.execute_typed_call_fenced(permit, r, req, attestation, || Ok(()))
-            .await
-    }
     /// Recheck live authority after TLS authentication, immediately before sending HTTP.
     pub async fn execute_typed_call_fenced<F: FnOnce() -> Result<(), EgressError>>(
         &self,
         permit: &DispatchPermit,
         r: &ImmutableActionRecord,
+        task_id: Option<&TaskId>,
         req: TypedCallRequest,
         attestation: Option<&AttestationBinding>,
         pre_send_fence: F,
     ) -> Result<TypedCallResponse, EgressError> {
+        if self
+            .fence
+            .is_fenced(&r.tenant_id, task_id, Some(&r.session_id))
+        {
+            return Err(RequestDenied);
+        }
         let clock = &self.vault.clock;
         let now = clock.now_ms()?;
         let record_digest = r.digest(&FipsHasher).map_err(|_| RequestDenied)?;
@@ -280,11 +305,18 @@ impl EgressBroker {
             }
         }
         static CLAIMS: LazyLock<Mutex<Claims>> = LazyLock::new(Default::default);
+        let claim_time = check_time()?;
+        if self
+            .fence
+            .is_fenced(&r.tenant_id, task_id, Some(&r.session_id))
+        {
+            return Err(RequestDenied);
+        }
         CLAIMS.lock().map_err(|_| CredentialDenied)?.claim(
             permit,
             &r.tenant_id,
             r.expires_at,
-            check_time()?,
+            claim_time,
         )?;
         let now = check_time()?;
         let lease = match (&req.secret_ref, &op.credential_slot) {
@@ -316,13 +348,22 @@ impl EgressBroker {
         let send_deadline = timeout()?;
         let mut attempted = false;
         let sent = async {
-            tokio::time::timeout_at(send_deadline, async {
+            let _send_guard = tokio::time::timeout_at(send_deadline, async {
+                let guard = self.fence.try_acquire_send_guard(
+                    &r.tenant_id,
+                    task_id,
+                    Some(&r.session_id),
+                )?;
                 pre_send_fence().map_err(|_| RequestDenied)?;
+                #[cfg(test)]
+                if self.close_write_half {
+                    tls.get_mut().0.shutdown().await.map_err(|_| Transport)?;
+                }
                 attempted = true;
                 tls.write_all(&wire).await.map_err(|_| Transport)?;
                 drop(wire);
                 tls.flush().await.map_err(|_| Transport)?;
-                Ok::<_, EgressError>(())
+                Ok::<_, EgressError>(guard)
             })
             .await
             .map_err(|_| Transport)??;

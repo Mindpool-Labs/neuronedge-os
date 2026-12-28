@@ -4,6 +4,8 @@
 //! Only typed, exact-route HTTP/1.1 calls over pinned TLS 1.3 are supported.
 pub mod broker;
 pub mod connector;
+pub mod fence;
+pub use fence::*;
 mod http;
 pub mod inference_relay;
 pub use inference_relay::*;

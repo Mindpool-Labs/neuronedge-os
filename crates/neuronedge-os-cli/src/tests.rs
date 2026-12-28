@@ -68,6 +68,9 @@ impl Fixture {
     }
     fn bundle(&self, n: usize, cp: Option<&ExternalCheckpoint>) -> ReceiptExportPayload {
         ReceiptExportPayload {
+            export_head: None,
+            snapshot_head_hash: None,
+            snapshot_head_seq: None,
             has_more: false,
             total_entries: n as u64,
             schema_version: verify::BUNDLE_SCHEMA.into(),
@@ -118,6 +121,9 @@ fn chain(writer: &FipsEd25519Signer) -> Result<Vec<ReceiptEntry>, ReceiptError> 
 }
 fn wire_entry(e: &ReceiptEntry) -> SerializedReceiptEntry {
     SerializedReceiptEntry {
+        subject: None,
+        defense: None,
+        schema_version: None,
         seq: e.seq,
         ledger_id: e.ledger_id.as_str().into(),
         database_epoch: e.database_epoch.as_str().into(),
@@ -180,6 +186,7 @@ fn verify_file(path: &Path, extra: &[&str]) -> Test<(Value, String, u8)> {
     let mut args: Vec<OsString> = vec![
         "neuronedge-os-cli".into(),
         "verify-receipt".into(),
+        "--allow-unverified-nonce".into(),
         "--bundle".into(),
         path.into(),
     ];
@@ -230,6 +237,9 @@ fn verify_pinned(
     let pin = dir.path().join("anchor.json");
     write_anchor(&pin, serde_json::to_vec(anchor)?)?;
     let mut args = vec!["--trust-anchor", pin.to_str().ok_or("path")?];
+    if anchor.min_confirmed_seq.is_none() && anchor.expected_previous_confirmed.is_none() {
+        args.push("--allow-stale");
+    }
     args.extend(extra);
     verify_file(&path, &args)
 }
@@ -261,6 +271,8 @@ fn fully_confirmed_chain_is_verified() -> Test {
         assert_eq!(exit, 0);
         assert_eq!(report["status"], "verified");
         assert_eq!(report["verified_head_seq"], 5);
+        assert_eq!(report["nonce_checked"], false);
+        assert!(human.contains("Nonce checked"));
         assert_eq!(report["confirmed_checkpoint_seq"], 5);
         assert_eq!(report["checkpoint_key_id"], "external");
         assert_eq!(report["unconfirmed_suffix_count"], 0);
@@ -275,7 +287,8 @@ fn fully_confirmed_chain_is_verified() -> Test {
 fn suffix_is_reported_as_unconfirmed() -> Test {
     let f = Fixture::new()?;
     let p = f.bundle(5, Some(&f.checkpoint(3, None, None)?));
-    let (report, human, exit) = verify(&p, &[])?;
+    assert_eq!(verify(&p, &[])?.2, EXIT_UNCONFIRMED_SUFFIX);
+    let (report, human, exit) = verify(&p, &["--allow-unconfirmed"])?;
     assert_eq!(exit, 0);
     assert_eq!(report["status"], "verified_with_unconfirmed_suffix");
     assert_eq!(report["confirmed_checkpoint_seq"], 3);
@@ -295,7 +308,7 @@ fn suffix_is_reported_as_unconfirmed() -> Test {
         EXIT_UNCONFIRMED_SUFFIX
     );
     // Without any checkpoint, nothing is confirmed.
-    let (report, _, exit) = verify(&f.bundle(5, None), &[])?;
+    let (report, _, exit) = verify(&f.bundle(5, None), &["--allow-unconfirmed"])?;
     assert_eq!((exit, &report["unconfirmed_suffix_count"]), (0, &json!(5)));
     assert_eq!(report["confirmed_checkpoint_seq"], Value::Null);
     Ok(())
@@ -680,13 +693,13 @@ fn daemon_refusal_is_nonzero() -> Test {
     Ok(())
 }
 
-fn approve_args(file: Option<&str>) -> Vec<&str> {
+fn approve_args<'a>(file: Option<&'a str>, nonce: &'a str) -> Vec<&'a str> {
     let mut args = vec![
         "approve",
         "--approval-id",
         "approval",
-        "--nonce",
-        "secret-nonce",
+        "--nonce-file",
+        nonce,
         "--idempotency-key",
         "key",
         "--expires-at",
@@ -701,6 +714,9 @@ fn approve_args(file: Option<&str>) -> Vec<&str> {
 #[test]
 fn approve_round_trip() -> Test {
     let dir = tempfile::tempdir()?;
+    let nonce_path = dir.path().join("nonce");
+    std::fs::write(&nonce_path, "secret-nonce")?;
+    let nonce = nonce_path.to_str().ok_or("path")?;
     let file = dir.path().join("assertion.json");
     std::fs::write(&file, assertion_json().to_string())?;
     let file = file.to_str().ok_or("path")?;
@@ -711,7 +727,7 @@ fn approve_round_trip() -> Test {
         approved_at: "2026-01-01T00:00:00Z".into(),
     };
     let (out, request) =
-        Mock::ok(ResponsePayload::Approved(payload))?.run(&approve_args(Some(file)))?;
+        Mock::ok(ResponsePayload::Approved(payload))?.run(&approve_args(Some(file), nonce))?;
     assert_eq!(out.exit_code, 0);
     assert!(out.stdout.contains("alice"));
     assert_eq!(
@@ -726,7 +742,7 @@ fn approve_round_trip() -> Test {
             "hardware_assertion": assertion_json(),
         })
     );
-    let (out, _) = Mock::reply(&refused())?.run(&approve_args(Some(file)))?;
+    let (out, _) = Mock::reply(&refused())?.run(&approve_args(Some(file), nonce))?;
     assert_eq!(out.exit_code, EXIT_FAILURE);
     assert!(!format!("{out:?}").contains("secret-nonce"));
     Ok(())
@@ -735,9 +751,12 @@ fn approve_round_trip() -> Test {
 #[test]
 fn approve_requires_a_usable_assertion() -> Test {
     let dir = tempfile::tempdir()?;
+    let nonce_path = dir.path().join("nonce");
+    std::fs::write(&nonce_path, "secret-nonce")?;
+    let nonce = nonce_path.to_str().ok_or("path")?;
     // Nothing listens here, so reaching the socket would report ipc_failed.
     let socket = dir.path().join("absent.sock");
-    let out = run_with_socket(&socket, &approve_args(None));
+    let out = run_with_socket(&socket, &approve_args(None, nonce));
     assert_eq!(out.exit_code, EXIT_USAGE);
     assert!(out.stderr.contains("--assertion-file"));
 
@@ -759,14 +778,14 @@ fn approve_requires_a_usable_assertion() -> Test {
     {
         let file = dir.path().join(format!("{i}.json"));
         std::fs::write(&file, body)?;
-        let mut args = approve_args(file.to_str());
+        let mut args = approve_args(file.to_str(), nonce);
         args.push("--json");
         let out = run_with_socket(&socket, &args);
         assert_eq!(out.exit_code, EXIT_FAILURE);
         assert!(out.stdout.contains("assertion_refused"), "case {i}");
     }
     let missing = dir.path().join("missing.json");
-    let out = run_with_socket(&socket, &approve_args(missing.to_str()));
+    let out = run_with_socket(&socket, &approve_args(missing.to_str(), nonce));
     assert_eq!(out.exit_code, EXIT_FAILURE);
     assert!(out.stderr.contains("assertion refused"));
     Ok(())
@@ -877,7 +896,7 @@ fn transport_failures_are_bounded() -> Test {
     Ok(())
 }
 
-// H1, H2: pinned trust anchors and freshness.
+// Pinned trust anchors and freshness.
 
 #[test]
 fn trust_source_must_be_explicit_and_single() -> Test {
@@ -1002,7 +1021,7 @@ fn stale_export_is_refused_by_the_external_anchor() -> Test {
     // A satisfied bound does not hide an unconfirmed suffix.
     min.min_confirmed_seq = Some(3);
     let suffix = f.bundle(5, Some(&f.checkpoint(3, None, None)?));
-    assert_eq!(verify_pinned(&suffix, &min, &[])?.2, 0);
+    assert_eq!(verify_pinned(&suffix, &min, &["--allow-unconfirmed"])?.2, 0);
     assert_eq!(
         verify_pinned(&suffix, &min, &["--strict-confirmed"])?.2,
         EXIT_UNCONFIRMED_SUFFIX
@@ -1081,7 +1100,11 @@ fn unusable_trust_anchor_files_fail_closed() -> Test {
     ] {
         let pin = dir.path().join("anchor.json");
         write_anchor(&pin, body)?;
-        let args = ["--trust-anchor", pin.to_str().ok_or("path")?];
+        let args = [
+            "--trust-anchor",
+            pin.to_str().ok_or("path")?,
+            "--allow-stale",
+        ];
         let (report, _, exit) = verify_file(&bundle, &args)?;
         assert_eq!(exit, expected);
         if expected != 0 {
@@ -1091,7 +1114,7 @@ fn unusable_trust_anchor_files_fail_closed() -> Test {
     Ok(())
 }
 
-// H3: socket and peer identity.
+// Socket and peer identity.
 
 /// Accept one connection and return everything the client sent before hanging up.
 fn recording_listener(socket: &Path) -> Test<JoinHandle<std::io::Result<Vec<u8>>>> {
@@ -1107,12 +1130,15 @@ fn recording_listener(socket: &Path) -> Test<JoinHandle<std::io::Result<Vec<u8>>
 #[test]
 fn wrong_peer_uid_is_refused_before_any_write() -> Test {
     let dir = tempfile::tempdir()?;
+    let nonce_path = dir.path().join("nonce");
+    std::fs::write(&nonce_path, "secret-nonce")?;
+    let nonce = nonce_path.to_str().ok_or("path")?;
     let file = dir.path().join("assertion.json");
     std::fs::write(&file, assertion_json().to_string())?;
     let actual = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&file)?);
     let wrong = actual.wrapping_add(1).to_string();
     let (t, s) = (id("org"), id("sess"));
-    let approve = approve_args(file.to_str());
+    let approve = approve_args(file.to_str(), nonce);
     let enable = ["capability", "enable", "--pack-id", "cap_browser"];
     let disable = ["capability", "disable", "--pack-id", "cap_browser"];
     for (i, args) in [
@@ -1197,7 +1223,7 @@ fn socket_path_must_be_a_real_socket() -> Test {
     Ok(())
 }
 
-// M1: peer text and malformed successes.
+// Peer text and malformed successes.
 
 #[test]
 fn daemon_error_text_is_never_reflected() -> Test {
@@ -1239,6 +1265,9 @@ fn daemon_error_text_is_never_reflected() -> Test {
 #[test]
 fn malformed_success_payloads_are_not_rendered() -> Test {
     let dir = tempfile::tempdir()?;
+    let nonce_path = dir.path().join("nonce");
+    std::fs::write(&nonce_path, "secret-nonce")?;
+    let nonce = nonce_path.to_str().ok_or("path")?;
     let file = dir.path().join("assertion.json");
     std::fs::write(&file, assertion_json().to_string())?;
     let good = ApprovedPayload {
@@ -1248,7 +1277,7 @@ fn malformed_success_payloads_are_not_rendered() -> Test {
         // The form the daemon emits.
         approved_at: "2026-01-01T00:00:00.000+00:00".into(),
     };
-    let approve = approve_args(file.to_str());
+    let approve = approve_args(file.to_str(), nonce);
     let (out, _) = Mock::ok(ResponsePayload::Approved(good.clone()))?.run(&approve)?;
     assert_eq!(out.exit_code, 0, "{}", out.stderr);
     let mut bad = vec![good; 5];
@@ -1289,7 +1318,7 @@ fn malformed_success_payloads_are_not_rendered() -> Test {
     Ok(())
 }
 
-// M2: input files.
+// Input files.
 
 #[test]
 fn fifo_and_symlink_inputs_are_refused_without_blocking() -> Test {
@@ -1330,7 +1359,7 @@ fn fifo_and_symlink_inputs_are_refused_without_blocking() -> Test {
     Ok(())
 }
 
-// M3: posture in the receipt report.
+// Posture in the receipt report.
 
 #[test]
 fn receipt_report_states_the_fips_posture() -> Test {
@@ -1340,7 +1369,11 @@ fn receipt_report_states_the_fips_posture() -> Test {
     let expected = local_status()?;
     // The library entry point runs the self-test itself.
     let direct = verify::verify_receipt_bundle(&p, Trust::Pinned(&anchor))?;
+    assert_eq!(direct.status, verify::Outcome::Invalid);
+    assert!(!direct.nonce_checked);
+    let direct = verify::verify_receipt_bundle_with_nonce(&p, Trust::Pinned(&anchor), None, true)?;
     assert_eq!(direct.status, verify::Outcome::Verified);
+    assert!(!direct.nonce_checked);
     assert_eq!(direct.fips_label, expected.fips_label);
 
     let mut rejected = p.clone();
@@ -1357,7 +1390,7 @@ fn receipt_report_states_the_fips_posture() -> Test {
     Ok(())
 }
 
-// M4: nonce files.
+// Nonce files.
 
 #[test]
 fn nonce_file_replaces_the_nonce_argument() -> Test {
@@ -1366,9 +1399,9 @@ fn nonce_file_replaces_the_nonce_argument() -> Test {
     std::fs::write(&assertion, assertion_json().to_string())?;
     let nonce = dir.path().join("nonce");
     let nonce_path = nonce.to_str().ok_or("path")?;
-    let base: Vec<&str> = approve_args(assertion.to_str())
+    let base: Vec<&str> = approve_args(assertion.to_str(), nonce_path)
         .into_iter()
-        .filter(|a| !matches!(*a, "--nonce" | "secret-nonce"))
+        .filter(|a| *a != "--nonce-file" && *a != nonce_path)
         .collect();
     let mut with_file = base.clone();
     with_file.extend(["--nonce-file", nonce_path]);
@@ -1388,10 +1421,12 @@ fn nonce_file_replaces_the_nonce_argument() -> Test {
     let absent = dir.path().join("absent.sock");
     let mut both = with_file.clone();
     both.extend(["--nonce", "secret-nonce"]);
-    for args in [&base, &both] {
+    let mut inline = base.clone();
+    inline.extend(["--nonce", "secret-nonce"]);
+    for args in [&base, &both, &inline] {
         let out = run_with_socket(&absent, args);
         assert_eq!(out.exit_code, EXIT_USAGE);
-        assert!(out.stderr.contains("--nonce-file"));
+        assert!(out.stderr.contains("--nonce"));
     }
 
     with_file.push("--json");
@@ -1418,7 +1453,7 @@ fn nonce_file_replaces_the_nonce_argument() -> Test {
     refused("symlink")
 }
 
-// L1 to L4.
+// Transport timeouts and input validation.
 
 /// Write each part after a pause, then hold the connection open for `hold`.
 fn slow_daemon(socket: &Path, parts: Vec<Vec<u8>>, hold: Duration) -> Test {
@@ -1525,7 +1560,7 @@ fn bidirectional_and_separator_characters_are_escaped() -> Test {
 
 #[test]
 fn blank_identifiers_are_usage_errors() -> Test {
-    let approve = approve_args(Some("absent"));
+    let approve = approve_args(Some("absent"), "absent");
     let pack = ["capability", "enable", "--pack-id", "cap_browser"];
     let disable = ["capability", "disable", "--pack-id", "cap_browser"];
     let mut checked = 0;
@@ -1533,12 +1568,7 @@ fn blank_identifiers_are_usage_errors() -> Test {
         for (i, flag) in args.iter().enumerate() {
             if !matches!(
                 *flag,
-                "--approval-id"
-                    | "--nonce"
-                    | "--idempotency-key"
-                    | "--org-id"
-                    | "--grant-id"
-                    | "--pack-id"
+                "--approval-id" | "--idempotency-key" | "--org-id" | "--grant-id" | "--pack-id"
             ) {
                 continue;
             }
@@ -1552,7 +1582,7 @@ fn blank_identifiers_are_usage_errors() -> Test {
             checked += 1;
         }
     }
-    assert_eq!(checked, 7);
+    assert_eq!(checked, 6);
     Ok(())
 }
 
@@ -1594,7 +1624,7 @@ fn expiry_must_be_rfc3339_utc() -> Test {
         "2026-01-31T12:00:00Z ",
         "２026-01-31T12:00:00Z",
     ] {
-        let mut args = approve_args(Some("absent"));
+        let mut args = approve_args(Some("absent"), "absent");
         let at = args
             .iter()
             .position(|a| *a == "--expires-at")
@@ -1911,5 +1941,86 @@ fn browser_alias_and_failed_wipe_exit_codes() -> Test {
     ])?;
     assert_eq!(out.exit_code, EXIT_FAILURE);
     assert_eq!(serde_json::from_str::<Value>(&out.stdout)?["wiped"], false);
+    Ok(())
+}
+
+#[test]
+fn system_endpoints_require_an_explicit_uid_before_connect() {
+    for path in [
+        neuronedge_osd::DEFAULT_OPERATOR_SOCKET_PATH,
+        neuronedge_osd::DEFAULT_AGENT_SOCKET_PATH,
+        "/var/run/neuronedge/test.sock",
+    ] {
+        assert!(matches!(
+            client::send(
+                Path::new(path),
+                &DaemonRequest::Status {},
+                None,
+                Duration::from_secs(1)
+            ),
+            Err(client::ClientError::DaemonUidRequired)
+        ));
+    }
+}
+
+#[test]
+fn pinned_receipt_requires_freshness_by_default_and_reports_anchor_digest() -> Test {
+    use neuronedge_os_crypto_traits::Hasher;
+    let f = Fixture::new()?;
+    let bundle = f.bundle(3, Some(&f.checkpoint(3, None, None)?));
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("bundle.json");
+    let pin = dir.path().join("trust.json");
+    let bytes = serde_json::to_vec(&trust_anchor(&bundle))?;
+    write_anchor(&path, serde_json::to_vec(&bundle)?)?;
+    write_anchor(&pin, &bytes)?;
+    let digest = hex::encode(FipsHasher.sha256(&bytes));
+    let name = pin.to_str().ok_or("path")?;
+    let (report, human, exit) = verify_file(&path, &["--trust-anchor", name])?;
+    assert_ne!(exit, 0);
+    assert_eq!(report["trust_anchor_sha256"], digest);
+    assert!(human.contains(&digest));
+    assert_eq!(
+        verify_file(&path, &["--trust-anchor", name, "--allow-stale"])?.2,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn legacy_bundle_requires_explicit_nonce_opt_out() -> Test {
+    let f = Fixture::new()?;
+    let p = f.bundle(5, Some(&f.checkpoint(5, None, None)?));
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("bundle");
+    std::fs::write(&path, serde_json::to_vec(&p)?)?;
+    let out = run([
+        "neuronedge-os-cli",
+        "verify-receipt",
+        "--bundle",
+        path.to_str().ok_or("path")?,
+        UNPINNED,
+        "--json",
+    ]);
+    assert_eq!(out.exit_code, EXIT_EVIDENCE_REJECTED);
+    assert!(out.stdout.contains("--allow-unverified-nonce"));
+    Ok(())
+}
+
+#[test]
+fn system_socket_parent_components_require_uid() {
+    for socket in ["/tmp/../run/example.sock", "/tmp/../var/run/example.sock"] {
+        let out = run_with_socket(Path::new(socket), &["status"]);
+        assert!(out.stderr.contains("--expected-daemon-uid"), "{out:?}");
+    }
+}
+
+#[test]
+fn system_socket_parent_alias_requires_uid() -> Test {
+    let dir = tempfile::tempdir()?;
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink("/var/run", &alias)?;
+    let out = run_with_socket(&alias.join("missing.sock"), &["status"]);
+    assert!(out.stderr.contains("--expected-daemon-uid"), "{out:?}");
     Ok(())
 }

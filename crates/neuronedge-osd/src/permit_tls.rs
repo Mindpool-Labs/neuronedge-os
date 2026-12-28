@@ -28,7 +28,7 @@ pub use adapter::EgressActionAdapter;
 pub use config::open_trust_anchor;
 pub use capability::CapabilityHost;
 pub use daemon::{DaemonError, NeuronEdgeOsDaemon, NeuronEdgeOsDaemonConfig};
-pub use socket::UnixSocketServer;
+pub use socket::{UnixSocketServer,SocketPlane,DualSocketServer};
 
 use neuronedge_os_crypto_fips::{
     tls::{server_config, SpkiPinSet},
@@ -249,3 +249,6 @@ async fn pinned_permit_tls() {
         .unwrap();
     }
 }
+
+#[path = "../../neuronedge-os-conformance/tests/defense_control_plane/scenarios.rs"]
+mod defense_control_plane;

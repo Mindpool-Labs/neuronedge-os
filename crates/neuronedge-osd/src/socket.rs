@@ -16,10 +16,23 @@ use tokio::{
     time::timeout,
 };
 const DEADLINE: Duration = Duration::from_secs(5);
-const MAX_CLIENTS: usize = 32;
+/// Authorization boundary selected at bind time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SocketPlane {
+    /// Administrative and audit requests.
+    Operator,
+    /// Harness requests.
+    Agent,
+}
 /// A listener whose socket name is removed on clean shutdown.
 #[derive(Debug)]
 pub struct UnixSocketServer {
+    plane: SocketPlane,
+    #[cfg(test)]
+    pub(crate) test_slots: Option<(
+        std::collections::VecDeque<u32>,
+        tokio::sync::mpsc::UnboundedSender<bool>,
+    )>,
     listener: UnixListener,
     path: PathBuf,
     identity: (u64, u64),
@@ -27,6 +40,10 @@ pub struct UnixSocketServer {
 impl UnixSocketServer {
     /// Reclaim only a refused socket in a protected service directory.
     pub fn bind(path: &Path, group_access: bool) -> io::Result<Self> {
+        Self::bind_plane(path, SocketPlane::Operator, group_access)
+    }
+    /// Bind one plane in a protected directory.
+    pub fn bind_plane(path: &Path, plane: SocketPlane, group_access: bool) -> io::Result<Self> {
         let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
         let parent = path.parent().ok_or_else(denied)?;
         let path =
@@ -47,6 +64,9 @@ impl UnixSocketServer {
         let listener = UnixListener::bind(&path)?;
         let m = fs::symlink_metadata(&path)?;
         let server = Self {
+            plane,
+            #[cfg(test)]
+            test_slots: None,
             listener,
             path,
             identity: (m.dev(), m.ino()),
@@ -66,63 +86,70 @@ impl UnixSocketServer {
         tokio::pin!(shutdown);
         let mut tasks = JoinSet::new();
         let (stop, _) = tokio::sync::watch::channel(false);
-        let ordinary = Arc::new(tokio::sync::Semaphore::new(MAX_CLIENTS - 2));
-        let control_global = Arc::new(tokio::sync::Semaphore::new(2));
+        let plane = self.plane;
+        #[cfg(test)]
+        let mut test_slots = self.test_slots.clone();
+        let (capacity, reserved) = match plane {
+            SocketPlane::Operator => (16, 4),
+            SocketPlane::Agent => (32, 0),
+        };
+        let ordinary = Arc::new(tokio::sync::Semaphore::new(capacity));
+        let control_global = Arc::new(tokio::sync::Semaphore::new(reserved));
         let mut peers =
             std::collections::BTreeMap::<u32, std::sync::Weak<tokio::sync::Semaphore>>::new();
         let mut control_peers =
             std::collections::BTreeMap::<u32, std::sync::Weak<tokio::sync::Semaphore>>::new();
         loop {
-            tokio::select! {
+            let (stream, _) = tokio::select! {
                 biased;
                 _ = &mut shutdown => break,
-                Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
-                accepted = self.listener.accept(), if tasks.len() < MAX_CLIENTS => {
-                    let (stream, _) = match accepted {
-                        Ok(pair)=>pair,
-                        Err(err)=>{
-                            tracing::warn!(error=%err,"IPC accept failed");
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                            continue;
-                        }
-                    };
-                    let Ok(cred) = stream.peer_cred() else { continue };
-                    peers.retain(|_,weak| weak.strong_count()>0);
-                    control_peers.retain(|_,weak| weak.strong_count()>0);
-                    let slots=peers.entry(cred.uid()).or_default();
-                    let pool=slots.upgrade().unwrap_or_else(||Arc::new(tokio::sync::Semaphore::new(8)));
-                    *slots=Arc::downgrade(&pool);
-                    // Reserve before reading so idle peers cannot consume the whole listener.
-                    let permit = if let Some(pair) = pool
-                        .try_acquire_owned()
-                        .ok()
-                        .and_then(|peer| ordinary.clone().try_acquire_owned().ok().map(|global| (peer, global)))
-                    {
-                        SlotPermit::Ordinary(pair)
-                    } else {
-                        // Overflow connections are strictly bounded (2 global, 1 per UID) and may
-                        // only submit control requests (`RevokeLaneSession` / `CapabilityDisable`).
-                        let c_slot = control_peers.entry(cred.uid()).or_default();
-                        let c_pool = c_slot
-                            .upgrade()
-                            .unwrap_or_else(|| Arc::new(tokio::sync::Semaphore::new(1)));
-                        *c_slot = Arc::downgrade(&c_pool);
-                        let Some(pair) = c_pool
-                            .try_acquire_owned()
-                            .ok()
-                            .and_then(|peer| control_global.clone().try_acquire_owned().ok().map(|global| (peer, global)))
-                        else {
-                            continue;
-                        };
-                        SlotPermit::ControlOnly(pair)
-                    };
-                    let daemon = daemon.clone();
-                    let shutdown = stop.subscribe();
-                    tasks.spawn(async move {
-                        let _ = connection(stream, cred.uid(), &daemon, shutdown, permit).await;
-                    });
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
+                accepted = self.listener.accept(), if tasks.len() < capacity + reserved => match accepted {
+                    Ok(pair)=>pair,
+                    Err(err)=>{
+                        tracing::warn!(error=%err,"IPC accept failed");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
                 }
+            };
+            let Ok(cred) = stream.peer_cred() else {
+                continue;
+            };
+            let uid = cred.uid();
+            // Only the isolated test server can supply peer identities.
+            #[cfg(test)]
+            let uid = test_slots
+                .as_mut()
+                .and_then(|(b, _)| b.pop_front())
+                .unwrap_or(uid);
+
+            let permit = if let Some(pair) = reserve(&mut peers, uid, 8, &ordinary) {
+                SlotPermit::Ordinary(pair)
+            } else if plane == SocketPlane::Agent {
+                let frame = encode(&crate::DaemonError::Denied.into())?;
+                let _ = timeout(Duration::from_millis(50), async {
+                    let mut stream = stream;
+                    stream.write_all(&frame).await
+                })
+                .await;
+                continue;
+            } else if !daemon.is_runtime_admin(uid).await {
+                continue;
+            } else if let Some(pair) = reserve(&mut control_peers, uid, 2, &control_global) {
+                SlotPermit::ControlOnly(pair)
+            } else {
+                continue;
+            };
+            #[cfg(test)]
+            if let Some((_, observer)) = &test_slots {
+                let _ = observer.send(permit.is_ordinary());
             }
+            let daemon = daemon.clone();
+            let shutdown = stop.subscribe();
+            tasks.spawn(async move {
+                let _ = connection(plane, stream, uid, &daemon, shutdown, permit).await;
+            });
         }
         stop.send_replace(true);
         while tasks.join_next().await.is_some() {}
@@ -136,21 +163,30 @@ impl Drop for UnixSocketServer {
         }
     }
 }
+type Pair = (
+    tokio::sync::OwnedSemaphorePermit,
+    tokio::sync::OwnedSemaphorePermit,
+);
+fn reserve(
+    peers: &mut std::collections::BTreeMap<u32, std::sync::Weak<tokio::sync::Semaphore>>,
+    uid: u32,
+    cap: usize,
+    global: &Arc<tokio::sync::Semaphore>,
+) -> Option<Pair> {
+    peers.retain(|_, weak| weak.strong_count() > 0);
+    let slots = peers.entry(uid).or_default();
+    let pool = slots
+        .upgrade()
+        .unwrap_or_else(|| Arc::new(tokio::sync::Semaphore::new(cap)));
+    *slots = Arc::downgrade(&pool);
+    Some((
+        pool.try_acquire_owned().ok()?,
+        global.clone().try_acquire_owned().ok()?,
+    ))
+}
 enum SlotPermit {
-    Ordinary(
-        #[allow(dead_code)]
-        (
-            tokio::sync::OwnedSemaphorePermit,
-            tokio::sync::OwnedSemaphorePermit,
-        ),
-    ),
-    ControlOnly(
-        #[allow(dead_code)]
-        (
-            tokio::sync::OwnedSemaphorePermit,
-            tokio::sync::OwnedSemaphorePermit,
-        ),
-    ),
+    Ordinary(#[allow(dead_code)] Pair),
+    ControlOnly(#[allow(dead_code)] Pair),
 }
 impl SlotPermit {
     fn is_ordinary(&self) -> bool {
@@ -164,6 +200,7 @@ fn error(code: &str) -> DaemonResponse {
     }
 }
 async fn connection(
+    plane: SocketPlane,
     mut stream: UnixStream,
     uid: u32,
     daemon: &NeuronEdgeOsDaemon,
@@ -179,7 +216,7 @@ async fn connection(
     let read_timeout = if permit.is_ordinary() {
         DEADLINE
     } else {
-        Duration::from_millis(250)
+        Duration::from_millis(50)
     };
     timeout(read_timeout, async {
         while used < frame.len() {
@@ -208,16 +245,16 @@ async fn connection(
             Ok(req) => {
                 tracing::info!(caller_uid = uid, "local request");
                 drop(frame);
-                if matches!(
-                    req,
-                    DaemonRequest::RevokeLaneSession { .. }
-                        | DaemonRequest::CapabilityDisable { .. }
-                ) {
-                    if permit.is_ordinary() {
-                        drop(permit);
-                    }
-                } else if !permit.is_ordinary() {
-                    return Ok(());
+                if !permit.is_ordinary()
+                    && !matches!(
+                        req,
+                        DaemonRequest::ContainSession { .. }
+                            | DaemonRequest::CapabilityDisable { .. }
+                    )
+                {
+                    return stream
+                        .write_all(&encode(&crate::DaemonError::Denied.into())?)
+                        .await;
                 }
                 if matches!(
                     req,
@@ -229,23 +266,35 @@ async fn connection(
                         biased;
                         _ = shutdown.changed() => return Ok(()),
                         _ = stream.read(&mut *extra) => return Ok(()),
-                        response = daemon.handle_request(uid, req) => response,
+                        response = daemon.handle_request_on_plane(plane,uid, req) => response,
                     }
                 } else {
-                    daemon.handle_request(uid, req).await
+                    daemon.handle_request_on_plane(plane, uid, req).await
                 }
             }
             Err(_) => error("invalid_request"),
         }
     };
-    let frame = encode(&response)?;
+    let frame = encode_for(plane, &response)?;
     timeout(DEADLINE, stream.write_all(&frame)).await??;
     Ok(())
 }
 pub(crate) fn encode(response: &DaemonResponse) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
+    encode_for(SocketPlane::Operator, response)
+}
+fn encode_for(
+    plane: SocketPlane,
+    response: &DaemonResponse,
+) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
+    if plane == SocketPlane::Agent && matches!(response, DaemonResponse::Err { .. }) {
+        return encode(&crate::DaemonError::Denied.into());
+    }
     let mut frame = zeroize::Zeroizing::new(vec![0; MAX_IPC_FRAME_BYTES]);
     let mut output = io::Cursor::new(&mut frame[..MAX_IPC_FRAME_BYTES - 1]);
     if serde_json::to_writer(&mut output, &response).is_err() {
+        if plane == SocketPlane::Agent {
+            return encode(&crate::DaemonError::Denied.into());
+        }
         frame = zeroize::Zeroizing::new(serde_json::to_vec(&error("frame_too_large"))?);
     } else {
         let n = output.position() as usize;
@@ -253,4 +302,56 @@ pub(crate) fn encode(response: &DaemonResponse) -> io::Result<zeroize::Zeroizing
     }
     frame.push(b'\n');
     Ok(frame)
+}
+
+/// Independently bounded operator and agent listeners.
+#[derive(Debug)]
+pub struct DualSocketServer {
+    operator: UnixSocketServer,
+    agent: UnixSocketServer,
+}
+impl DualSocketServer {
+    /// Bind both group-accessible sockets before accepting traffic.
+    pub fn bind(operator: &Path, agent: &Path) -> io::Result<Self> {
+        Ok(Self {
+            operator: UnixSocketServer::bind(operator, true)?,
+            agent: UnixSocketServer::bind_plane(agent, SocketPlane::Agent, true)?,
+        })
+    }
+    /// Stop both listeners together and drain accepted requests.
+    pub async fn serve(
+        self,
+        daemon: Arc<NeuronEdgeOsDaemon>,
+        shutdown: impl Future<Output = ()>,
+    ) -> io::Result<()> {
+        if let Some(gid) = daemon.operator_gid {
+            if gid == u32::MAX {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            rustix::fs::chown(
+                &self.operator.path,
+                None,
+                Some(rustix::process::Gid::from_raw(gid)),
+            )?;
+            if fs::symlink_metadata(&self.operator.path)?.gid() != gid {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        let (stop, rx) = tokio::sync::watch::channel(false);
+        let mut other = rx.clone();
+        let mut rx = rx;
+        let servers = async {
+            tokio::try_join!(
+                self.operator.serve(daemon.clone(), async {
+                    let _ = rx.changed().await;
+                }),
+                self.agent.serve(daemon, async {
+                    let _ = other.changed().await;
+                })
+            )?;
+            Ok(())
+        };
+        tokio::pin!(servers);
+        tokio::select! {r=&mut servers=>r,()=shutdown=>{stop.send_replace(true);servers.await}}
+    }
 }

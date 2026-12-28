@@ -132,6 +132,9 @@ fn uid(root: &Path) -> u32 {
 }
 fn config(root: &Path, approver: &Key, pack: Option<CapabilityPackManifest>) {
     fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    if !root.join("role-map.toml").exists() {
+        private(&root.join("role-map.toml"), b"entries=[]\n");
+    }
     let packs: Vec<_> = pack.into_iter().map(|m| {
         private(&root.join("artifact"), b"artifact");
         json!({"pack_id":m.pack_id().as_str(),"version":m.version(),"abi_major":m.abi_version().major,
@@ -327,7 +330,7 @@ async fn gate5_side_effecting_pack() {
     private(
         &root.join("role-map.toml"),
         format!(
-            "[[entries]]\nuid={}\nroles=[\"runtime_administrator\"]\n",
+            "[[entries]]\nuid={}\nroles=[\"runtime_administrator\"]\nperson_subject=\"local:operator-4\"\n",
             uid(root)
         )
         .as_bytes(),
@@ -1452,7 +1455,14 @@ mod egress {
             if trust == Untrusted {
                 assert_eq!(
                     broker
-                        .execute_typed_call(&p, &record, request(&key), None)
+                        .execute_typed_call_fenced(
+                            &p,
+                            &record,
+                            None,
+                            request(&key),
+                            None,
+                            || Ok(())
+                        )
                         .await,
                     Err(UntrustedRecipientForReusableCredential)
                 );
@@ -1489,7 +1499,9 @@ mod egress {
                             CredentialDenied
                         }
                     };
-                    let result = broker.execute_typed_call(&p, &r, req, None).await;
+                    let result = broker
+                        .execute_typed_call_fenced(&p, &r, None, req, None, || Ok(()))
+                        .await;
                     super::clean(format!("{result:?}").as_bytes());
                     assert_eq!(result, Err(expected));
                 }
@@ -1647,6 +1659,8 @@ async fn gate7_offline_receipt_export() {
         d,
         root,
         DaemonRequest::ExportReceipts {
+            auditor_nonce_hex: None,
+            snapshot_head_seq: None,
             after_seq: None,
             limit: None,
         },

@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 use clap::Parser;
-use neuronedge_osd::{DaemonError, NeuronEdgeOsDaemon, NeuronEdgeOsDaemonConfig, UnixSocketServer};
+use neuronedge_osd::{DaemonError, DualSocketServer, NeuronEdgeOsDaemon, NeuronEdgeOsDaemonConfig};
 use std::{path::PathBuf, sync::Arc};
 use tokio::signal::unix::{signal, SignalKind};
 #[derive(Parser)]
@@ -10,12 +10,10 @@ struct Args {
     /// Trusted daemon JSON settings.
     #[arg(long)]
     config: PathBuf,
-    /// New socket name inside a protected directory.
-    #[arg(long)]
-    socket: PathBuf,
-    /// Grant access to the socket's operator group.
-    #[arg(long)]
-    group_access: bool,
+    #[arg(long,alias="socket",default_value=neuronedge_osd::DEFAULT_OPERATOR_SOCKET_PATH)]
+    operator_socket: PathBuf,
+    #[arg(long,default_value=neuronedge_osd::DEFAULT_AGENT_SOCKET_PATH)]
+    agent_socket: PathBuf,
 }
 struct Wipe;
 impl Drop for Wipe {
@@ -52,7 +50,7 @@ fn main() -> Result<(), DaemonError> {
             let mut terminate = signal(SignalKind::terminate())?;
             let mut hangup = signal(SignalKind::hangup())?;
             let mut quit = signal(SignalKind::quit())?;
-            let server = UnixSocketServer::bind(&args.socket, args.group_access)?;
+            let server = DualSocketServer::bind(&args.operator_socket, &args.agent_socket)?;
             let ticker = tokio::spawn(tick(daemon.runtime().clone()));
             let coordinator = tokio::spawn(coordinate(daemon.runtime().clone()));
             server

@@ -57,7 +57,11 @@ pub(super) fn config(root: &Path) -> NeuronEdgeOsDaemonConfig {
     for (name, n) in [("writer", 30), ("checkpoint", 31)] {
         private(&root.join(name), &[n; 32]);
     }
+    if !root.join("role-map.toml").exists() {
+        private(&root.join("role-map.toml"), b"entries=[]\n");
+    }
     let settings = json!({
+    "operator_gid":65533,
     "state_dir":root.join("state"),"checkpoint_path":root.join("anchor"),"sources_dir":root,
     "writer_seed":root.join("writer"),"checkpoint_seed":root.join("checkpoint"),
     "writer_key_id":"writer","checkpoint_key_id":"checkpoint",
@@ -76,10 +80,10 @@ pub(super) fn config(root: &Path) -> NeuronEdgeOsDaemonConfig {
     cfg.confinement_policy.allowed_fds = (0..256).collect();
     cfg
 }
-fn manifest(major: u16, bad: bool) -> CapabilityPackManifest {
+pub(super) fn manifest(major: u16, bad: bool) -> CapabilityPackManifest {
     named_manifest("cap-1-a", major, bad)
 }
-fn named_manifest(id: &str, major: u16, bad: bool) -> CapabilityPackManifest {
+pub(super) fn named_manifest(id: &str, major: u16, bad: bool) -> CapabilityPackManifest {
     let build = |sig| {
         CapabilityPackManifest::new(
             CapabilityPackId::parse(id).unwrap(),
@@ -239,24 +243,7 @@ async fn socket_posture_launch_and_frame_limit() {
     for _ in 0..8 {
         held.push(UnixStream::connect(&path).await.unwrap());
     }
-    // Saturated ordinary slots must still reach control authorization.
-    for request in [
-        DaemonRequest::CapabilityDisable {
-            pack_id: "cap-browser".into(),
-        },
-        DaemonRequest::RevokeLaneSession {
-            tenant_id: TenantId::parse(ORG).unwrap(),
-            session_id: SessionId::parse(&format!("sess_{:032x}", 1)).unwrap(),
-        },
-    ] {
-        let reply = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            self::request(&path, request),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(reply,DaemonResponse::Err{code,..} if code=="request_denied"));
-    }
+    // An audit consumer cannot hold even an idle control connection.
     let ninth = UnixStream::connect(&path).await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(1), ninth.readable())
         .await
@@ -333,17 +320,17 @@ use task_runtime_runtime::{
     runtime::{Adapters, Principal},
 };
 use task_runtime_store::{DecisionRequest, IdempotencyScope, Peer, Store};
-const ORG: &str = "org_00000000000000000000000000000001";
-const PROFILE_ID: &str = "prof_00000000000000000000000000000001";
+pub(super) const ORG: &str = "org_00000000000000000000000000000001";
+pub(super) const PROFILE_ID: &str = "prof_00000000000000000000000000000001";
 const TARGET: &str = "https://changes.example.com/group/project/42";
-const NOW: &str = "2026-10-31T12:00:00.000+00:00";
-fn at(s: &str) -> Instant {
+pub(super) const NOW: &str = "2026-10-31T12:00:00.000+00:00";
+pub(super) fn at(s: &str) -> Instant {
     Instant::parse(s).unwrap()
 }
-fn id(s: &str) -> Id {
+pub(super) fn id(s: &str) -> Id {
     Id::parse(s).unwrap()
 }
-fn fixture(name: &str) -> PathBuf {
+pub(super) fn fixture(name: &str) -> PathBuf {
     std::env::var_os("TASK_RUNTIME_FIXTURES")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -351,61 +338,21 @@ fn fixture(name: &str) -> PathBuf {
         })
         .join(name)
 }
-fn configure_workflow(
+pub(super) fn configure_workflow(
     root: &Path,
     store: &Store,
     adapters: &mut Adapters,
     cfg: &mut RuntimeConfig,
     script: Script,
 ) {
-    let profiles = root.join("profiles").join(PROFILE_ID);
     use std::os::unix::fs::DirBuilderExt;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&profiles)
-        .unwrap();
-    let bytes = fs::read(fixture("profiles/conformance-process-1.json")).unwrap();
-    private(&profiles.join("1.0.0.json"), &bytes);
-    let profile = parse_profile(&bytes, at(NOW)).unwrap();
-    let trust = fs::read(fixture("trust/reference-1.json")).unwrap();
-    private(&root.join("trust.json"), &trust);
-    let trust = load_trust_source(&trust).unwrap();
-    let actor = "local:operator-3".to_string();
-    let decision = decide_acceptance(
-        &profile,
-        Some(&trust),
-        ProvenanceDecision::AdministratorAccepted {
-            principal: actor.clone(),
-        },
-        None,
-        None,
-        at(NOW),
-        id("acc_00000000000000000000000000000001"),
-    )
-    .unwrap();
-    let method = "AcceptExecutionProfile";
-    store
-        .accept_profile(&DecisionRequest {
-            profile,
-            decision,
-            expected_version: None,
-            scope: IdempotencyScope {
-                org_id: id(ORG),
-                method: method.into(),
-                principal: "uid:1003".into(),
-            },
-            key: "accept".into(),
-            request_digest: Digest::sha256(b"accept"),
-            peer: Peer {
-                uid: 1003,
-                role: Some(Role::ProfileAdministrator),
-                method: method.into(),
-            },
-            actor,
-            now: at(NOW),
-        })
-        .unwrap();
+    accept_profile(
+        root,
+        store,
+        PROFILE_ID,
+        "profiles/conformance-process-1.json",
+        1,
+    );
     let policies = root.join("policies");
     fs::DirBuilder::new().mode(0o700).create(&policies).unwrap();
     private(
@@ -446,6 +393,14 @@ org_ids = ["{ORG}"]
         )
         .as_bytes(),
     );
+    install_workflow(root, adapters, cfg, script)
+}
+pub(super) fn install_workflow(
+    root: &Path,
+    adapters: &mut Adapters,
+    cfg: &mut RuntimeConfig,
+    script: Script,
+) {
     cfg.workflows.push(
         serde_json::from_slice(&fs::read(fixture("workflows/change-review-1.json")).unwrap())
             .unwrap(),
@@ -497,7 +452,7 @@ org_ids = ["{ORG}"]
     adapters.target_status.insert("merge_change".into(), target);
 }
 /// The task identifier for the test number `n`.
-fn task_id(n: u32) -> Id {
+pub(super) fn task_id(n: u32) -> Id {
     id(&format!("task_{n:032x}"))
 }
 
@@ -507,7 +462,7 @@ fn context_id(n: u32, slot: u32) -> Id {
 }
 
 /// The input bytes of the change review, bound to the task and its context identifiers.
-fn input_bytes(n: u32) -> Vec<u8> {
+pub(super) fn input_bytes(n: u32) -> Vec<u8> {
     let mut value: Value = serde_json::from_slice(
         &fs::read(fixture("workflows/change-review-input.json")).expect("the input fixture exists"),
     )
@@ -518,7 +473,7 @@ fn input_bytes(n: u32) -> Vec<u8> {
     }
     serde_json::to_vec(&value).expect("the input serializes")
 }
-fn create_request(n: u32) -> task_runtime_runtime::tasks::CreateTaskRequest {
+pub(super) fn create_request(n: u32) -> task_runtime_runtime::tasks::CreateTaskRequest {
     task_runtime_runtime::tasks::CreateTaskRequest {
         task_id: task_id(n),
         org_id: id(ORG),
@@ -532,7 +487,7 @@ fn create_request(n: u32) -> task_runtime_runtime::tasks::CreateTaskRequest {
         external_refs: Vec::new(),
     }
 }
-fn grant_request(n: u32, grant_seq: u32) -> task_runtime_runtime::tasks::GrantRequest {
+pub(super) fn grant_request(n: u32, grant_seq: u32) -> task_runtime_runtime::tasks::GrantRequest {
     use task_runtime_core::records::grant::{BudgetValue, BudgetValues, Delegation};
     task_runtime_runtime::tasks::GrantRequest {
         grant_id: id(&format!("grt_{:032x}", 0x100 + grant_seq)),
@@ -562,7 +517,7 @@ fn grant_request(n: u32, grant_seq: u32) -> task_runtime_runtime::tasks::GrantRe
         delegation: Delegation::None,
     }
 }
-fn boot_instance() -> InstanceIdentity {
+pub(super) fn boot_instance() -> InstanceIdentity {
     let component = |id: &str| ComponentIdentity {
         id: id.to_owned(),
         version: "1.0.0".to_owned(),
@@ -868,7 +823,9 @@ pub(super) async fn exercise_with_lane(
         .export(
             None,
             None,
-            &[task_runtime_core::ids::Id::parse("org_00000000000000000000000000000002").unwrap()]
+            &[task_runtime_core::ids::Id::parse("org_00000000000000000000000000000002").unwrap()],
+            None,
+            None,
         )
         .await
         .is_err());
@@ -877,6 +834,8 @@ pub(super) async fn exercise_with_lane(
             .handle_request(
                 90001,
                 DaemonRequest::ExportReceipts {
+                    auditor_nonce_hex: None,
+                    snapshot_head_seq: None,
                     after_seq: None,
                     limit: None
                 }
@@ -907,6 +866,8 @@ pub(super) async fn exercise_with_lane(
     } = request(
         &path,
         DaemonRequest::ExportReceipts {
+            auditor_nonce_hex: None,
+            snapshot_head_seq: None,
             after_seq: None,
             limit: None,
         },
@@ -1036,6 +997,8 @@ pub(super) async fn exercise_with_lane(
             serde_json::from_str(r#"{"method":"export_receipts"}"#).unwrap()
         } else {
             DaemonRequest::ExportReceipts {
+                auditor_nonce_hex: None,
+                snapshot_head_seq: None,
                 after_seq: Some(cursor),
                 limit: Some(u32::MAX),
             }
@@ -1076,6 +1039,8 @@ pub(super) async fn exercise_with_lane(
                 None,
                 None,
                 &[task_runtime_core::ids::Id::parse(ORG).unwrap()],
+                None,
+                None,
             )
             .await
             .unwrap();
@@ -1152,7 +1117,7 @@ async fn capability_mutations_need_admin_and_assertion() {
     let disable = DaemonRequest::CapabilityDisable {
         pack_id: id.clone(),
     };
-    private(&root.join("role-map.toml"),b"[[entries]]\nuid=11\nroles=[\"runtime_administrator\"]\n[[entries]]\nuid=12\nroles=[\"approver\"]\n");
+    private(&root.join("role-map.toml"),b"[[entries]]\nuid=11\nroles=[\"runtime_administrator\"]\nperson_subject=\"local:operator-4\"\n[[entries]]\nuid=12\nroles=[\"approver\"]\n");
     let valid = proof(9, "approve", c, 1);
     assert!(matches!(
         d.handle_request(12, enable(Some(valid.clone()))).await,
@@ -1224,7 +1189,7 @@ async fn local_sources_recheck_permissions_on_every_read() {
     use task_runtime_core::reason::ReasonCode::AuthorityDenied;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let a = config::adapters(root).unwrap();
+    let a = config::adapters(root, config(root).settings.roles().unwrap()).unwrap();
     fs::create_dir_all(root.join("profiles").join(PROFILE_ID)).unwrap();
     fs::create_dir(root.join("policies")).unwrap();
     for path in [
@@ -1320,21 +1285,10 @@ async fn check_busy_infer() {
         None,
         None,
     )));
-    let d = Arc::new(NeuronEdgeOsDaemon::start(cfg).unwrap());
-    let tenant_id = TenantId::parse("org_00000000000000000000000000000001").unwrap();
-    let session_id = SessionId::parse("sess_00000000000000000000000000000001").unwrap();
-    private(
-        &dir.path().join("role-map.toml"),
-        [11, 12]
-            .map(|uid| {
-                format!(
-                    "[[entries]]\nuid={uid}\nroles=[\"runtime_administrator\"]\norg_ids=[\"{}\"]\n",
-                    tenant_id.as_str()
-                )
-            })
-            .concat()
-            .as_bytes(),
-    );
+    let d = Arc::new(session_daemon(cfg, dir.path(), &[0, 1], &[13]));
+    let tenant_id = TenantId::parse(ORG).unwrap();
+    let session_id = open_test_session(&d, 0, 1).await;
+    let second = open_test_session(&d, 1, 2).await;
     let m = manifest(1, false);
     let pack_id = m.pack_id().as_str().to_owned();
     d.capability_host()
@@ -1351,7 +1305,7 @@ async fn check_busy_infer() {
     let worker = tokio::spawn({
         let d = d.clone();
         let req = req.clone();
-        async move { d.handle_request(11, req).await }
+        async move { d.handle_request(0, req).await }
     });
     tokio::time::timeout(Duration::from_secs(2), ready.recv())
         .await
@@ -1364,7 +1318,7 @@ async fn check_busy_infer() {
         DaemonRequest::CapabilityDisable { pack_id },
     ] {
         assert!(matches!(
-            d.handle_request(11, cmd).await,
+            d.handle_request(13, cmd).await,
             DaemonResponse::Ok { .. }
         ));
     }
@@ -1375,7 +1329,7 @@ async fn check_busy_infer() {
         tenant_id,
         session_id,
     };
-    let pending = d.handle_request(12, wipe.clone());
+    let pending = d.handle_request(13, wipe.clone());
     tokio::pin!(pending);
     assert!(
         tokio::time::timeout(Duration::from_millis(50), &mut pending)
@@ -1398,22 +1352,37 @@ async fn check_busy_infer() {
         }
     ));
     assert!(matches!(
-        d.handle_request(12, wipe.clone()).await,
+        d.handle_request(13, wipe.clone()).await,
         DaemonResponse::Ok {
             payload: ResponsePayload::SessionWiped { wiped: false }
         }
     ));
-    let b = output(d.handle_request(12, req.clone()).await).expect("second principal");
+    let mut next = req.clone();
+    if let DaemonRequest::Infer { session_id, .. } = &mut next {
+        *session_id = second.clone();
+    }
+    let b = output(d.handle_request(1, next).await).expect("second principal");
     assert_eq!(a, b);
-    for uid in [12, 11] {
-        if uid == 11 {
+    for uid in [1, 0] {
+        if uid == 0 {
             assert_eq!(
                 output(d.handle_request(uid, req.clone()).await),
                 Some(a.clone())
             );
         }
         assert!(matches!(
-            d.handle_request(uid, wipe.clone()).await,
+            d.handle_request(
+                uid,
+                if uid == 1 {
+                    DaemonRequest::WipeSession {
+                        tenant_id: TenantId::parse(ORG).unwrap(),
+                        session_id: second.clone(),
+                    }
+                } else {
+                    wipe.clone()
+                }
+            )
+            .await,
             DaemonResponse::Ok {
                 payload: ResponsePayload::SessionWiped { wiped: true }
             }
@@ -1483,19 +1452,11 @@ async fn disconnect_and_shutdown_cancel_live_inference() {
             None,
             None,
         )));
-        let daemon = Arc::new(NeuronEdgeOsDaemon::start(cfg).unwrap());
-        let tenant_id = TenantId::parse("org_00000000000000000000000000000001").unwrap();
-        private(
-            &dir.path().join("role-map.toml"),
-            format!(
-                "[[entries]]\nuid={}\nroles=[\"runtime_administrator\"]\norg_ids=[\"{}\"]\n",
-                uid(),
-                tenant_id.as_str()
-            )
-            .as_bytes(),
-        );
+        let daemon = Arc::new(session_daemon(cfg, dir.path(), &[uid()], &[]));
+        let tenant_id = TenantId::parse(ORG).unwrap();
+        let session_id = open_test_session(&daemon, uid(), 1).await;
         let path = dir.path().join("ipc");
-        let server = UnixSocketServer::bind(&path, false).unwrap();
+        let server = UnixSocketServer::bind_plane(&path, SocketPlane::Agent, false).unwrap();
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(server.serve(daemon, async {
             let _ = rx.await;
@@ -1503,7 +1464,7 @@ async fn disconnect_and_shutdown_cancel_live_inference() {
         let mut stream = UnixStream::connect(&path).await.unwrap();
         let mut frame = serde_json::to_vec(&DaemonRequest::Infer {
             tenant_id,
-            session_id: SessionId::parse("sess_00000000000000000000000000000001").unwrap(),
+            session_id,
             data_class: DataClass::LocalOnly,
             prompt: "Hello".into(),
             max_new_tokens: 4,
@@ -1664,23 +1625,9 @@ async fn operator_and_session_boundaries() {
         None,
         None,
     )));
-    let d = NeuronEdgeOsDaemon::start(cfg).unwrap();
-    private(
-        &dir.path().join("role-map.toml"),
-        [
-            (11, "harness_bridge"),
-            (12, "harness_bridge"),
-            (13, "runtime_administrator"),
-            (14, "audit_consumer"),
-        ]
-        .map(|(uid, role)| {
-            format!("[[entries]]\nuid={uid}\nroles=[\"{role}\"]\norg_ids=[\"{ORG}\"]\n")
-        })
-        .concat()
-        .as_bytes(),
-    );
+    let d = session_daemon(cfg, dir.path(), &[0, 1], &[13]);
     for req in [DaemonRequest::Status {}, DaemonRequest::CapabilityList {}] {
-        for uid in [11, 99] {
+        for uid in [0, 99] {
             assert!(matches!(
                 d.handle_request(uid, req.clone()).await,
                 DaemonResponse::Err { .. }
@@ -1694,7 +1641,7 @@ async fn operator_and_session_boundaries() {
         }
     }
     let tenant_id = TenantId::parse(ORG).unwrap();
-    let session_id = SessionId::parse(&format!("sess_{:032x}", 1)).unwrap();
+    let session_id = open_test_session(&d, 0, 1).await;
     let revoke = DaemonRequest::RevokeLaneSession {
         tenant_id: tenant_id.clone(),
         session_id: session_id.clone(),
@@ -1712,16 +1659,16 @@ async fn operator_and_session_boundaries() {
         close_session: false,
     };
     assert!(matches!(
-        d.handle_request(11, revoke.clone()).await,
+        d.handle_request(0, revoke.clone()).await,
         DaemonResponse::Err { .. }
     ));
     assert!(matches!(
-        d.handle_request(11, infer.clone()).await,
+        d.handle_request(0, infer.clone()).await,
         DaemonResponse::Ok { .. }
     ));
     for req in [revoke.clone(), wipe.clone(), infer.clone()] {
         assert!(matches!(
-            d.handle_request(12, req).await,
+            d.handle_request(1, req).await,
             DaemonResponse::Err { .. }
         ));
     }
@@ -1732,22 +1679,31 @@ async fn operator_and_session_boundaries() {
         }
     ));
     assert!(matches!(
-        d.handle_request(11, revoke.clone()).await,
+        d.handle_request(0, revoke.clone()).await,
         DaemonResponse::Err { .. }
     ));
+    let second = open_test_session(&d, 1, 2).await;
+    let mut infer = infer;
+    if let DaemonRequest::Infer { session_id, .. } = &mut infer {
+        *session_id = second.clone();
+    }
+    let revoke = DaemonRequest::RevokeLaneSession {
+        tenant_id: TenantId::parse(ORG).unwrap(),
+        session_id: second,
+    };
     assert!(matches!(
-        d.handle_request(12, infer.clone()).await,
+        d.handle_request(1, infer.clone()).await,
         DaemonResponse::Ok { .. }
     ));
     assert!(matches!(
-        d.handle_request(12, revoke.clone()).await,
+        d.handle_request(1, revoke.clone()).await,
         DaemonResponse::Ok { .. }
     ));
     assert!(matches!(
         d.handle_request(13, revoke).await,
         DaemonResponse::Ok { .. }
     ));
-    for uid in [11, 12, 13] {
+    for uid in [0, 1, 13] {
         assert!(matches!(
             d.handle_request(uid, infer.clone()).await,
             DaemonResponse::Err { .. }
@@ -1858,18 +1814,13 @@ async fn retired_sessions_release_ownership_and_admin_wipes_untracked_cache() {
         None,
         None,
     )));
-    let d = NeuronEdgeOsDaemon::start(cfg).unwrap();
-    private(
-        &dir.path().join("role-map.toml"),
-        format!("[[entries]]\nuid=13\nroles=[\"runtime_administrator\"]\norg_ids=[\"{ORG}\"]\n")
-            .as_bytes(),
-    );
+    let d = session_daemon(cfg, dir.path(), &[0], &[13]);
     let tenant_id = TenantId::parse(ORG).unwrap();
     let session = |i| SessionId::parse(&format!("sess_{i:032x}")).unwrap();
     for i in 1..=130 {
         let req = DaemonRequest::Infer {
             tenant_id: tenant_id.clone(),
-            session_id: session(i),
+            session_id: open_test_session(&d, 0, i).await,
             data_class: DataClass::LocalOnly,
             prompt: "Hello".into(),
             max_new_tokens: 1,
@@ -1878,13 +1829,13 @@ async fn retired_sessions_release_ownership_and_admin_wipes_untracked_cache() {
         if i == 129 {
             assert_eq!(engine.status().active_sessions, 128);
             assert!(matches!(
-                d.handle_request(13, req.clone()).await,
+                d.handle_request(0, req.clone()).await,
                 DaemonResponse::Err { .. }
             ));
             engine.expire_test_sessions();
         }
         assert!(
-            matches!(d.handle_request(13, req).await, DaemonResponse::Ok { .. }),
+            matches!(d.handle_request(0, req).await, DaemonResponse::Ok { .. }),
             "session {i}"
         );
     }
@@ -1894,7 +1845,7 @@ async fn retired_sessions_release_ownership_and_admin_wipes_untracked_cache() {
     engine
         .infer(
             &tenant_id,
-            11,
+            0,
             &session(200),
             "Hello",
             1,
@@ -1920,6 +1871,21 @@ async fn retired_sessions_release_ownership_and_admin_wipes_untracked_cache() {
 
 #[tokio::test]
 async fn ipc_decisions_do_not_include_payloads() {
+    // Tracing caches callsite interest across threads. Isolate the subscriber
+    // from other tests that concurrently emit the same IPC event.
+    const CHILD: &str = "NEURONEDGE_ISOLATED_IPC_LOG_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .args(["--exact", "tests::ipc_decisions_do_not_include_payloads"])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{result:?}"
+        );
+        return;
+    }
     #[derive(Clone, Default)]
     struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
     impl std::io::Write for Capture {
@@ -1944,6 +1910,7 @@ async fn ipc_decisions_do_not_include_payloads() {
         .with_writer(move || writer.clone())
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
+    tracing::callsite::rebuild_interest_cache();
     let request = DaemonRequest::CapabilityEnable {
         pack_id: "secret-pack".into(),
         hardware_assertion: Some(proof(9, "secret-key", [0; 32], 1)),
@@ -1981,7 +1948,7 @@ async fn admin_revocation_blocks_supervisor_and_vault_readmission() {
     let d = NeuronEdgeOsDaemon::start(config(dir.path())).unwrap();
     private(
         &dir.path().join("role-map.toml"),
-        format!("[[entries]]\nuid=13\nroles=[\"runtime_administrator\"]\norg_ids=[\"{ORG}\"]\n")
+        format!("[[entries]]\nuid=13\nroles=[\"runtime_administrator\"]\nperson_subject=\"local:operator-4\"\norg_ids=[\"{ORG}\"]\n")
             .as_bytes(),
     );
     let tenant_id = TenantId::parse(ORG).unwrap();
@@ -2076,4 +2043,236 @@ async fn harness_quota_denies_persistence_but_clears_vault() {
     ));
     assert!(d.issue_placeholder(meta(), None).is_ok());
     drop(concurrent);
+}
+
+fn session_daemon(
+    cfg: NeuronEdgeOsDaemonConfig,
+    root: &Path,
+    agents: &[u32],
+    admins: &[u32],
+) -> NeuronEdgeOsDaemon {
+    let d = NeuronEdgeOsDaemon::build(cfg, |store, a, c| {
+        configure_workflow(root, store, a, c, Script::Accept)
+    })
+    .unwrap();
+    let mut map=format!("[[entries]]\nuid=90001\nroles=[\"issuer\"]\nperson_subject=\"local:operator-1\"\norg_ids=[\"{ORG}\"]\n");
+    for (uid, role) in agents
+        .iter()
+        .map(|u| (*u, "harness_bridge"))
+        .chain(admins.iter().map(|u| (*u, "runtime_administrator")))
+        .chain([(14, "audit_consumer")])
+    {
+        map+=&format!("[[entries]]\nuid={uid}\nroles=[\"{role}\"]\nperson_subject=\"local:operator-1\"\norg_ids=[\"{ORG}\"]\n");
+    }
+    private(&root.join("role-map.toml"), map.as_bytes());
+    d
+}
+async fn open_test_session(d: &NeuronEdgeOsDaemon, uid: u32, n: u32) -> SessionId {
+    d.runtime()
+        .create_task(&Principal { uid: 90001 }, create_request(n))
+        .await
+        .unwrap();
+    let s = d
+        .runtime()
+        .open_session(
+            &Principal { uid },
+            &TenantId::parse(ORG).unwrap(),
+            &TaskId::parse(task_id(n).as_str()).unwrap(),
+            d.runtime().boot_session_epoch(),
+        )
+        .await
+        .unwrap();
+    s.session_id
+}
+
+pub(super) fn accept_profile(
+    root: &Path,
+    store: &Store,
+    profile_id: &str,
+    filename: &str,
+    number: u32,
+) {
+    let profiles = root.join("profiles").join(profile_id);
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&profiles)
+        .unwrap();
+    let bytes = fs::read(fixture(filename)).unwrap();
+    private(&profiles.join("1.0.0.json"), &bytes);
+    let profile = parse_profile(&bytes, at(NOW)).unwrap();
+    let trust = fs::read(fixture("trust/reference-1.json")).unwrap();
+    private(&root.join("trust.json"), &trust);
+    let trust = load_trust_source(&trust).unwrap();
+    let actor = "local:operator-3".to_string();
+    let decision = decide_acceptance(
+        &profile,
+        Some(&trust),
+        ProvenanceDecision::AdministratorAccepted {
+            principal: actor.clone(),
+        },
+        None,
+        None,
+        at(NOW),
+        id(&format!("acc_{number:032x}")),
+    )
+    .unwrap();
+    let method = "AcceptExecutionProfile";
+    store
+        .accept_profile(&DecisionRequest {
+            profile,
+            decision,
+            expected_version: None,
+            scope: IdempotencyScope {
+                org_id: id(ORG),
+                method: method.into(),
+                principal: "uid:1003".into(),
+            },
+            key: format!("accept-{number}"),
+            request_digest: Digest::sha256(b"accept"),
+            peer: Peer {
+                uid: 1003,
+                role: Some(Role::ProfileAdministrator),
+                method: method.into(),
+            },
+            actor,
+            now: at(NOW),
+        })
+        .unwrap();
+}
+
+#[test]
+fn queued_inference_cannot_recreate_drained_state() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let engine = Arc::new(test_engine(Default::default()));
+            let router = InferenceRouter::new(Some(engine.clone()), None, None);
+            let fence = Arc::new(neuronedge_os_egress::ContainmentFence::new());
+            let tenant = TenantId::parse(ORG).unwrap();
+            let session = SessionId::parse("sess_00000000000000000000000000000001").unwrap();
+            let task = TaskId::parse(task_id(2).as_str()).unwrap();
+            let (release, wait) = std::sync::mpsc::channel();
+            let (entered, ready) = tokio::sync::oneshot::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                entered.send(()).unwrap();
+                wait.recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+            });
+            ready.await.unwrap();
+            let queued = router.infer_for_task(
+                Some(&task),
+                Some(fence.clone()),
+                &tenant,
+                11,
+                &session,
+                DataClass::LocalOnly,
+                "Hello",
+                2,
+                false,
+            );
+            tokio::pin!(queued);
+            tokio::select! {
+                biased;
+                _ = &mut queued => unreachable!(),
+                _ = tokio::task::yield_now() => {}
+            }
+            fence.fence_task(tenant.clone(), task.clone());
+            assert!(engine.drain_for_admin(&tenant, &session));
+            release.send(()).unwrap();
+            worker.await.unwrap();
+            assert!(queued.await.is_err());
+            assert_eq!(engine.status().active_sessions, 0);
+        });
+}
+
+#[tokio::test]
+async fn recovery_keeps_draining_until_checkpoint_available() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let d = session_daemon(config(root), root, &[0], &[13]);
+    assert_eq!(d.session_counts(), (0, 0, 0));
+    let session = open_test_session(&d, 0, 1).await;
+    let tenant = TenantId::parse(ORG).unwrap();
+    let task = TaskId::parse(task_id(1).as_str()).unwrap();
+    let runtime = d.runtime();
+    runtime
+        .commit_session_tombstone(
+            &tenant,
+            &task,
+            &session,
+            "stop",
+            "uid:13",
+            runtime.boot_session_epoch(),
+        )
+        .await
+        .unwrap();
+    fs::rename(root.join("anchor"), root.join("held")).unwrap();
+    assert!(d.recover_sessions().await.is_err());
+    assert_eq!(
+        runtime.list_session_tombstones().await.unwrap()[0].disposition,
+        ContainmentDisposition::Draining
+    );
+    fs::rename(root.join("held"), root.join("anchor")).unwrap();
+    d.recover_sessions().await.unwrap();
+    assert_eq!(
+        runtime.list_session_tombstones().await.unwrap()[0].disposition,
+        ContainmentDisposition::Contained
+    );
+    let (entries, cp) = runtime.export_neuronedge_os_ledger().await.unwrap();
+    assert!(!entries.is_empty());
+    assert_eq!(cp.unwrap().confirmed_seq, entries.len() as u64);
+}
+
+#[tokio::test]
+async fn dual_listener_applies_configured_operator_group() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut cfg = config(root);
+    let primary = rustix::process::getegid().as_raw();
+    let gid = rustix::process::getgroups()
+        .unwrap()
+        .into_iter()
+        .map(|group| group.as_raw())
+        .find(|&group| group != primary)
+        .unwrap_or(primary);
+    cfg.settings.operator_gid = Some(gid);
+    let d = Arc::new(NeuronEdgeOsDaemon::start(cfg).unwrap());
+    let op = root.join("op");
+    let agent = root.join("agent");
+    let server = DualSocketServer::bind(&op, &agent).unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let serving = tokio::spawn(server.serve(d, async {
+        let _ = rx.await;
+    }));
+    let _ = request(&op, DaemonRequest::Status {}).await;
+    let m = fs::metadata(&op).unwrap();
+    assert_eq!(m.gid(), gid);
+    assert_eq!(m.mode() & 0o777, 0o660);
+    assert_eq!(fs::metadata(&agent).unwrap().mode() & 0o777, 0o660);
+    tx.send(()).unwrap();
+    serving.await.unwrap().unwrap();
+    assert!(!op.exists() && !agent.exists());
+}
+
+#[test]
+fn missing_role_map_and_unidentified_administrator_are_denied() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    let path = dir.path().join("role-map.toml");
+    if path.exists() {
+        fs::remove_file(&path).unwrap();
+    }
+    assert!(NeuronEdgeOsDaemon::start(cfg).is_err());
+    let cfg = config(dir.path());
+    private(
+        &path,
+        b"[[entries]]\nuid=13\nroles=[\"runtime_administrator\"]\n",
+    );
+    assert!(NeuronEdgeOsDaemon::start(cfg).is_err());
 }

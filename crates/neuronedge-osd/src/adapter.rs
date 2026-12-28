@@ -10,7 +10,7 @@ use task_runtime_core::reason::ReasonCode;
 use neuronedge_os_crypto_fips::FipsHasher;
 use neuronedge_os_types::{
     ActionId, BudgetUnit, BudgetValues, DataClass, EndpointId, GrantId, SessionId, Sha256Digest,
-    TenantId, TimestampMs,
+    TaskId, TenantId, TimestampMs,
 };
 use task_runtime_adapters::{
     capabilities::{Capabilities, Capability},
@@ -107,7 +107,7 @@ impl EgressActionAdapter {
             secret_ref,
         };
         self.broker
-            .execute_typed_call(permit, record, call, attestation)
+            .execute_typed_call_fenced(permit, record, None, call, attestation, || Ok(()))
             .await
             .map(|_| ())
             .map_err(dispatch_error)
@@ -264,8 +264,9 @@ impl ActionAdapter for EgressActionAdapter {
         let response = if let Some(result) = crate::lanes::dispatch_fenced(permit, &record) {
             result?
         } else {
+            let task_id = TaskId::parse(a.task_id.as_str()).map_err(|_| denied)?;
             self.broker
-                .execute_typed_call(permit, &record, call, None)
+                .execute_typed_call_fenced(permit, &record, Some(&task_id), call, None, || Ok(()))
                 .await
                 .map_err(dispatch_error)?
         };

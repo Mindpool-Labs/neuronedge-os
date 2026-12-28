@@ -57,6 +57,7 @@ struct SessionEntry {
     kv: Option<SessionKvCache>,
     last_used: Instant,
     retired: bool,
+    zeroized: bool,
 }
 #[cfg(test)]
 type TokenHook = Box<dyn Fn(&AtomicBool) + Send + Sync>;
@@ -139,6 +140,7 @@ impl LocalInferenceEngine {
             kv.wipe();
             kv.assert_zeroed_backing()
         });
+        entry.zeroized = wiped;
         let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         map.remove(key);
         self.active_sessions.store(map.len(), Ordering::Release);
@@ -195,6 +197,7 @@ impl LocalInferenceEngine {
             kv: None,
             last_used: Instant::now(),
             retired: false,
+            zeroized: false,
         }));
         map.insert(key.clone(), slot.clone());
         self.active_sessions.store(map.len(), Ordering::Release);
@@ -213,9 +216,33 @@ impl LocalInferenceEngine {
         close_session: bool,
         cancelled: &AtomicBool,
     ) -> Result<LocalInferResult, DaemonError> {
+        self.infer_checked(
+            tenant,
+            caller_uid,
+            session,
+            prompt,
+            max_new_tokens,
+            close_session,
+            cancelled,
+            || false,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn infer_checked(
+        &self,
+        tenant: &TenantId,
+        caller_uid: u32,
+        session: &SessionId,
+        prompt: &str,
+        max_new_tokens: u32,
+        close_session: bool,
+        cancelled: &AtomicBool,
+        blocked: impl Fn() -> bool,
+    ) -> Result<LocalInferResult, DaemonError> {
         let start = Instant::now();
         let check = || {
-            if cancelled.load(Ordering::Acquire)
+            if blocked()
+                || cancelled.load(Ordering::Acquire)
                 || start.elapsed() >= self.config.max_infer_duration
             {
                 Err(Denied)
@@ -341,17 +368,25 @@ impl LocalInferenceEngine {
     // A cancelled request may never have received its worker's completion.
     // Use the engine index itself as the authority for administrative erasure.
     pub(crate) fn wipe_for_admin(&self, t: &TenantId, s: &SessionId) -> bool {
-        let owners: Vec<_> = self
+        self.wipe_matching(t, s, false)
+    }
+    pub(crate) fn drain_for_admin(&self, t: &TenantId, s: &SessionId) -> bool {
+        self.wipe_matching(t, s, true)
+    }
+    fn wipe_matching(&self, t: &TenantId, s: &SessionId, absent_ok: bool) -> bool {
+        let slots: Vec<_> = self
             .sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .filter(|(tenant, _, session)| tenant == t && session == s)
-            .map(|(_, uid, _)| *uid)
+            .iter()
+            .filter(|((tenant, _, session), _)| tenant == t && session == s)
+            .map(|(key, slot)| (key.clone(), slot.clone()))
             .collect();
-        let mut wiped = !owners.is_empty();
-        for uid in owners {
-            wiped &= self.wipe_session(t, uid, s);
+        let mut wiped = absent_ok || !slots.is_empty();
+        for (key, slot) in slots {
+            let mut entry = slot.lock().unwrap_or_else(|e| e.into_inner());
+            wiped &=
+                (absent_ok && entry.retired && entry.zeroized) || self.retire(&key, &mut entry);
         }
         wiped
     }
@@ -428,6 +463,10 @@ pub struct InferenceRouter {
     pub placement_source: Option<Arc<dyn PlacementSource>>,
 }
 impl InferenceRouter {
+    /// Return the relay fence for shared dispatch control.
+    pub fn containment_fence(&self) -> Option<Arc<neuronedge_os_egress::ContainmentFence>> {
+        self.remote_relay.as_ref().map(|r| r.containment_fence())
+    }
     /// Start with local capacity enabled when a model is present.
     pub fn new(
         local: Option<Arc<LocalInferenceEngine>>,
@@ -453,6 +492,22 @@ impl InferenceRouter {
         count: u32,
         close: bool,
     ) -> Result<InferPayload, DaemonError> {
+        self.infer_for_task(None, None, t, caller_uid, s, class, prompt, count, close)
+            .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn infer_for_task(
+        &self,
+        task: Option<&neuronedge_os_types::TaskId>,
+        fence: Option<Arc<neuronedge_os_egress::ContainmentFence>>,
+        t: &TenantId,
+        caller_uid: u32,
+        s: &SessionId,
+        class: DataClass,
+        prompt: &str,
+        count: u32,
+        close: bool,
+    ) -> Result<InferPayload, DaemonError> {
         if let Some(local) = self
             .local
             .as_ref()
@@ -466,8 +521,13 @@ impl InferenceRouter {
             );
             let cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
             let flag = cancel.0.clone();
+            let task = task.cloned();
             return tokio::task::spawn_blocking(move || {
-                l.infer(&t, caller_uid, &s, &p, count, close, &flag)
+                l.infer_checked(&t, caller_uid, &s, &p, count, close, &flag, || {
+                    fence
+                        .as_ref()
+                        .is_some_and(|f| f.is_fenced(&t, task.as_ref(), Some(&s)))
+                })
             })
             .await
             .map_err(|_| Denied)?;
@@ -491,7 +551,7 @@ impl InferenceRouter {
             .placement(t, s, class)
             .await?;
         let response = relay
-            .execute_remote_inference(
+            .send_fenced(
                 &RemoteInferenceRequest {
                     tenant_id: t.clone(),
                     session_id: s.clone(),
@@ -502,6 +562,7 @@ impl InferenceRouter {
                     target_endpoint_id: None,
                 },
                 &evidence,
+                task,
             )
             .await
             .map_err(|error| match error {
@@ -543,4 +604,29 @@ fn poisoned_idle_entry_releases_its_quota() {
     });
     assert!(engine.session(&key(2)).is_ok());
     assert_eq!(engine.active_sessions.load(Ordering::Acquire), 1);
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn admin_drain_accepts_worker_zeroization() {
+    let engine = crate::tests::test_engine(Default::default());
+    let t = TenantId::parse(&format!("ten_{:032x}", 1)).unwrap();
+    let s = SessionId::parse(&format!("sess_{:032x}", 1)).unwrap();
+    engine
+        .infer(&t, 1, &s, "Hello", 1, false, &false.into())
+        .unwrap();
+    let key = (t.clone(), 1, s.clone());
+    let slot = engine.session(&key).unwrap();
+    let mut worker = slot.lock().unwrap();
+    std::thread::scope(|scope| {
+        let drain = scope.spawn(|| engine.drain_for_admin(&t, &s));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&slot) < 3 {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(engine.retire(&key, &mut worker));
+        drop(worker);
+        assert!(drain.join().unwrap());
+    });
 }

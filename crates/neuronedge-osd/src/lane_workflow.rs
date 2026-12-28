@@ -94,7 +94,8 @@ pub(super) fn run(
                     connector_id: "forge".into(),
                     operation_name: "push".into(),
                     credential_slot: CredentialSlot::AuthorizationBearer,
-                    credential_scope: neuronedge_os_policy::CredentialScope::SingleUseOperationScoped,
+                    credential_scope:
+                        neuronedge_os_policy::CredentialScope::SingleUseOperationScoped,
                     credential_version: 1,
                     expires_at_ms: neuronedge_os_types::TimestampMs::new(
                         Clock.now_ms().unwrap().get() + 100000,
@@ -150,6 +151,8 @@ pub(super) fn run(
         let response = tokio::runtime::Handle::current().block_on(tests::request(
             &a.socket,
             ipc::DaemonRequest::ExportReceipts {
+                auditor_nonce_hex: None,
+                snapshot_head_seq: None,
                 after_seq: None,
                 limit: None,
             },
@@ -207,6 +210,8 @@ pub(super) async fn verify(
     let res = tests::request(
         &socket,
         ipc::DaemonRequest::ExportReceipts {
+            auditor_nonce_hex: None,
+            snapshot_head_seq: None,
             after_seq: None,
             limit: None,
         },
@@ -238,27 +243,23 @@ pub(super) async fn verify(
         .arg(file)
         .arg("--trust-anchor")
         .arg(pin)
+        .arg("--allow-unverified-nonce")
         .arg("--strict-confirmed")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     if lost {
-        // Poll revocation through cancellation until it waits for the active
-        // broker call. The server drops the connection only after that point.
+        // Keep TLS open and withhold the response until revocation has drained
+        // the broker. The recorded outcome must remain unknown after a send.
         let registry = daemon.lane_b.as_ref().unwrap().registry;
-        let (ready, wait) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let t = TenantId::parse("org_00000000000000000000000000000001").unwrap();
-            let s = SessionId::parse(&format!("sess_{:032x}", 401)).unwrap();
-            let revoke = registry.revoke_session(&t, &s);
-            tokio::pin!(revoke);
-            tokio::select! {
-                biased;
-                _=&mut revoke=>unreachable!("revocation did not wait for the fenced call"),
-                _=std::future::ready(())=>ready.send(()).unwrap(),
-            }
-            revoke.await.unwrap();
-        });
-        wait.await.unwrap();
+        let t = TenantId::parse("org_00000000000000000000000000000001").unwrap();
+        let s = SessionId::parse(&format!("sess_{:032x}", 401)).unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            registry.revoke_session(&t, &s),
+        )
+        .await
+        .expect("revocation waited for the remote peer")
+        .unwrap();
     }
 }

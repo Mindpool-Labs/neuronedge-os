@@ -20,7 +20,11 @@ pub use adapter::EgressActionAdapter;
 pub use capability::{capability_enable_hardware_challenge, CapabilityHost};
 pub use config::open_trust_anchor;
 pub use daemon::{DaemonError, NeuronEdgeOsDaemon, NeuronEdgeOsDaemonConfig};
-pub use socket::UnixSocketServer;
+pub use socket::{DualSocketServer, SocketPlane, UnixSocketServer};
+/// Default operator endpoint.
+pub const DEFAULT_OPERATOR_SOCKET_PATH: &str = "/run/neuronedge/authority-operator.sock";
+/// Default harness endpoint.
+pub const DEFAULT_AGENT_SOCKET_PATH: &str = "/run/neuronedge/authority-agent.sock";
 
 #[cfg(test)]
 const STANDALONE_FIXTURE: bool = false;

@@ -149,6 +149,10 @@ impl WasmSettings {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Settings {
     #[serde(default)]
+    pub operator_gid: Option<u32>,
+    #[serde(default)]
+    pub uid_groups: BTreeMap<u32, Vec<u32>>,
+    #[serde(default)]
     pub pinned_sim_actuators: BTreeMap<String, task_runtime_core::motion::PinnedSimActuatorConfig>,
     pub local_model: Option<ModelSettings>,
     pub wasm_lane: Option<WasmSettings>,
@@ -522,22 +526,36 @@ impl AdmissionEvidenceSource for LocalObservations {
         self.0.observations(instance).await
     }
 }
-struct LocalRoles(identity::FileIdentitySource);
+pub(crate) struct LocalRoles {
+    source: identity::FileIdentitySource,
+    operator_gid: Option<u32>,
+    uid_groups: BTreeMap<u32, Vec<u32>>,
+    supplementary_gids: BTreeSet<u32>,
+    validated: std::sync::Mutex<Option<RoleMap>>,
+}
 #[async_trait::async_trait]
 impl IdentitySource for LocalRoles {
     fn capabilities(&self) -> Capabilities {
-        self.0.capabilities()
+        self.source.capabilities()
     }
     async fn role_map(&self) -> Result<RoleMap, ReasonCode> {
-        check_source(&self.0.path)?;
-        self.0.role_map().await
+        check_source(&self.source.path)?;
+        let map = self.source.role_map().await?;
+        let mut validated = self
+            .validated
+            .lock()
+            .map_err(|_| ReasonCode::AuthorityDenied)?;
+        if validated.as_ref() != Some(&map) {
+            self.validate(&map)
+                .map_err(|_| ReasonCode::AuthorityDenied)?;
+            *validated = Some(map.clone());
+        }
+        Ok(map)
     }
 }
-pub(crate) fn adapters(dir: &Path) -> Result<Adapters, DaemonError> {
+pub(crate) fn adapters(dir: &Path, identity: Arc<LocalRoles>) -> Result<Adapters, DaemonError> {
     Ok(Adapters {
-        identity: Arc::new(LocalRoles(identity::FileIdentitySource {
-            path: dir.join("role-map.toml"),
-        })),
+        identity,
         policy: Arc::new(LocalPolicy(policy::FilePolicySource {
             dir: dir.join("policies"),
         })),
@@ -644,11 +662,13 @@ pub fn open_trust_anchor(path: &Path) -> std::io::Result<fs::File> {
     let uid = rustix::process::geteuid().as_raw();
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let mut dir = fs::File::from(open("/", flags | OFlags::DIRECTORY, Mode::empty())?);
+    let mut prefix = PathBuf::from("/");
     let mut parts = path.components().skip(1).peekable();
     while let Some(part) = parts.next() {
         let Component::Normal(name) = part else {
             return Err(denied());
         };
+        prefix.push(name);
         let last = parts.peek().is_none();
         let file = fs::File::from(openat(
             &dir,
@@ -670,10 +690,99 @@ pub fn open_trust_anchor(path: &Path) -> std::io::Result<fs::File> {
             }
             return Ok(file);
         }
-        if m.mode() & 0o022 != 0 && (m.mode() & 0o1000 == 0 || parts.clone().count() == 1) {
+        if m.mode() & 0o022 != 0
+            && (m.mode() & 0o1000 == 0
+                || parts.clone().count() == 1
+                || !(prefix == Path::new("/tmp") || prefix == Path::new("/private/tmp")))
+        {
             return Err(denied());
         }
         dir = file;
     }
     Err(denied())
+}
+
+impl Settings {
+    pub(crate) fn roles(&self) -> Result<Arc<LocalRoles>, DaemonError> {
+        let path = protected_directory(&self.sources_dir)?.join("role-map.toml");
+        Ok(Arc::new(LocalRoles {
+            source: identity::FileIdentitySource { path },
+            operator_gid: self.operator_gid,
+            uid_groups: self.uid_groups.clone(),
+            supplementary_gids: self.supplementary_gids.clone(),
+            validated: Default::default(),
+        }))
+    }
+    pub(crate) fn validate_roles(&self) -> Result<Arc<LocalRoles>, DaemonError> {
+        let source = self.roles()?;
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .build()?
+                        .block_on(source.role_map())
+                        .map_err(|_| Denied)
+                })
+                .join()
+                .map_err(|_| Denied)
+        })??;
+        Ok(source)
+    }
+}
+impl LocalRoles {
+    fn validate(&self, map: &RoleMap) -> Result<(), DaemonError> {
+        let mut seen = BTreeSet::new();
+        for entry in &map.entries {
+            if !seen.insert(entry.uid) {
+                return Err(Denied);
+            }
+            if entry.roles.contains(&Role::RuntimeAdministrator)
+                && entry
+                    .person_subject
+                    .as_ref()
+                    .is_none_or(|s| s.trim().is_empty())
+            {
+                return Err(Denied);
+            }
+            if !entry.roles.contains(&Role::HarnessBridge) {
+                continue;
+            }
+            if entry.roles.len() != 1 {
+                return Err(Denied);
+            }
+            let gid = self.operator_gid.filter(|g| *g != u32::MAX).ok_or(Denied)?;
+            let uid = entry.uid;
+            if self.uid_groups.get(&uid).is_some_and(|v| v.contains(&gid)) {
+                return Err(Denied);
+            }
+            if uid == rustix::process::geteuid().as_raw()
+                && (self.supplementary_gids.contains(&gid)
+                    || rustix::process::getegid().as_raw() == gid
+                    || rustix::process::getgid().as_raw() == gid
+                    || rustix::process::getgroups()
+                        .map_err(|_| Denied)?
+                        .iter()
+                        .any(|g| g.as_raw() == gid))
+            {
+                return Err(Denied);
+            }
+            // Query the system account database including the primary group.
+            let groups = std::process::Command::new("/usr/bin/id")
+                .env_clear()
+                .arg("-G")
+                .arg(uid.to_string())
+                .output()
+                .map_err(|_| Denied)?;
+            let ids = std::str::from_utf8(&groups.stdout)
+                .map_err(|_| Denied)?
+                .split_whitespace()
+                .map(str::parse::<u32>)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| Denied)?;
+            if !groups.status.success() || ids.is_empty() || ids.contains(&gid) {
+                return Err(Denied);
+            }
+        }
+        Ok(())
+    }
 }

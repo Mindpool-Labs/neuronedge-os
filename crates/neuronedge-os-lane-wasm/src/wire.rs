@@ -172,9 +172,9 @@ pub(crate) async fn send(
 }
 #[cfg(test)]
 mod tests {
-    use super::*;
     #[test]
     fn rejects_oversized_and_truncated_frames() {
+        use super::*;
         for n in [0, 5, MAX_WORKER_FRAME_BYTES + 1] {
             assert!(matches!(
                 read_frame::<WorkerToBroker>(&((n as u32).to_be_bytes())[..]),

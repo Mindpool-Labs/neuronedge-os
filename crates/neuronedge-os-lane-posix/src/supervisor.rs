@@ -87,6 +87,35 @@ impl RevocationRegistry {
             .insert((e.session.clone(), e.handle.clone()), Arc::downgrade(e));
         Ok(())
     }
+    /// Register a supervised execution before the test guest connects.
+    #[cfg(feature = "test-driver")]
+    pub fn register_test_execution(
+        &self,
+        tenant: TenantId,
+        session: SessionId,
+    ) -> Result<Arc<Execution>> {
+        let dir = private_dir()?.keep();
+        let execution = Arc::new(Execution {
+            tenant,
+            session,
+            gate: None,
+            staged: AtomicU64::new(0),
+            in_flight: RwLock::new(()),
+            handle: "handle".into(),
+            deadline: Instant::now() + Duration::from_secs(60),
+            cancelled: AtomicBool::new(false),
+            cancellation: Default::default(),
+            backend_connected: AtomicBool::new(false),
+            resources: Mutex::new(Resources {
+                dirs: vec![dir.clone()],
+                ..Default::default()
+            }),
+            dispatch_lock: Mutex::new(()),
+            path: dir,
+        });
+        self.register(&execution)?;
+        Ok(execution)
+    }
     /// A configured supervisor alone does not prove the driver can launch.
     /// Count only validated VM drivers with an established guest connection.
     pub fn has_live_backend(&self) -> bool {
@@ -170,7 +199,11 @@ impl RevocationRegistry {
         for e in running {
             // As in the watchdog, never hold the barrier across cleanup.
             drop(e.in_flight.write().await);
-            if let Err(err) = e.cleanup() {
+            // Cleanup can wait for a synchronous runtime dispatch to unwind.
+            if let Err(err) = tokio::task::spawn_blocking(move || e.cleanup())
+                .await
+                .unwrap_or(Err(Stopped))
+            {
                 result = Err(err)
             }
         }
@@ -194,6 +227,7 @@ pub struct Execution {
     handle: String,
     deadline: Instant,
     cancelled: AtomicBool,
+    cancellation: tokio::sync::Notify,
     backend_connected: AtomicBool,
     resources: Mutex<Resources>,
     dispatch_lock: Mutex<()>,
@@ -344,8 +378,15 @@ impl Execution {
         thread::sleep(Duration::from_millis(5));
         Ok(())
     }
+    pub(crate) async fn cancelled(&self) {
+        let signal = self.cancellation.notified();
+        if !self.cancelled.load(Ordering::Acquire) {
+            signal.await;
+        }
+    }
     fn kill(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        self.cancellation.notify_waiters();
         let mut r = self.resources.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(s) = r.socket.take() {
             let _ = s.shutdown(Shutdown::Both);
@@ -552,6 +593,7 @@ impl PosixLaneSupervisor<'_> {
             handle: handle.into(),
             deadline,
             cancelled: AtomicBool::new(false),
+            cancellation: Default::default(),
             backend_connected: AtomicBool::new(false),
             path: dir.path().into(),
             resources: Mutex::new(Resources {
@@ -677,6 +719,7 @@ mod tests {
             handle: "handle".into(),
             deadline: Instant::now() + Duration::from_secs(60),
             cancelled: AtomicBool::new(false),
+            cancellation: Default::default(),
             backend_connected: AtomicBool::new(false),
             resources: Mutex::new(Resources {
                 dirs: vec![dir.clone()],

@@ -225,7 +225,7 @@ async fn live_signed_pack_and_held_mutation() {
     private(
         &dir.path().join("role-map.toml"),
         format!(
-            "[[entries]]\nuid={}\nroles=[\"runtime_administrator\"]\norg_ids=[\"{}\"]\n",
+            "[[entries]]\nuid={}\nroles=[\"runtime_administrator\"]\nperson_subject=\"local:operator-4\"\norg_ids=[\"{}\"]\n",
             uid(),
             tenant(1).as_str()
         )

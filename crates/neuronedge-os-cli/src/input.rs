@@ -107,7 +107,10 @@ pub(crate) fn read_anchor_json<T: DeserializeOwned>(
     decode(&read_file(file, limit)?)
 }
 
-fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, InputError> {
+pub(crate) fn anchor_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, InputError> {
+    read_file(neuronedge_osd::open_trust_anchor(path)?, limit)
+}
+pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, InputError> {
     // serde_json messages can quote input values, so report only the position.
     serde_json::from_slice(bytes).map_err(|e| InputError::Json {
         line: e.line(),

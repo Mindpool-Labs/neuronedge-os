@@ -7,7 +7,9 @@
 
 pub mod client;
 pub mod input;
+mod operator;
 mod render;
+use operator::{ApprovalCommand, ReceiptCommand};
 pub mod verify;
 
 use clap::{ArgGroup, Args, Parser, Subcommand};
@@ -51,6 +53,12 @@ pub struct CommandOutput {
 /// Command failure outside receipt verification.
 #[derive(Debug, thiserror::Error)]
 pub enum CliError {
+    /// A bundle could not be saved.
+    #[error("cannot save receipt export: {0}")]
+    Save(#[from] std::io::Error),
+    /// The pending action differs from the operator inspection.
+    #[error("approval digest or nonce differs from the inspected action")]
+    StaleInspection,
     /// Invalid inference input or model.
     #[error("inference input or model refused")]
     Inference,
@@ -99,6 +107,8 @@ pub enum CliError {
 impl CliError {
     fn code(&self) -> &str {
         match self {
+            Self::Save(_) => "save_failed",
+            Self::StaleInspection => "stale_inspection",
             Self::SelfTest(_) => "self_test_failed",
             Self::NoTrustSource => "no_trust_source",
             Self::TrustAnchor(_) => "trust_anchor_refused",
@@ -128,6 +138,27 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Stop a task and revoke its session.
+    Contain {
+        #[command(flatten)]
+        daemon: Daemon,
+        #[command(flatten)]
+        owner: Owner,
+        #[arg(long)]
+        task: String,
+        #[arg(long,value_parser=non_blank)]
+        reason: String,
+    },
+    /// Pending action decisions.
+    Approval {
+        #[command(subcommand)]
+        command: ApprovalCommand,
+    },
+    /// Export signed evidence.
+    Receipt {
+        #[command(subcommand)]
+        command: ReceiptCommand,
+    },
     /// Query the loaded model.
     Model {
         #[command(subcommand)]
@@ -180,7 +211,7 @@ enum Command {
     /// Verify an exported receipt chain offline.
     #[command(
         after_help = "Exit codes: 0 verified against the trust anchor, 2 evidence rejected, \
-        3 unconfirmed suffix with --strict-confirmed, 4 self-consistent but NOT authenticated, \
+        3 unconfirmed suffix unless --allow-unconfirmed, 4 self-consistent but NOT authenticated, \
         1 other failure, 64 usage error.",
         group = ArgGroup::new("trust").required(true)
     )]
@@ -197,6 +228,14 @@ enum Command {
         /// Fail when any entry lacks checkpoint coverage.
         #[arg(long)]
         strict_confirmed: bool,
+        #[arg(long)]
+        expected_nonce: Option<String>,
+        #[arg(long)]
+        allow_unverified_nonce: bool,
+        #[arg(long, conflicts_with = "strict_confirmed")]
+        allow_unconfirmed: bool,
+        #[arg(long)]
+        allow_stale: bool,
         #[command(flatten)]
         format: Format,
     },
@@ -220,20 +259,15 @@ enum Command {
         command: GrantCommand,
     },
     /// Submit a hardware-key approval.
-    #[command(group = ArgGroup::new("nonce_source").required(true))]
     Approve {
         #[command(flatten)]
         daemon: Daemon,
         /// Pending approval identifier.
         #[arg(long, value_parser = non_blank)]
         approval_id: String,
-        /// Challenge nonce from the pending approval. Visible to other local processes, so
-        /// prefer --nonce-file.
-        #[arg(long, value_parser = non_blank, group = "nonce_source")]
-        nonce: Option<String>,
-        /// File holding the challenge nonce (recommended).
-        #[arg(long, group = "nonce_source")]
-        nonce_file: Option<PathBuf>,
+        /// File holding the challenge nonce.
+        #[arg(long)]
+        nonce_file: PathBuf,
         /// Idempotency key. Reuse it when retrying the same approval.
         #[arg(long, value_parser = non_blank)]
         idempotency_key: String,
@@ -256,8 +290,8 @@ struct InferenceConnection {
     /// UID of the daemon service. Defaults to the current effective UID.
     #[arg(long)]
     expected_daemon_uid: Option<u32>,
-    #[arg(long, default_value = "/run/neuronedge-os/neuronedge-osd.sock")]
-    socket: PathBuf,
+    #[arg(long)]
+    socket: Option<PathBuf>,
     #[command(flatten)]
     format: Format,
 }
@@ -337,6 +371,13 @@ enum GrantCommand {
 
 #[derive(Subcommand)]
 enum CapabilityCommand {
+    /// Request a hardware challenge.
+    Challenge {
+        #[command(flatten)]
+        daemon: Daemon,
+        #[arg(long,value_parser=non_blank)]
+        pack_id: String,
+    },
     /// List registered packs.
     List {
         #[command(flatten)]
@@ -373,7 +414,7 @@ struct Format {
 #[derive(Args)]
 struct Daemon {
     /// Daemon Unix socket.
-    #[arg(long)]
+    #[arg(long,default_value=neuronedge_osd::DEFAULT_OPERATOR_SOCKET_PATH)]
     socket: PathBuf,
     /// UID the daemon must run as. Defaults to the current effective UID.
     #[arg(long)]
@@ -427,13 +468,25 @@ impl Command {
             Self::Bench { format, .. }
             | Self::VerifyReceipt { format, .. }
             | Self::Status { format, .. } => format.json,
-            Self::Approve { daemon, .. }
+            Self::Contain { daemon, .. }
+            | Self::Approval {
+                command:
+                    ApprovalCommand::List { daemon, .. }
+                    | ApprovalCommand::Inspect { daemon, .. }
+                    | ApprovalCommand::Approve { daemon, .. }
+                    | ApprovalCommand::Deny { daemon, .. },
+            }
+            | Self::Receipt {
+                command: ReceiptCommand::Export { daemon, .. },
+            }
+            | Self::Approve { daemon, .. }
             | Self::Grant {
                 command: GrantCommand::Inspect { daemon, .. },
             }
             | Self::Capability {
                 command:
-                    CapabilityCommand::List { daemon }
+                    CapabilityCommand::Challenge { daemon, .. }
+                    | CapabilityCommand::List { daemon }
                     | CapabilityCommand::Enable { daemon, .. }
                     | CapabilityCommand::Disable { daemon, .. },
             } => daemon.format.json,
@@ -597,6 +650,10 @@ fn read_nonce(path: &Path) -> Result<String, CliError> {
 /// Describe a daemon error code. The peer's own text could carry submitted secrets.
 fn refusal(code: &str) -> CliError {
     let (code, message) = match code {
+        "session_contained" => ("session_contained", "session contained"),
+        "checkpoint_unavailable" => ("checkpoint_unavailable", "checkpoint unavailable"),
+        "stale_inspection" => ("stale_inspection", "inspect the action again"),
+        "unsupported_capability" => ("unsupported_capability", "unsupported capability"),
         "outcome_unknown_after_send" => (
             "outcome_unknown_after_send",
             "remote inference may have run. Check the outcome before retrying",
@@ -688,10 +745,21 @@ fn set_capability(
 
 fn execute(command: Command, json: bool) -> Result<(String, u8), CliError> {
     let text = match command {
+        Command::Contain {
+            daemon,
+            owner,
+            task,
+            reason,
+        } => return operator::contain(daemon, owner, task, reason, json),
+        Command::Approval { command } => return operator::approval(command, json),
+        Command::Receipt { command } => operator::export(command, json)?,
         Command::Model {
             command: ModelCommand::Status { connection },
         } => match call(
-            &connection.socket,
+            connection
+                .socket
+                .as_deref()
+                .unwrap_or_else(|| Path::new(neuronedge_osd::DEFAULT_OPERATOR_SOCKET_PATH)),
             connection.expected_daemon_uid,
             &DaemonRequest::ModelStatus {},
         )? {
@@ -703,7 +771,10 @@ fn execute(command: Command, json: bool) -> Result<(String, u8), CliError> {
         } => {
             let (tenant_id, session_id) = owner.parse()?;
             let response = call(
-                &connection.socket,
+                connection
+                    .socket
+                    .as_deref()
+                    .unwrap_or_else(|| Path::new(neuronedge_osd::DEFAULT_OPERATOR_SOCKET_PATH)),
                 connection.expected_daemon_uid,
                 &DaemonRequest::RevokeLaneSession {
                     tenant_id: tenant_id.clone(),
@@ -725,7 +796,10 @@ fn execute(command: Command, json: bool) -> Result<(String, u8), CliError> {
         } => {
             let (tenant_id, session_id) = owner.parse()?;
             match call(
-                &connection.socket,
+                connection
+                    .socket
+                    .as_deref()
+                    .unwrap_or_else(|| Path::new(neuronedge_osd::DEFAULT_OPERATOR_SOCKET_PATH)),
                 connection.expected_daemon_uid,
                 &DaemonRequest::WipeSession {
                     tenant_id,
@@ -770,7 +844,10 @@ fn execute(command: Command, json: bool) -> Result<(String, u8), CliError> {
                 Class::LocalOnly => DataClass::LocalOnly,
             };
             match call(
-                &connection.socket,
+                connection
+                    .socket
+                    .as_deref()
+                    .unwrap_or_else(|| Path::new(neuronedge_osd::DEFAULT_AGENT_SOCKET_PATH)),
                 connection.expected_daemon_uid,
                 &DaemonRequest::Infer {
                     tenant_id,
@@ -819,21 +896,49 @@ fn execute(command: Command, json: bool) -> Result<(String, u8), CliError> {
             trust_anchor,
             unpinned_consistency_check,
             strict_confirmed,
+            expected_nonce,
+            allow_unverified_nonce,
+            allow_unconfirmed,
+            allow_stale,
             ..
         } => {
-            let anchor = trust_anchor
+            use neuronedge_os_crypto_traits::Hasher;
+            let bytes = trust_anchor
                 .as_deref()
-                .map(verify::read_trust_anchor)
+                .map(|p| input::anchor_bytes(p, verify::MAX_TRUST_ANCHOR_BYTES))
                 .transpose()
                 .map_err(CliError::TrustAnchor)?;
-            // The parser requires exactly one trust source. Never fall back to unpinned here.
+            let anchor: Option<verify::TrustAnchorFile> = bytes
+                .as_deref()
+                .map(input::decode)
+                .transpose()
+                .map_err(CliError::TrustAnchor)?;
             let trust = match &anchor {
-                Some(anchor) => Trust::Pinned(anchor),
+                Some(a) => Trust::Pinned(a),
                 None if unpinned_consistency_check => Trust::UnpinnedConsistencyCheck,
                 None => return Err(CliError::NoTrustSource),
             };
-            let report = verify::verify_receipt_bundle_file(&bundle, trust)?;
-            let exit = report.exit_code(strict_confirmed);
+            let mut report = verify::verify_file(
+                &bundle,
+                trust,
+                expected_nonce.as_deref(),
+                allow_unverified_nonce,
+            )?;
+            report.trust_anchor_sha256 =
+                bytes.map(|b| hex::encode(neuronedge_os_crypto_fips::FipsHasher.sha256(&b)));
+            if !allow_stale
+                && anchor.is_some()
+                && !report.freshness_checked
+                && matches!(
+                    report.status,
+                    verify::Outcome::Verified | verify::Outcome::VerifiedWithUnconfirmedSuffix
+                )
+            {
+                report.status = verify::Outcome::Invalid;
+                report.reason =
+                    Some("trust anchor needs a freshness bound or --allow-stale".into());
+            }
+            let exit = report.exit_code(strict_confirmed || !allow_unconfirmed);
             return Ok((emit(json, &report, render::receipt)?, exit));
         }
         Command::Status {
@@ -874,39 +979,29 @@ fn execute(command: Command, json: bool) -> Result<(String, u8), CliError> {
         Command::Approve {
             daemon,
             approval_id,
-            nonce,
             nonce_file,
             idempotency_key,
             expires_at,
             assertion_file,
-        } => {
-            // The parser requires exactly one nonce source.
-            let nonce = match (nonce, nonce_file) {
-                (Some(nonce), _) => nonce,
-                (None, Some(path)) => read_nonce(&path)?,
-                (None, None) => return Err(CliError::InvalidNonce),
-            };
-            let request = DaemonRequest::Approve {
-                approval_id: approval_id.clone(),
-                nonce_echo: nonce.clone(),
-                request_idempotency_key: idempotency_key,
-                expires_at,
-                hardware_assertion: assertion(&assertion_file)?,
-            };
-            match call_daemon(&daemon, &request)? {
-                ResponsePayload::Approved(a)
-                    if a.approval_id == approval_id
-                        && is_digest(&a.binding_digest)
-                        && utc_timestamp(&a.approved_at).is_ok()
-                        && non_blank(&a.approver).is_ok()
-                        && !echoes(&a.approver, &nonce) =>
-                {
-                    emit(json, &a, render::approved)?
-                }
-                _ => return Err(CliError::ResponseMismatch),
-            }
-        }
+        } => submit_approval(
+            daemon,
+            approval_id,
+            read_nonce(&nonce_file)?,
+            idempotency_key,
+            expires_at,
+            assertion_file,
+            json,
+        )?,
         Command::Capability { command } => match command {
+            CapabilityCommand::Challenge { daemon, pack_id } => {
+                let response =
+                    call_daemon(&daemon, &DaemonRequest::CapabilityChallenge { pack_id })?;
+                if !matches!(&response,ResponsePayload::CapabilityChallenge{challenge,..} if !challenge.is_empty())
+                {
+                    return Err(CliError::ResponseMismatch);
+                }
+                emit(json, &response, render::operator)?
+            }
             CapabilityCommand::List { daemon } => {
                 match call_daemon(&daemon, &DaemonRequest::CapabilityList {})? {
                     ResponsePayload::Capabilities {
@@ -1018,4 +1113,34 @@ fn benchmark(
         decode_tokens: report.decode_tokens,
         decode_tok_per_sec: report.decode_tok_per_sec,
     })
+}
+
+fn submit_approval(
+    daemon: Daemon,
+    approval_id: String,
+    nonce: String,
+    idempotency_key: String,
+    expires_at: String,
+    assertion_file: PathBuf,
+    json: bool,
+) -> Result<String, CliError> {
+    let request = DaemonRequest::Approve {
+        approval_id: approval_id.clone(),
+        nonce_echo: nonce.clone(),
+        request_idempotency_key: idempotency_key,
+        expires_at,
+        hardware_assertion: assertion(&assertion_file)?,
+    };
+    match call_daemon(&daemon, &request)? {
+        ResponsePayload::Approved(a)
+            if a.approval_id == approval_id
+                && is_digest(&a.binding_digest)
+                && utc_timestamp(&a.approved_at).is_ok()
+                && non_blank(&a.approver).is_ok()
+                && !echoes(&a.approver, &nonce) =>
+        {
+            emit(json, &a, render::approved)
+        }
+        _ => Err(CliError::ResponseMismatch),
+    }
 }

@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 #![allow(clippy::unwrap_used)]
+pub use egress_support::ContainmentFence;
 pub use egress_support::{project_json_response, EgressError, SecretScrubber};
 pub use egress_support::{
     AttestedInferenceRelay, RemoteAttestationEvidence, RemoteInferenceRequest,
@@ -42,4 +43,9 @@ pub fn issue(
     vault
         .issue_fixture(meta, bytes, &neuronedge_os_crypto_fips::FipsCsprng)
         .unwrap()
+}
+
+/// Count resident placeholders in the loopback vault.
+pub fn resident_placeholders(vault: &SecretVault) -> usize {
+    vault.counts().unwrap().0
 }

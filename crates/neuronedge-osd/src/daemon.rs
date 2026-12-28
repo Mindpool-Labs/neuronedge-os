@@ -1,4 +1,5 @@
 //! One local authority with independent checkpoint custody.
+use crate::SocketPlane;
 use crate::{
     config::{self, Settings},
     coordinator::Client,
@@ -13,7 +14,8 @@ use neuronedge_os_egress::{
 use neuronedge_os_sandbox::{
     self as sandbox, ConfinementPolicy, ConfinementReport, PlatformPosture,
 };
-use neuronedge_os_types::{SessionId, TenantId};
+use neuronedge_os_types::{OperatorErrorCode, SessionId, TaskId, TenantId};
+mod containment;
 use std::{
     collections::BTreeMap,
     fmt,
@@ -34,6 +36,9 @@ use DaemonError::Denied;
 /// Stable errors. No provider message or peer data crosses IPC.
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
+    /// Details for an authorized operator.
+    #[error("operator request failed")]
+    Operator(OperatorErrorCode),
     /// An input, authorization, or trust check failed.
     #[error("request denied")]
     Denied,
@@ -57,6 +62,7 @@ impl From<DaemonError> for DaemonResponse {
     fn from(e: DaemonError) -> Self {
         DaemonResponse::Err {
             code: match e {
+                DaemonError::Operator(code) => code.wire(),
                 DaemonError::ToolDisabled => "untrusted_tool_launch_disabled_in_phase0",
                 DaemonError::OutcomeUnknownAfterSend => "outcome_unknown_after_send",
                 _ => "request_denied",
@@ -164,6 +170,8 @@ struct Tombstone {
 }
 #[derive(Default)]
 struct Sessions {
+    active_session_tasks: BTreeMap<SessionKey, TaskId>,
+    closing: std::collections::BTreeSet<SessionKey>,
     owners: BTreeMap<SessionKey, Owner>,
     // Keep the former UID for a subsequent explicit local wipe.
     revoked: BTreeMap<SessionKey, Tombstone>,
@@ -230,6 +238,7 @@ pub struct NeuronEdgeOsDaemon {
     report: Option<ConfinementReport>,
     fips: FipsStatus,
 
+    pub(crate) operator_gid: Option<u32>,
     broker: Arc<EgressBroker>,
     vault: Arc<SecretVault>,
     host: CapabilityHost,
@@ -257,6 +266,7 @@ impl NeuronEdgeOsDaemon {
         config: NeuronEdgeOsDaemonConfig,
         configure: impl FnOnce(&Store, &mut task_runtime_runtime::runtime::Adapters, &mut RuntimeConfig),
     ) -> Result<Self, DaemonError> {
+        let roles = config.settings.validate_roles()?;
         SecretRegistry::install_panic_wipe_hook();
         let policy = if cfg!(feature = "fips") {
             FipsPolicy::Required
@@ -326,7 +336,7 @@ impl NeuronEdgeOsDaemon {
             return Err(Denied);
         }
         let sources = config::protected_directory(&s.sources_dir)?;
-        let mut adapters = config::adapters(&sources)?;
+        let mut adapters = config::adapters(&sources, roles)?;
         let harness_command = match config.edge_workspace {
             Some(workspace) if !config.pinned_sim_actuators.is_empty() => {
                 adapters.workspace = workspace.adapter;
@@ -442,7 +452,17 @@ impl NeuronEdgeOsDaemon {
             vault
         };
         let vault = Arc::new(vault);
-        let broker = EgressBroker::new(config.connectors, vault.clone(), policy, config.tls_roots);
+        let fence = inference_router
+            .as_ref()
+            .and_then(|r| r.containment_fence())
+            .unwrap_or_default();
+        let broker = EgressBroker::new_with_fence(
+            config.connectors,
+            vault.clone(),
+            policy,
+            config.tls_roots,
+            fence,
+        );
         #[cfg(test)]
         let broker = {
             let mut broker = broker;
@@ -484,6 +504,7 @@ impl NeuronEdgeOsDaemon {
             runtime.attach_coordinator(Arc::new(Client::new(&c)?))?
         }
         let mut daemon = Self {
+            operator_gid: s.operator_gid,
             broker,
             lane_a: config.lane_a,
             lane_b: config.lane_b,
@@ -524,6 +545,7 @@ impl NeuronEdgeOsDaemon {
                         }
                         daemon.validate_startup(&ledger, &identity.1).await?;
                         daemon.host.set_identity(identity);
+                        daemon.recover_sessions().await?;
                         daemon.runtime.recover().await?;
                         Ok::<(), DaemonError>(())
                     })
@@ -573,10 +595,8 @@ impl NeuronEdgeOsDaemon {
         // Serialize issuance with publication of the tombstone. Revocation
         // then removes every placeholder issued before that point.
         let sessions = self.sessions.lock().map_err(|_| Denied)?;
-        if sessions
-            .revoked
-            .contains_key(&(meta.tenant_id.clone(), meta.session_id.clone()))
-        {
+        let key = (meta.tenant_id.clone(), meta.session_id.clone());
+        if sessions.revoked.contains_key(&key) || sessions.closing.contains(&key) {
             return Err(Denied);
         }
         match secret {
@@ -641,7 +661,7 @@ impl NeuronEdgeOsDaemon {
 
     fn try_admit(&self, key: &SessionKey, uid: u32) -> Result<Option<Admission<'_>>, DaemonError> {
         let mut sessions = self.session_state()?;
-        if sessions.revoked.contains_key(key) {
+        if sessions.revoked.contains_key(key) || sessions.closing.contains(key) {
             return Err(Denied);
         }
         if let Some(owner) = sessions.owners.get_mut(key) {
@@ -665,73 +685,355 @@ impl NeuronEdgeOsDaemon {
         }))
     }
 
+    pub(crate) async fn is_runtime_admin(&self, uid: u32) -> bool {
+        self.runtime
+            .peer(&Principal { uid })
+            .await
+            .is_ok_and(|p| p.roles.contains(&Role::RuntimeAdministrator))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_counts(&self) -> (usize, usize, usize) {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            sessions.owners.len(),
+            sessions.active_session_tasks.len(),
+            sessions.revoked.len(),
+        )
+    }
+
     /// Handle a request for a kernel-identified peer.
     pub async fn handle_request(&self, caller_uid: u32, req: DaemonRequest) -> DaemonResponse {
-        let method = req.method();
-        let result = self.dispatch(Principal { uid: caller_uid }, req).await;
-        if result.is_ok() {
-            tracing::info!(caller_uid, method, outcome = "ok", "IPC decision");
-        } else if matches!(result, Err(DaemonError::OutcomeUnknownAfterSend)) {
-            tracing::warn!(
-                caller_uid,
-                method,
-                outcome = "unknown_after_send",
-                "IPC decision"
-            );
+        let plane = if self
+            .runtime
+            .peer(&Principal { uid: caller_uid })
+            .await
+            .is_ok_and(|p| p.roles.contains(&Role::HarnessBridge))
+        {
+            SocketPlane::Agent
         } else {
-            tracing::warn!(caller_uid, method, outcome = "denied", "IPC decision");
-        }
+            SocketPlane::Operator
+        };
+        self.handle_request_on_plane(plane, caller_uid, req).await
+    }
+    /// Authorize a kernel peer on the listener that accepted the request.
+    pub async fn handle_request_on_plane(
+        &self,
+        plane: SocketPlane,
+        caller_uid: u32,
+        req: DaemonRequest,
+    ) -> DaemonResponse {
+        let method = req.method();
+        let result = self
+            .dispatch(plane, Principal { uid: caller_uid }, req)
+            .await;
+        let outcome = match &result {
+            Ok(_) => "ok",
+            Err(DaemonError::OutcomeUnknownAfterSend) => "unknown_after_send",
+            Err(_) => "denied",
+        };
+        tracing::info!(caller_uid, method, outcome, "IPC decision");
         match result {
             Ok(payload) => DaemonResponse::Ok { payload },
+            Err(_) if plane == SocketPlane::Agent => Denied.into(),
             Err(e) => e.into(),
         }
     }
     async fn dispatch(
         &self,
+        plane: SocketPlane,
         p: Principal,
         req: DaemonRequest,
     ) -> Result<ResponsePayload, DaemonError> {
         use DaemonRequest::*;
         let peer = self.runtime.peer(&p).await?;
-        if peer.roles.is_empty() {
+        let admin = peer.roles.contains(&Role::RuntimeAdministrator);
+        let harness = peer.roles.contains(&Role::HarnessBridge);
+        let audit = peer.roles.contains(&Role::AuditConsumer);
+        let issuer = peer.roles.contains(&Role::Issuer);
+        let scoped = |t: &TenantId| peer.org_ids.iter().any(|o| o.as_str() == t.as_str());
+        let agent = plane == SocketPlane::Agent;
+        if agent != harness || (harness && peer.roles.len() != 1) || peer.roles.is_empty() {
             return Err(Denied);
         }
-        let admin = peer.roles.contains(&Role::RuntimeAdministrator);
-        match &req {
-            Status {} | CapabilityList {} | ExportReceipts { .. }
-                if !admin && !peer.roles.contains(&Role::AuditConsumer) =>
-            {
-                return Err(Denied)
+        let allowed = match &req {
+            OpenSession { tenant_id, .. }
+            | CloseSession { tenant_id, .. }
+            | Infer { tenant_id, .. }
+            | RunWasmTool { tenant_id, .. } => agent && scoped(tenant_id),
+            WipeSession { tenant_id, .. } | RevokeLaneSession { tenant_id, .. } => {
+                (agent || admin) && scoped(tenant_id)
             }
-            CapabilityChallenge { .. } | CapabilityEnable { .. } | CapabilityDisable { .. }
-                if !admin =>
-            {
-                return Err(Denied)
+            ContainSession { tenant_id, .. } => admin && scoped(tenant_id),
+            CapabilityChallenge { .. } | CapabilityDisable { .. } | CapabilityEnable { .. } => {
+                admin
             }
-            Infer { tenant_id, .. }
-            | WipeSession { tenant_id, .. }
-            | RunWasmTool { tenant_id, .. }
-            | RevokeLaneSession { tenant_id, .. } => {
-                let org = Id::parse(tenant_id.as_str()).map_err(|_| Denied)?;
-                if !peer.org_ids.contains(&org)
-                    || !(admin || peer.roles.contains(&Role::HarnessBridge))
-                {
+            ApprovalList { .. } | ApprovalInspect { .. } | Approve { .. } | ApprovalDeny { .. } => {
+                peer.roles.contains(&Role::Approver)
+            }
+            TaskCreate { org_id, .. } => {
+                issuer && peer.org_ids.iter().any(|o| o.as_str() == org_id)
+            }
+            TaskStart { .. } => issuer,
+            GrantInspect { .. } => admin || audit || issuer,
+            ModelStatus {}
+            | Status {}
+            | CapabilityList {}
+            | ExportReceipts { .. }
+            | LaunchUntrustedTool { .. } => admin || audit,
+        };
+        if !allowed {
+            return Err(Denied);
+        }
+        let boot = self.runtime.boot_session_epoch();
+        // Pin the caller before validation. A successful clean close cannot
+        // race a validated request that has not yet acquired its slot.
+        let admission = match &req {
+            Infer {
+                tenant_id,
+                session_id,
+                ..
+            }
+            | RunWasmTool {
+                tenant_id,
+                session_id,
+                ..
+            } => Some(
+                self.admit((tenant_id.clone(), session_id.clone()), p.uid)
+                    .await?,
+            ),
+            _ => None,
+        };
+        let task = match &req {
+            Infer {
+                tenant_id,
+                session_id,
+                ..
+            }
+            | RunWasmTool {
+                tenant_id,
+                session_id,
+                ..
+            }
+            | CloseSession {
+                tenant_id,
+                session_id,
+            } => {
+                let s = self
+                    .runtime
+                    .validate_active_session(&p, tenant_id, session_id, boot)
+                    .await?;
+                if self.broker.containment_fence().is_fenced(
+                    tenant_id,
+                    Some(&s.task_id),
+                    Some(session_id),
+                ) {
                     return Err(Denied);
                 }
+                Some(s.task_id)
             }
-            _ => {}
-        }
+            _ => None,
+        };
+        let id = |s: &str| Id::parse(s).map_err(|_| Denied);
         match req {
-            RunWasmTool {
-                ref tenant_id,
-                ref session_id,
+            OpenSession { tenant_id, task_id } => {
+                let fence = self.broker.containment_fence();
+                if fence.is_fenced(&tenant_id, Some(&task_id), None) {
+                    return Err(Denied);
+                }
+                let s = self
+                    .runtime
+                    .open_session(&p, &tenant_id, &task_id, boot)
+                    .await?;
+                if fence.is_fenced(&tenant_id, Some(&task_id), Some(&s.session_id)) {
+                    return Err(Denied);
+                }
+                let mut sessions = self.sessions.lock().map_err(|_| Denied)?;
+                let key = (tenant_id.clone(), s.session_id.clone());
+                if sessions.revoked.contains_key(&key) {
+                    return Err(Denied);
+                }
+                sessions.active_session_tasks.insert(key, task_id.clone());
+                Ok(ResponsePayload::SessionOpened {
+                    tenant_id,
+                    task_id,
+                    session_id: s.session_id,
+                    boot_session_epoch: boot.clone(),
+                })
+            }
+            CloseSession {
+                tenant_id,
+                session_id,
+            } => {
+                let key = (tenant_id.clone(), session_id.clone());
+                {
+                    let mut sessions = self.session_state()?;
+                    if sessions.owners.get(&key).is_some_and(|o| o.in_flight != 0)
+                        || sessions.revoked.contains_key(&key)
+                        || !sessions.closing.insert(key.clone())
+                    {
+                        return Err(Denied);
+                    }
+                }
+                let result = self
+                    .runtime
+                    .close_session_cleanly(&p, &tenant_id, &session_id, boot)
+                    .await;
+                if result.is_ok() {
+                    self.vault.revoke_session(&tenant_id, &session_id);
+                }
+                let wiped = result.is_err() || self.drain_inference(&tenant_id, &session_id).await;
+                let mut sessions = self.sessions.lock().map_err(|_| Denied)?;
+                sessions.closing.remove(&key);
+                result?;
+                sessions.owners.remove(&key);
+                sessions.active_session_tasks.remove(&key);
+                if !wiped {
+                    return Err(Denied);
+                }
+                Ok(ResponsePayload::SessionClosed {
+                    tenant_id,
+                    session_id,
+                })
+            }
+            ContainSession {
+                tenant_id,
+                task_id,
+                session_id,
+                reason,
+            } => {
+                self.contain(&p, tenant_id, task_id, session_id, reason)
+                    .await
+            }
+            ApprovalList { org_id } => {
+                let approvals = self
+                    .runtime
+                    .list_approval_requests(&p, &id(&org_id)?)
+                    .await?
+                    .into_iter()
+                    .map(|a| PendingApprovalSummary {
+                        org_id: org_id.clone(),
+                        approval_id: a.approval_id.to_string(),
+                        task_id: a.task_id.to_string(),
+                        action_id: a.action_id.to_string(),
+                        attempt_id: a.attempt_id.to_string(),
+                        method: a.method,
+                        normalized_target: a.normalized_target,
+                        expires_at: a.expires_at.to_string(),
+                    })
+                    .collect();
+                Ok(ResponsePayload::ApprovalList { approvals })
+            }
+            ApprovalInspect { approval_id } => {
+                let a = self
+                    .runtime
+                    .get_approval_request(&p, &id(&approval_id)?)
+                    .await?;
+                let scope = a.core.scope;
+                let pending = self
+                    .runtime
+                    .list_approval_requests(&p, &scope.org_id)
+                    .await?
+                    .into_iter()
+                    .find(|v| v.approval_id == a.approval_id && v.action_id == scope.action_id)
+                    .ok_or(DaemonError::Operator(OperatorErrorCode::StaleInspection))?;
+                Ok(ResponsePayload::ApprovalInspect(ApprovalInspectPayload {
+                    approval_id,
+                    org_id: scope.org_id.to_string(),
+                    task_id: scope.task_id.to_string(),
+                    action_id: scope.action_id.to_string(),
+                    attempt_id: pending.attempt_id.to_string(),
+                    method: pending.method,
+                    normalized_target: pending.normalized_target,
+                    expires_at: pending.expires_at.to_string(),
+                    nonce: a.nonce,
+                    canonical_digest: a.core_digest.to_string(),
+                    canonical_action: serde_json::to_value(a.core.action).map_err(|_| Denied)?,
+                }))
+            }
+            ApprovalDeny {
+                approval_id,
+                nonce_echo,
                 ..
             } => {
-                let _admission = self
-                    .admit((tenant_id.clone(), session_id.clone()), p.uid)
+                self.runtime
+                    .deny_approval(&p, &id(&approval_id)?, &nonce_echo)
                     .await?;
-                self.run_wasm(req).await
+                Ok(ResponsePayload::ApprovalDenied {
+                    approval_id,
+                    state: "denied".into(),
+                })
             }
+            TaskCreate {
+                task_id,
+                org_id,
+                workflow_id,
+                workflow_version,
+                input,
+                context_refs,
+                trigger_kind,
+                trigger_ref,
+                retention_class,
+            } => {
+                let task = self
+                    .runtime
+                    .create_task(
+                        &p,
+                        task_runtime_runtime::tasks::CreateTaskRequest {
+                            task_id: id(&task_id)?,
+                            org_id: id(&org_id)?,
+                            workflow_id,
+                            workflow_version,
+                            input: serde_json::to_vec(&input).map_err(|_| Denied)?,
+                            context_refs: context_refs
+                                .into_iter()
+                                .map(serde_json::from_value)
+                                .collect::<Result<_, _>>()
+                                .map_err(|_| Denied)?,
+                            trigger_kind: serde_json::from_value(trigger_kind.into())
+                                .map_err(|_| Denied)?,
+                            trigger_ref,
+                            retention_class,
+                            external_refs: vec![],
+                        },
+                    )
+                    .await?;
+                Ok(ResponsePayload::TaskCreated {
+                    task_id,
+                    org_id,
+                    state: serde_json::to_value(task.state)
+                        .map_err(|_| Denied)?
+                        .as_str()
+                        .ok_or(Denied)?
+                        .into(),
+                })
+            }
+            TaskStart { task_id } => {
+                let task_key = id(&task_id)?;
+                let task = self
+                    .reader
+                    .read(|tx| tx.get_task(&task_key))?
+                    .ok_or(Denied)?;
+                if !peer.org_ids.contains(&task.org_id) {
+                    return Err(Denied);
+                }
+                if self
+                    .reader
+                    .read(|tx| tx.is_task_contained_or_quarantined(&task_key))?
+                {
+                    return Err(DaemonError::Operator(OperatorErrorCode::SessionContained));
+                }
+                let started = self.runtime.start_task(&p, &task_key).await?;
+                Ok(ResponsePayload::TaskStarted {
+                    task_id,
+                    state: serde_json::to_value(started.task.state)
+                        .map_err(|_| Denied)?
+                        .as_str()
+                        .ok_or(Denied)?
+                        .into(),
+                })
+            }
+            RunWasmTool { .. } => self.run_wasm(req).await,
             RevokeLaneSession {
                 tenant_id,
                 session_id,
@@ -781,11 +1083,11 @@ impl NeuronEdgeOsDaemon {
                 close_session,
             } => {
                 let router = self.inference_router.as_ref().ok_or(Denied)?;
-                let admission = self
-                    .admit((tenant_id.clone(), session_id.clone()), p.uid)
-                    .await?;
+                let admission = admission.ok_or(Denied)?;
                 let result = router
-                    .infer(
+                    .infer_for_task(
+                        task.as_ref(),
+                        Some(self.broker.containment_fence()),
                         &tenant_id,
                         p.uid,
                         &session_id,
@@ -813,6 +1115,9 @@ impl NeuronEdgeOsDaemon {
                 let key = (tenant_id.clone(), session_id.clone());
                 let _admission = {
                     let mut sessions = self.session_state()?;
+                    if sessions.closing.contains(&key) {
+                        return Err(Denied);
+                    }
                     if let Some(owner) = sessions.owners.get_mut(&key) {
                         if !admin && owner.uid != p.uid {
                             return Err(Denied);
@@ -962,8 +1267,20 @@ impl NeuronEdgeOsDaemon {
                     approved_at: member.approved_at.to_string(),
                 }))
             }
-            ExportReceipts { after_seq, limit } => Ok(ResponsePayload::ReceiptExport(
-                self.export(after_seq, limit, &peer.org_ids).await?,
+            ExportReceipts {
+                after_seq,
+                limit,
+                auditor_nonce_hex,
+                snapshot_head_seq,
+            } => Ok(ResponsePayload::ReceiptExport(
+                self.export(
+                    after_seq,
+                    limit,
+                    &peer.org_ids,
+                    auditor_nonce_hex,
+                    snapshot_head_seq,
+                )
+                .await?,
             )),
             CapabilityList {} => Ok(ResponsePayload::Capabilities {
                 abi_major: CAPABILITY_ABI_MAJOR,
@@ -971,7 +1288,10 @@ impl NeuronEdgeOsDaemon {
                 packs: self.host.list()?,
             }),
             CapabilityChallenge { pack_id } => {
-                let (bytes, expires_at_ms) = self.host.challenge(&pack_id)?;
+                let (bytes, expires_at_ms) = self
+                    .host
+                    .challenge(&pack_id)
+                    .map_err(|_| DaemonError::Operator(OperatorErrorCode::UnsupportedCapability))?;
                 Ok(ResponsePayload::CapabilityChallenge {
                     challenge: task_runtime_core::base64::url_encode(&bytes),
                     expires_at_ms,

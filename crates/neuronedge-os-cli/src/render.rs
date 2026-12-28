@@ -70,7 +70,10 @@ fn or_none<T: ToString>(v: Option<&T>) -> String {
 }
 
 pub(crate) fn receipt(r: &VerifyReport) -> String {
-    let mut rows = vec![("Verification status", r.status.as_str().into())];
+    let mut rows = vec![
+        ("Verification status", r.status.as_str().into()),
+        ("Nonce checked", r.nonce_checked.to_string()),
+    ];
     if let Some(why) = &r.reason {
         rows.push(("Reason", why.clone()));
     }
@@ -105,6 +108,9 @@ pub(crate) fn receipt(r: &VerifyReport) -> String {
         "Unconfirmed suffix count",
         r.unconfirmed_suffix_count.to_string(),
     ));
+    if let Some(digest) = &r.trust_anchor_sha256 {
+        rows.push(("trust_anchor_sha256", digest.clone()));
+    }
     rows.push(("Trust anchor source", r.trust_anchor_source.into()));
     if let Some(id) = &r.writer_key_id {
         rows.push(("Writer key ID", id.clone()));
@@ -297,4 +303,68 @@ pub(crate) fn bench(b: &crate::Benchmark) -> String {
         ("Decode tokens", b.decode_tokens.to_string()),
         ("Tokens/s", format!("{:.2}", b.decode_tok_per_sec)),
     ])
+}
+
+pub(crate) fn operator(payload: &neuronedge_osd::ipc::ResponsePayload) -> String {
+    use neuronedge_osd::ipc::ResponsePayload::*;
+    match payload {
+        SessionContained(c) => {
+            let mut out = lines(&[
+                ("Disposition", c.disposition.wire().into()),
+                ("In-flight sends", c.in_flight_sends.to_string()),
+                ("Tombstone committed", yes(c.tombstone_committed)),
+                ("Checkpoint confirmed", yes(c.checkpoint_confirmed)),
+            ]);
+            for s in &c.subsystems {
+                let _ = writeln!(
+                    out,
+                    "{}  {}",
+                    safe(&s.subsystem),
+                    if !s.configured {
+                        "not configured"
+                    } else if s.success {
+                        "ok"
+                    } else {
+                        "failed"
+                    }
+                );
+            }
+            out
+        }
+        CapabilityChallenge {
+            challenge,
+            expires_at_ms,
+        } => lines(&[
+            ("challenge", challenge.clone()),
+            ("expires_at_ms", expires_at_ms.to_string()),
+        ]),
+        ApprovalInspect(a) => lines(&[
+            ("Approval", a.approval_id.clone()),
+            ("Organization", a.org_id.clone()),
+            ("Task", a.task_id.clone()),
+            ("Method", a.method.clone()),
+            ("Target", a.normalized_target.clone()),
+            ("Canonical action", a.canonical_action.to_string()),
+            ("canonical_digest", a.canonical_digest.clone()),
+            ("Nonce", a.nonce.clone()),
+            ("Expires", a.expires_at.clone()),
+        ]),
+        ApprovalList { approvals } => {
+            let mut out = format!("Pending approvals  {}\n", approvals.len());
+            for a in approvals {
+                let _ = writeln!(
+                    out,
+                    "{}  {}  {}",
+                    safe(&a.approval_id),
+                    safe(&a.method),
+                    safe(&a.normalized_target)
+                );
+            }
+            out
+        }
+        ApprovalDenied { approval_id, state } => {
+            lines(&[("Approval", approval_id.clone()), ("State", state.clone())])
+        }
+        _ => String::new(),
+    }
 }
