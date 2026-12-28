@@ -487,8 +487,11 @@ fn id(s: &str) -> Id {
     Id::parse(s).unwrap()
 }
 fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../task-runtime/fixtures")
+    std::env::var_os("TASK_RUNTIME_FIXTURES")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../task-runtime/fixtures")
+        })
         .join(name)
 }
 
@@ -935,6 +938,9 @@ impl World {
             public(31),
         );
         let cfg = RuntimeConfig {
+            pinned_sim_actuators: Default::default(),
+            audit_storage_guard: None,
+            motion_activation_gate: None,
             authority_hardening: AuthorityHardening::NeuronEdgeOsStrict(strict),
             state_dir: state,
             harness_command: vec!["test-harness".into()],
@@ -2004,6 +2010,9 @@ fn gate4_broker_loopback_redirect_echo_and_session_isolation() {
         "tests::isolation_and_expiry",
     ];
     let mut command = std::process::Command::new(env!("CARGO"));
+    if let Some(config) = std::env::var_os("CARGO_TEST_CONFIG") {
+        command.arg("--config").arg(config);
+    }
     command.current_dir(env!("CARGO_MANIFEST_DIR")).args([
         "test",
         // Preserve the workspace path Cargo used, even through a symlink.

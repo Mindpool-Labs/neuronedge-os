@@ -1,0 +1,31 @@
+[package]
+name = "neuronedge-os-actuation-ros"
+description = "Isolated simulation transport for bounded motion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+rust-version = "1.98"
+build = "../../scripts/link-provider.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+rustix.workspace = true
+neuronedge-os-sandbox.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+serde_json.workspace = true
+neuronedge-os-crypto-fips.workspace = true
+task-runtime-core.workspace = true
+task-runtime-runtime.workspace = true
+
+[features]
+default = []
+fips = ["neuronedge-os-crypto-fips/fips", "task-runtime-core/fips", "task-runtime-runtime/fips"]
+
+[dev-dependencies]
+hex.workspace = true
+tempfile.workspace = true

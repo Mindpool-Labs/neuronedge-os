@@ -58,6 +58,8 @@ jobs:
         run: |
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo clippy --locked -p neuronedge-os-infer -p neuronedge-os-infer-simd --all-features --all-targets -- -D warnings
+      - name: Build offline evidence verifier
+        run: cargo build --locked --manifest-path ../task-runtime/Cargo.toml --bin task-runtime-verify
       - name: Workspace tests
         run: |
           cargo test --locked --workspace
@@ -66,6 +68,30 @@ jobs:
         run: python3 crates/neuronedge-osd/src/test_permit_tls.py
       - name: Public boundary and safety check
         run: ./scripts/check-public-boundary.sh
+
+  aarch64-edge-gate:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: neuronedge-os
+      - uses: actions/checkout@v4
+        with:
+          repository: Mindpool-Labs/task-runtime
+          ref: ${{ vars.TASK_RUNTIME_REF || 'dev' }}
+          path: task-runtime
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Build offline evidence verifier
+        run: cargo build --locked --manifest-path ../task-runtime/Cargo.toml --bin task-runtime-verify
+      - name: Test native ARM64 confinement and simulated motion
+        run: |
+          cargo test --locked -p neuronedge-os-sandbox
+          cargo test --locked -p neuronedge-os-conformance --test phase0_exit_gates
+          cargo clippy --locked -p neuronedge-os-actuation-ros -p neuronedge-os-conformance --all-targets -- -D warnings
+          cargo test --locked -p neuronedge-os-actuation-ros
+          cargo test --locked -p neuronedge-os-conformance --test edge_dev_kit_gates
 
   fips-capable-gate:
     name: FIPS-Capable Crypto Gate (aws-lc-fips-sys)
@@ -89,12 +115,14 @@ jobs:
           components: clippy
       - name: Verify zero forbidden crypto dependencies or tls12 in FIPS graph
         run: |
-          TREE="$(cargo tree --color never --locked -p neuronedge-os-crypto-fips -p neuronedge-os-egress -p neuronedge-os-lane-wasm -p neuronedge-os-lane-posix -p neuronedge-osd -p neuronedge-os-cli -p neuronedge-os-conformance --features fips -e normal -f '{p} {f}')"
+          TREE="$(cargo tree --color never --locked -p neuronedge-os-crypto-fips -p neuronedge-os-egress -p neuronedge-os-lane-wasm -p neuronedge-os-lane-posix -p neuronedge-os-actuation-ros -p neuronedge-osd -p neuronedge-os-cli -p neuronedge-os-conformance --features fips -e normal -f '{p} {f}')"
           echo "$TREE"
           if echo "$TREE" | grep -E '(^|[[:space:]])(ring|ed25519-dalek|curve25519-dalek|x25519-dalek|neuronedge-os-crypto-nostd|neuronedge-os-pvh-core|oags-browser-core|wasmtime|wat)[[:space:]]|tls12|test-loopback|test-driver'; then
             echo "ERROR: Forbidden dependency or feature in the production FIPS graph" >&2
             exit 1
           fi
+      - name: Build offline evidence verifier
+        run: cargo build --locked --manifest-path ../task-runtime/Cargo.toml --bin task-runtime-verify
       - name: FIPS Clippy (-D warnings)
         run: cargo clippy --locked -p neuronedge-os-crypto-fips --features fips --all-targets -- -D warnings
       - name: FIPS startup self-test and provider tests
@@ -109,9 +137,9 @@ jobs:
           cargo test --locked -p neuronedge-os-lane-wasm -p neuronedge-os-lane-posix --features fips
       - name: FIPS daemon, CLI and conformance
         run: |
-          cargo clippy --locked -p neuronedge-osd -p neuronedge-os-cli -p neuronedge-os-conformance --features fips --all-targets -- -D warnings
-          cargo test --locked -p neuronedge-osd -p neuronedge-os-cli --features fips
-          cargo test --locked -p neuronedge-os-conformance --features fips --lib --test phase0_exit_gates --test phase1_exit_gates
+          cargo clippy --locked -p neuronedge-os-actuation-ros -p neuronedge-osd -p neuronedge-os-cli -p neuronedge-os-conformance --features fips --all-targets -- -D warnings
+          cargo test --locked -p neuronedge-os-actuation-ros -p neuronedge-osd -p neuronedge-os-cli --features fips
+          cargo test --locked -p neuronedge-os-conformance --features fips --lib --test phase0_exit_gates --test phase1_exit_gates --test edge_dev_kit_gates
 
   phase3-lanes-gate:
     runs-on: ubuntu-latest

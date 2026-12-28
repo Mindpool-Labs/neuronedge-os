@@ -71,9 +71,30 @@ impl From<task_runtime_store::StoreError> for DaemonError {
         Denied
     }
 }
+/// Trusted workspace and harness supplied by the embedding supervisor.
+pub struct EdgeWorkspace {
+    /// The workspace adapter admitted by the installation.
+    pub adapter: Arc<dyn task_runtime_adapters::traits::WorkspaceAdapter>,
+    /// Harness arguments for this adapter.
+    pub command: Vec<String>,
+}
+impl fmt::Debug for EdgeWorkspace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EdgeWorkspace").finish_non_exhaustive()
+    }
+}
 /// Startup settings parsed by [NeuronEdgeOsDaemonConfig::load].
 #[derive(Debug)]
 pub struct NeuronEdgeOsDaemonConfig {
+    /// Installation pins for simulated motion. Empty disables the edge adapters.
+    pub pinned_sim_actuators:
+        std::collections::BTreeMap<String, task_runtime_core::motion::PinnedSimActuatorConfig>,
+    /// Leave unset to refuse workspace launches.
+    pub edge_workspace: Option<EdgeWorkspace>,
+    /// Installed workflow contracts for the embedded authority.
+    pub workflows: Vec<task_runtime_core::records::workflow::WorkflowContract>,
+    /// Accepted profile identifier and version for each workflow.
+    pub workflow_profiles: std::collections::BTreeMap<String, (task_runtime_core::ids::Id, String)>,
     /// Trusted Wasm supervisor. Disabled by default.
     pub lane_a: Option<Arc<neuronedge_os_lane_wasm::WasmLaneSupervisor>>,
     /// Trusted POSIX supervisor with a process-lifetime registry.
@@ -147,7 +168,7 @@ pub struct NeuronEdgeOsDaemon {
     pub(crate) checkpoint: (String, [u8; 32]),
     // Opened under the same state lock before Runtime takes ownership of the writer.
     // This handle only uses Store::read after startup.
-    pub(crate) reader: Store,
+    pub(crate) reader: Arc<Store>,
 }
 impl fmt::Debug for NeuronEdgeOsDaemon {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -235,6 +256,14 @@ impl NeuronEdgeOsDaemon {
         }
         let sources = config::protected_directory(&s.sources_dir)?;
         let mut adapters = config::adapters(&sources)?;
+        let harness_command = match config.edge_workspace {
+            Some(workspace) if !config.pinned_sim_actuators.is_empty() => {
+                adapters.workspace = workspace.adapter;
+                workspace.command
+            }
+            Some(_) => return Err(Denied),
+            None => Vec::new(),
+        };
         let lock = StateDirLock::acquire(&s.state_dir)?;
         let path = lock.state_dir().join("store.db");
         let provision = !path.try_exists()?;
@@ -248,7 +277,7 @@ impl NeuronEdgeOsDaemon {
             new_epoch: task_runtime_runtime::ids::mint("db").map_err(|_| Denied)?,
         };
         let store = Store::open(&path, opts.clone())?;
-        let reader = Store::open(&path, opts)?;
+        let reader = Arc::new(Store::open(&path, opts)?);
         let (origin, epoch) = store.read(|tx| Ok((tx.ledger_origin()?, tx.neuron_epoch()?)))?;
         let ledger = format!("ldg_{}", origin.split_once('_').ok_or(Denied)?.1);
         let sink = Arc::new(if provision {
@@ -289,7 +318,7 @@ impl NeuronEdgeOsDaemon {
             .collect::<Result<_, DaemonError>>()?;
         let mut counters = s.checkpoint_path.into_os_string();
         counters.push(".capability-counts");
-        let host = CapabilityHost::new(
+        let mut host = CapabilityHost::new(
             roots,
             &strict,
             (ledger.clone(), epoch.clone()),
@@ -301,11 +330,14 @@ impl NeuronEdgeOsDaemon {
         }
         let pending = s.state_dir.join("restore-pending.json");
         let mut runtime_config = RuntimeConfig {
+            pinned_sim_actuators: config.pinned_sim_actuators,
+            audit_storage_guard: None,
+            motion_activation_gate: Some(Arc::new(host.live_gate())),
             authority_hardening: AuthorityHardening::NeuronEdgeOsStrict(strict),
             state_dir: s.state_dir,
-            harness_command: vec![],
-            workflows: vec![],
-            workflow_profiles: Default::default(),
+            harness_command,
+            workflows: config.workflows,
+            workflow_profiles: config.workflow_profiles,
             max_approval_lifetime_seconds: 300,
             max_action_lifetime_seconds: 600,
             inference_credential_ref: String::new(),
@@ -360,7 +392,23 @@ impl NeuronEdgeOsDaemon {
             adapter.resolver = Some(binding.resolver);
             adapters.actions.insert(id, Arc::new(adapter));
         }
+        if !runtime_config.pinned_sim_actuators.is_empty() {
+            use task_runtime_adapters::reference::{EdgeObserveAdapter, MotionEnvelopeAdapter};
+            use task_runtime_core::motion::{EDGE_MOTION_ADAPTER, EDGE_OBSERVE_ADAPTER};
+            if adapters
+                .actions
+                .insert(EDGE_MOTION_ADAPTER.into(), Arc::new(MotionEnvelopeAdapter))
+                .is_some()
+                || adapters
+                    .actions
+                    .insert(EDGE_OBSERVE_ADAPTER.into(), Arc::new(EdgeObserveAdapter))
+                    .is_some()
+            {
+                return Err(Denied);
+            }
+        }
         let runtime = Runtime::new(store, adapters, runtime_config, lock)?;
+        host.bind_motion(runtime.clone(), reader.clone());
         if let Some(c) = s.coordinator {
             runtime.attach_coordinator(Arc::new(Client::new(&c)?))?
         }

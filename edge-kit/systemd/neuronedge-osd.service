@@ -1,0 +1,25 @@
+[Unit]
+Description=NeuronEdge local authority
+After=local-fs.target
+
+[Service]
+Type=exec
+User=neuronedge
+Group=neuronedge
+UMask=0077
+RuntimeDirectory=neuronedge
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=no
+StateDirectory=neuronedge
+StateDirectoryMode=0700
+ExecStart=/usr/local/libexec/neuronedge-osd --config %E/neuronedge/daemon.json --socket %t/neuronedge/authority.sock
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX
+LimitCORE=0
+Restart=no

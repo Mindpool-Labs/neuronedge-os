@@ -7,12 +7,13 @@ import tempfile
 
 root = Path(os.environ.get("NEURONEDGE_OS_TEST_ROOT", Path(__file__).resolve().parents[3]))
 src = root / "crates/neuronedge-osd/src"
+config = ["--config", os.environ["CARGO_TEST_CONFIG"]] if "CARGO_TEST_CONFIG" in os.environ else []
 if "NEURONEDGE_OS_TEST_CLI" not in os.environ:
-    subprocess.run(["cargo", "build", "--locked", "-p", "neuronedge-os-cli"], cwd=root, check=True)
+    subprocess.run(["cargo", "build", *config, "--locked", "-p", "neuronedge-os-cli"], cwd=root, check=True)
     os.environ["NEURONEDGE_OS_TEST_CLI"] = str(Path(os.environ.get("CARGO_TARGET_DIR", root / "target")) / "debug/neuronedge-os-cli")
 # Cargo selects the exact locked dependencies, including the crypto provider.
 build = subprocess.run(
-    ["cargo", "test", "--locked", "--no-run", "--manifest-path", root / "Cargo.toml", "-p", "neuronedge-osd",
+    ["cargo", "test", *config, "--locked", "--no-run", "--manifest-path", root / "Cargo.toml", "-p", "neuronedge-osd",
      "-p", "neuronedge-os-egress", "--message-format=json-render-diagnostics"],
     cwd=root, check=True, stdout=subprocess.PIPE, text=True,
 )

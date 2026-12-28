@@ -96,8 +96,8 @@ fn startup_health_rejects_constant_skew_and_repetitions() {
     let mut run = good(0);
     run.0[50..55].fill(99);
     let mut words = good(1);
-    for i in 0..40 {
-        words.0[i] = (i % 8) as u8;
+    for (i, byte) in words.0.iter_mut().enumerate().take(40) {
+        *byte = (i % 8) as u8;
     }
     let mut skew = good(0);
     for i in (0..64).step_by(2) {

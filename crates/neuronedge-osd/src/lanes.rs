@@ -44,9 +44,16 @@ impl NeuronEdgeOsDaemon {
             return Err(Denied);
         }
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
-            .map_err(|_| Denied)?;
+        let id = {
+            let mut cur = NEXT.load(Ordering::Relaxed);
+            loop {
+                let next = cur.checked_add(1).ok_or(Denied)?;
+                match NEXT.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(prev) => break prev,
+                    Err(actual) => cur = actual,
+                }
+            }
+        };
         let request = WasmExecutionRequest {
             handle_id: ExecutionHandleId(id),
             tenant: tenant_id,

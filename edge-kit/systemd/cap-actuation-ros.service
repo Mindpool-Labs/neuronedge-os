@@ -1,0 +1,34 @@
+[Unit]
+Description=NeuronEdge isolated simulation relay
+BindsTo=neuronedge-osd.service
+After=neuronedge-osd.service
+
+[Service]
+Type=exec
+User=neuronedge-relay
+Group=neuronedge-relay
+UMask=0077
+# The supervisor creates fresh sockets before each start and removes them after accept.
+ExecStartPre=/usr/bin/sha256sum --check --strict /etc/neuronedge-relay/cap-actuation-ros.sha256
+ExecStartPre=/usr/bin/test -S %t/neuronedge-activation/commands.sock
+ExecStartPre=/usr/bin/test -S %t/neuronedge-activation/router.sock
+ExecStartPre=/bin/sh -ec 'for s in %t/neuronedge-activation/commands.sock %t/neuronedge-activation/router.sock; do test "$$(stat -c %%a:%%u "$$s")" = "600:$$(id -u)"; done'
+SystemCallFilter=@system-service landlock_create_ruleset landlock_add_rule landlock_restrict_self seccomp
+SystemCallArchitectures=native
+RestrictNamespaces=yes
+MemoryDenyWriteExecute=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ExecStart=/usr/local/libexec/cap-actuation-ros %t/neuronedge-activation/commands.sock %t/neuronedge-activation/router.sock
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+InaccessiblePaths=-%t/neuronedge -%S/neuronedge -%E/neuronedge
+LimitCORE=0
+Restart=no

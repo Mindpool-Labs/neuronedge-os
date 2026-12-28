@@ -19,21 +19,32 @@ impl SimdDiscipline {
     }
     /// Enter an interrupt. Saturation permanently disables SIMD.
     pub fn enter_isr(&self) -> IsrGuard<'_> {
-        let _ = self
-            .isr_depth
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |d| d.checked_add(1));
+        let mut d = self.isr_depth.load(Ordering::SeqCst);
+        while let Some(next) = d.checked_add(1) {
+            match self
+                .isr_depth
+                .compare_exchange_weak(d, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => break,
+                Err(actual) => d = actual,
+            }
+        }
         IsrGuard(self, core::marker::PhantomData)
     }
     fn exit_isr(&self) {
-        let _ = self
-            .isr_depth
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |d| {
-                if d == u32::MAX {
-                    None
-                } else {
-                    d.checked_sub(1)
-                }
-            });
+        let mut d = self.isr_depth.load(Ordering::SeqCst);
+        while d != u32::MAX {
+            let Some(next) = d.checked_sub(1) else {
+                break;
+            };
+            match self
+                .isr_depth
+                .compare_exchange_weak(d, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => break,
+                Err(actual) => d = actual,
+            }
+        }
     }
     /// Reject interrupt context before touching vector state.
     pub fn begin_simd_section(&self) -> Result<SimdSectionGuard<'_>, HalError> {

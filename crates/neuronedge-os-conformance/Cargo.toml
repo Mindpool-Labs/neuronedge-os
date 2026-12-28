@@ -41,6 +41,8 @@ tokio-rustls.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+rusqlite = "0.41"
+neuronedge-os-actuation-ros.workspace = true
 neuronedge-os-lane-wasm.workspace = true
 neuronedge-os-lane-posix = { workspace = true, features = ["test-driver"] }
 rustix.workspace = true

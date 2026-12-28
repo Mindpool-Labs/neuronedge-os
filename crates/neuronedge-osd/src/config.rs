@@ -148,6 +148,8 @@ impl WasmSettings {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Settings {
+    #[serde(default)]
+    pub pinned_sim_actuators: BTreeMap<String, task_runtime_core::motion::PinnedSimActuatorConfig>,
     pub local_model: Option<ModelSettings>,
     pub wasm_lane: Option<WasmSettings>,
     pub state_dir: PathBuf,
@@ -316,6 +318,7 @@ impl NeuronEdgeOsDaemonConfig {
             .map(WasmSettings::supervisor)
             .transpose()?;
         Ok(Self {
+            pinned_sim_actuators: std::mem::take(&mut settings.pinned_sim_actuators),
             settings,
             confinement_policy,
             connectors: Default::default(),
@@ -323,6 +326,9 @@ impl NeuronEdgeOsDaemonConfig {
             #[cfg(test)]
             test_transport: None,
             inference_router: None,
+            edge_workspace: None,
+            workflows: Default::default(),
+            workflow_profiles: Default::default(),
             lane_a,
             lane_b: None,
             tls_roots: rustls::RootCertStore::empty(),

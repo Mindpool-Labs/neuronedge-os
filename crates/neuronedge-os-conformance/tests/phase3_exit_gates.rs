@@ -108,8 +108,12 @@ fn bin(name: &str) -> PathBuf {
         .join(name)
 }
 fn build(args: &[&str]) {
-    let status = Command::new(env!("CARGO"))
-        .arg("build")
+    let mut cargo = Command::new(env!("CARGO"));
+    cargo.arg("build");
+    if let Some(config) = std::env::var_os("CARGO_TEST_CONFIG") {
+        cargo.arg("--config").arg(config);
+    }
+    let status = cargo
         .arg("--locked")
         .args(args)
         .arg("--manifest-path")

@@ -47,6 +47,7 @@ pub fn capability_enable_hardware_challenge(
 
 #[derive(Debug, Default)]
 struct State {
+    activation: Option<Arc<()>>,
     packs: BTreeMap<String, (VerifiedCapabilityPack, CapabilityPackSummary)>,
     counts: BTreeMap<String, u32>,
     challenges: BTreeMap<String, ([u8; 32], u64, std::time::Instant)>,
@@ -61,6 +62,13 @@ pub struct CapabilityHost {
     identity: (String, String),
     counters: PathBuf,
     state: Arc<Mutex<State>>,
+    motion: Option<MotionStop>,
+}
+struct MotionStop(task_runtime_runtime::runtime::Runtime);
+impl std::fmt::Debug for MotionStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MotionStop")
+    }
 }
 /// Read-only view of the current signed pack registry.
 #[derive(Clone)]
@@ -79,6 +87,16 @@ impl neuronedge_os_lane_posix::browser::LiveCapabilityGate for LivePackGate {
         })
     }
 }
+impl task_runtime_runtime::motion::MotionActivationGate for LivePackGate {
+    fn is_motion_active(&self) -> bool {
+        self.0.lock().is_ok_and(|state| {
+            state.activation.is_some()
+                && state.packs.get("cap-actuation-ros").is_some_and(|(_, s)| {
+                    s.enabled && s.entitled && s.console_enabled && s.local_allowed
+                })
+        })
+    }
+}
 // ABI v1 signed identifiers use hyphens. Only this reserved side-effecting
 // pack maps to the browser protocol's underscore spelling.
 fn registry_id(id: &str) -> &str {
@@ -89,11 +107,43 @@ fn registry_id(id: &str) -> &str {
     }
 }
 impl CapabilityHost {
+    /// Open through the current hardware-approved activation. The runtime installs
+    /// its durable lock before the final receiver check, so disable either sees
+    /// the owner or revokes admission before the open can reach the simulator.
+    pub async fn open_motion_envelope(
+        &self,
+        task: &task_runtime_core::ids::Id,
+        action: &task_runtime_core::ids::Id,
+        receiver: Arc<dyn SimReceiver>,
+        key: task_runtime_core::ed25519::SigningKey,
+    ) -> Result<SignedEnvelope<EnvelopeOpenV1>, DaemonError> {
+        let MotionStop(runtime) = self.motion.as_ref().ok_or(Denied)?;
+        let activation = {
+            let state = self.state.lock().map_err(|_| Denied)?;
+            Arc::downgrade(state.activation.as_ref().ok_or(Denied)?)
+        };
+        let endpoint = Arc::new(ApprovedReceiver {
+            activation,
+            receiver,
+        });
+        Ok(runtime
+            .open_motion_envelope(task, action, endpoint, key)
+            .await?)
+    }
     /// Check the live registry on each browser operation.
     pub fn live_gate(&self) -> LivePackGate {
         LivePackGate(self.state.clone())
     }
-    pub(crate) fn new(
+    /// Bind the runtime. The reader is retained in the API for compatibility.
+    pub fn bind_motion(
+        &mut self,
+        runtime: task_runtime_runtime::runtime::Runtime,
+        _reader: Arc<task_runtime_store::Store>,
+    ) {
+        self.motion = Some(MotionStop(runtime));
+    }
+    /// Create a registry with installation trust roots and durable counter storage.
+    pub fn new(
         roots: BTreeMap<String, [u8; 32]>,
         strict: &NeuronEdgeOsStrictConfig,
         identity: (String, String),
@@ -128,6 +178,7 @@ impl CapabilityHost {
             rp: FipsHasher.sha256(strict.rp_id.as_bytes()),
             identity,
             counters,
+            motion: None,
             state: Arc::new(Mutex::new(State {
                 counts,
                 ..State::default()
@@ -177,7 +228,7 @@ impl CapabilityHost {
         let pack =
             verify_capability_pack(m, &signer, root, &FipsEd25519Verifier).map_err(|_| Denied)?;
         let m = pack.manifest();
-        if m.pack_id().as_str() == "cap-browser"
+        if matches!(m.pack_id().as_str(), "cap-browser" | "cap-actuation-ros")
             && m.risk_class() != CapabilityRiskClass::SideEffecting
         {
             return Err(Denied);
@@ -200,6 +251,9 @@ impl CapabilityHost {
             enabled: false,
         };
         let mut state = self.state.lock().map_err(|_| Denied)?;
+        if summary.pack_id == "cap-actuation-ros" && state.activation.is_some() {
+            return Err(Denied);
+        }
         state.challenges.remove(&summary.pack_id);
         state.packs.insert(summary.pack_id.clone(), (pack, summary));
         Ok(())
@@ -314,9 +368,19 @@ impl CapabilityHost {
             self.audit("capability_disable", uid, id, None, "denied")?;
             return Err(Denied);
         }
+        if id == "cap-actuation-ros" {
+            state.activation = None;
+        }
         state.challenges.remove(id);
         let (_, summary) = state.packs.get_mut(id).ok_or(Denied)?;
         summary.enabled = false;
+        if id == "cap-actuation-ros" {
+            if let Some(MotionStop(runtime)) = &self.motion {
+                // Frozen locks have no live slot. Only reconciliation may release them.
+                runtime
+                    .stop_all_motion_envelopes(task_runtime_core::motion::StopReason::PackDisabled);
+            }
+        }
         self.audit("capability_disable", uid, id, None, "disabled")?;
         Ok(summary.clone())
     }
@@ -351,6 +415,9 @@ impl CapabilityHost {
             if result.is_ok() { "enabled" } else { "denied" },
         )?;
         result?;
+        if id == "cap-actuation-ros" {
+            state.activation.get_or_insert_with(Arc::default);
+        }
         let (_, summary) = state.packs.get_mut(id).ok_or(Denied)?;
         summary.enabled = true;
         Ok(summary.clone())
@@ -365,6 +432,7 @@ impl CapabilityHost {
             packs,
             counts,
             challenges,
+            ..
         } = state;
         let (pack, summary) = packs.get_mut(id).ok_or(Denied)?;
         let m = pack.manifest();
@@ -442,5 +510,49 @@ fn now_ms() -> Result<u64, DaemonError> {
 impl std::fmt::Debug for LivePackGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("LivePackGate")
+    }
+}
+
+use task_runtime_core::{
+    motion::{
+        EnvelopeOpenAckV1, EnvelopeOpenV1, ReceiverChallengeV1, SignedEnvelope,
+        SignedMotionCommandV1,
+    },
+    reason::ReasonCode,
+};
+use task_runtime_runtime::motion::SimReceiver;
+
+struct ApprovedReceiver {
+    activation: std::sync::Weak<()>,
+    receiver: Arc<dyn SimReceiver>,
+}
+#[async_trait::async_trait]
+impl SimReceiver for ApprovedReceiver {
+    fn isolated_sim_domain_id(&self) -> &str {
+        self.receiver.isolated_sim_domain_id()
+    }
+    fn direct_control_socket(&self) -> &str {
+        self.receiver.direct_control_socket()
+    }
+    async fn challenge(
+        &self,
+        nonce: &str,
+    ) -> Result<SignedEnvelope<ReceiverChallengeV1>, ReasonCode> {
+        self.activation
+            .upgrade()
+            .ok_or(ReasonCode::AuthorityDenied)?;
+        self.receiver.challenge(nonce).await
+    }
+    async fn open(
+        &self,
+        open: SignedEnvelope<EnvelopeOpenV1>,
+    ) -> Result<SignedEnvelope<EnvelopeOpenAckV1>, ReasonCode> {
+        self.activation
+            .upgrade()
+            .ok_or(ReasonCode::AuthorityDenied)?;
+        self.receiver.open(open).await
+    }
+    fn stop(&self, c: &SignedEnvelope<SignedMotionCommandV1>) {
+        self.receiver.stop(c)
     }
 }

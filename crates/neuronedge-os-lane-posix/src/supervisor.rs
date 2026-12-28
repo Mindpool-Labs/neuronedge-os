@@ -168,7 +168,8 @@ impl RevocationRegistry {
         }
         let mut result = Ok(());
         for e in running {
-            let _guard = e.in_flight.write().await;
+            // As in the watchdog, never hold the barrier across cleanup.
+            drop(e.in_flight.write().await);
             if let Err(err) = e.cleanup() {
                 result = Err(err)
             }
@@ -215,12 +216,20 @@ impl Execution {
     }
     pub(crate) fn reserve_bytes(&self, n: u64) -> Result<()> {
         self.check()?;
-        self.staged
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                v.checked_add(n).filter(|v| *v <= 16_u64 << 30)
-            })
-            .map_err(|_| Denied)?;
-        Ok(())
+        let mut cur = self.staged.load(Ordering::Relaxed);
+        loop {
+            let next = cur
+                .checked_add(n)
+                .filter(|v| *v <= 16_u64 << 30)
+                .ok_or(Denied)?;
+            match self
+                .staged
+                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return Ok(()),
+                Err(actual) => cur = actual,
+            }
+        }
     }
     pub(crate) fn jail_dir(&self, base: &Path) -> Result<PathBuf> {
         let mut r = self.resources.lock().map_err(|_| Stopped)?;
@@ -570,7 +579,10 @@ impl PosixLaneSupervisor<'_> {
                 }
             }
             watch.kill();
-            let _guard = watch.in_flight.blocking_write();
+            // kill prevents new admissions. Drain existing calls, then release
+            // the barrier before cleanup waits for a dispatch callback. That
+            // callback can itself be waiting for disable_browser to drain.
+            drop(watch.in_flight.blocking_write());
             watch.cleanup()
         })?;
         let result = (|| {

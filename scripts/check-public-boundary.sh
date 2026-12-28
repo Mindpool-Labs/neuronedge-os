@@ -43,6 +43,7 @@ ISOLATED_UNSAFE_BINS=(
 ISOLATED_UNSAFE_HOSTED_BINS=("crates/neuronedge-os-wasm-worker/src/main.rs")
 
 SAFE_HOSTED_CRATES=(
+  "crates/neuronedge-os-actuation-ros"
   "crates/neuronedge-os-lane-wasm"
   "crates/neuronedge-os-lane-posix"
   "crates/neuronedge-os-crypto-fips"
@@ -125,7 +126,7 @@ for crate in "${SAFE_HOSTED_CRATES[@]}"; do
 done
 
 # Reject accidental local machine path leaks in source or docs.
-if grep -rnE --exclude-dir=.git --exclude-dir=target --exclude="check-public-boundary.sh" '(/Users/|/home/[a-zA-Z0-9._-]+/|C:\\Users\\)' .; then
+if grep -rnE --exclude-dir=.git --exclude=.git --exclude-dir=target --exclude="check-public-boundary.sh" '(/Users/|/home/[a-zA-Z0-9._-]+/|C:\\Users\\)' .; then
   echo "ERROR: Local workstation path leak detected in repository tree" >&2
   exit 1
 fi

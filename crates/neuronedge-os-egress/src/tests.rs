@@ -916,14 +916,21 @@ fn preview_report_cannot_issue_live_credentials() {
 struct Advancing(std::sync::atomic::AtomicUsize);
 impl BrokerClock for Advancing {
     fn now_ms(&self) -> Result<TimestampMs, EgressError> {
-        let expired = self
-            .0
-            .fetch_update(
+        let mut cur = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        let expired = loop {
+            let Some(next) = cur.checked_sub(1) else {
+                break true;
+            };
+            match self.0.compare_exchange_weak(
+                cur,
+                next,
                 std::sync::atomic::Ordering::SeqCst,
                 std::sync::atomic::Ordering::SeqCst,
-                |n| n.checked_sub(1),
-            )
-            .is_err();
+            ) {
+                Ok(_) => break false,
+                Err(actual) => cur = actual,
+            }
+        };
         Ok(ts(if expired { 10000 } else { 42 }))
     }
 }

@@ -63,15 +63,23 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+fn cargo_build() -> Command {
+    let mut cargo = Command::new(env!("CARGO"));
+    cargo.arg("build");
+    if let Some(config) = std::env::var_os("CARGO_TEST_CONFIG") {
+        cargo.arg("--config").arg(config);
+    }
+    cargo
+}
+
 fn image() -> &'static Path {
     static ELF: OnceLock<PathBuf> = OnceLock::new();
     ELF.get_or_init(|| {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../neuronedge-os-pvh");
         let target = dir.join("target");
-        assert!(Command::new(env!("CARGO"))
+        assert!(cargo_build()
             .current_dir(&dir)
             .args([
-                "build",
                 "--locked",
                 "--release",
                 "--target",
@@ -824,10 +832,9 @@ fn terminal_wipe_after_vault_fault_and_panic() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../neuronedge-os-pvh");
     // A separate feature build must not replace the release ELF used by other gates.
     let target = dir.join("target/fault-test");
-    assert!(Command::new(env!("CARGO"))
+    assert!(cargo_build()
         .current_dir(&dir)
         .args([
-            "build",
             "--locked",
             "--release",
             "--target",

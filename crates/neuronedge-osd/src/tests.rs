@@ -328,8 +328,11 @@ fn id(s: &str) -> Id {
     Id::parse(s).unwrap()
 }
 fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../task-runtime/fixtures")
+    std::env::var_os("TASK_RUNTIME_FIXTURES")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../task-runtime/fixtures")
+        })
         .join(name)
 }
 fn configure_workflow(
@@ -1467,4 +1470,96 @@ async fn disconnect_and_shutdown_cancel_live_inference() {
         drop(stop);
         task.await.unwrap().unwrap();
     }
+}
+
+#[test]
+fn daemon_loads_and_enforces_simulator_pins() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    assert!(config(root).pinned_sim_actuators.is_empty());
+    let mut settings: Value =
+        serde_json::from_slice(&fs::read(root.join("config")).unwrap()).unwrap();
+    let pins = task_runtime_core::motion::PinnedSimActuatorConfig {
+        robot_id: "rover".into(),
+        isolated_sim_domain_id: "sim://lab".into(),
+        direct_control_socket: "ctrl".into(),
+        receiver_pubkey_ed25519: SigningKey::from_bytes(&[2; 32]).verifying_key().to_bytes(),
+        authorized_publisher_id: "relay".into(),
+        coordinate_frame_id: "map".into(),
+        sim_hard_linear_mm_s: 500,
+        sim_hard_angular_mrad_s: 500,
+        sim_t_stop_max_ms: 100,
+        sim_footprint_radius_mm: 10,
+        sim_min_pose_uncertainty_mm: 5,
+        link_margin_ms: 50,
+    };
+    settings["pinned_sim_actuators"] = json!({"rover":pins});
+    let mut cfg =
+        NeuronEdgeOsDaemonConfig::from_json(&serde_json::to_vec(&settings).unwrap()).unwrap();
+    assert_eq!(cfg.pinned_sim_actuators["rover"], pins);
+    cfg.confinement_policy.allowed_fds = (0..256).collect();
+    let daemon = NeuronEdgeOsDaemon::build(cfg, |_, _, config| {
+        assert_eq!(config.pinned_sim_actuators["rover"], pins);
+        assert!(config.motion_activation_gate.is_some());
+    })
+    .unwrap();
+    assert!(daemon
+        .capability_host()
+        .challenge("cap-actuation-ros")
+        .is_err());
+
+    struct DenyReceiver;
+    #[async_trait::async_trait]
+    impl task_runtime_runtime::motion::SimReceiver for DenyReceiver {
+        fn isolated_sim_domain_id(&self) -> &str {
+            "sim://lab"
+        }
+        fn direct_control_socket(&self) -> &str {
+            "ctrl"
+        }
+        async fn challenge(
+            &self,
+            _: &str,
+        ) -> Result<
+            task_runtime_core::motion::SignedEnvelope<
+                task_runtime_core::motion::ReceiverChallengeV1,
+            >,
+            task_runtime_core::reason::ReasonCode,
+        > {
+            unreachable!("activation gate must deny before receiver challenge")
+        }
+        async fn open(
+            &self,
+            _: task_runtime_core::motion::SignedEnvelope<task_runtime_core::motion::EnvelopeOpenV1>,
+        ) -> Result<
+            task_runtime_core::motion::SignedEnvelope<task_runtime_core::motion::EnvelopeOpenAckV1>,
+            task_runtime_core::reason::ReasonCode,
+        > {
+            unreachable!("activation gate must deny before receiver open")
+        }
+        fn stop(
+            &self,
+            _: &task_runtime_core::motion::SignedEnvelope<
+                task_runtime_core::motion::SignedMotionCommandV1,
+            >,
+        ) {
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let err = rt
+        .block_on(daemon.runtime().open_motion_envelope(
+            &Id::parse("task_00000000000000000000000000000001").unwrap(),
+            &Id::parse("act_00000000000000000000000000000001").unwrap(),
+            Arc::new(DenyReceiver),
+            SigningKey::from_bytes(&[1; 32]),
+        ))
+        .unwrap_err();
+    assert_eq!(
+        err.reason_code,
+        task_runtime_core::reason::ReasonCode::PolicyChanged
+    );
 }
