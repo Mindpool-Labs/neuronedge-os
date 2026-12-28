@@ -46,6 +46,7 @@ identifier!(BundleId, |s: &str| typed(s, &["bundle", "bun"]));
 identifier!(AttemptId, |s: &str| typed(s, &["att"]));
 identifier!(LedgerId, |s: &str| typed(s, &["ldg"]));
 identifier!(DatabaseEpoch, |s: &str| typed(s, &["db", "ep"]));
+identifier!(BootSessionEpoch, |s: &str| typed(s, &["boot"]));
 identifier!(EndpointId, |s: &str| (1..=128).contains(&s.len())
     && !s.contains("..")
     && !s.starts_with('/')

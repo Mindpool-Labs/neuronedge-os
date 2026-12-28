@@ -34,7 +34,7 @@ pub struct VerificationReport {
 }
 
 pub(crate) fn validate_chain(
-    entries: &[ReceiptEntry],
+    entries: &[impl Record],
     ledger: &LedgerId,
     epoch: &DatabaseEpoch,
     keys: TrustKeys<'_>,
@@ -43,24 +43,28 @@ pub(crate) fn validate_chain(
 ) -> Result<u64, ReceiptError> {
     let mut prev = Sha256Digest::from_bytes([0; 32]);
     let mut seq = 0u64;
-    for e in entries {
+    let mut version = 1;
+    for record in entries {
+        let e = record.view();
         seq = seq.checked_add(1).ok_or(ReceiptError::InvalidSequence)?;
-        if e.seq != seq
+        if e.version < version
+            || e.seq != seq
             || e.prev_hash != prev
-            || e.ledger_id != *ledger
-            || e.database_epoch != *epoch
+            || e.ledger_id != ledger
+            || e.database_epoch != epoch
             || e.signer_key_id != keys.writer.id
         {
             return Err(ReceiptError::InvalidSequence);
         }
-        e.verify(keys.writer.public_key, h, v)?;
+        version = e.version;
+        record.authenticate(keys.writer.public_key, h, v)?;
         prev = e.entry_hash;
     }
     Ok(seq)
 }
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_checkpoint(
-    entries: &[ReceiptEntry],
+    entries: &[impl Record],
     cp: &ExternalCheckpoint,
     expected_previous_confirmed: Option<&CheckpointAnchor>,
     expected_epoch_link: Option<&EpochLink>,
@@ -92,17 +96,20 @@ pub(crate) fn validate_checkpoint(
             .ok()
             .and_then(|n| n.checked_sub(1))
             .and_then(|i| entries.get(i));
-        if entry.map(|e| e.entry_hash) != Some(anchor.head_hash) {
+        if entry.map(|e| e.view().entry_hash) != Some(anchor.head_hash) {
             return Err(ReceiptError::Rollback);
         }
     }
     let n = usize::try_from(cp.confirmed_seq).map_err(|_| ReceiptError::Rollback)?;
     let prefix = entries.get(..n).ok_or(ReceiptError::Rollback)?;
     let last = prefix.last().ok_or(ReceiptError::Rollback)?;
-    if cp.head_hash != last.entry_hash || cp.ledger_id != *ledger || cp.database_epoch != *epoch {
+    if cp.head_hash != last.view().entry_hash
+        || cp.ledger_id != *ledger
+        || cp.database_epoch != *epoch
+    {
         return Err(ReceiptError::Rollback);
     }
-    if state_roots(prefix, carry_over_state, h)
+    if checkpoint::record_roots(prefix, carry_over_state, h)
         != (cp.consumed_approvals_digest, cp.active_reservations_digest)
     {
         return Err(ReceiptError::RootMismatch);
@@ -114,6 +121,32 @@ pub(crate) fn validate_checkpoint(
 #[allow(clippy::too_many_arguments)]
 pub fn verify_receipt_chain(
     entries: &[ReceiptEntry],
+    checkpoint: Option<&ExternalCheckpoint>,
+    expected_ledger_id: &LedgerId,
+    expected_database_epoch: &DatabaseEpoch,
+    expected_previous_confirmed: Option<&CheckpointAnchor>,
+    expected_epoch_link: Option<&EpochLink>,
+    carry_over_state: Option<&LiveStateIndex>,
+    keys: TrustKeys<'_>,
+    h: &dyn Hasher,
+    v: &dyn Ed25519Verifier,
+) -> VerificationReport {
+    verifier::verify_records(
+        entries,
+        checkpoint,
+        expected_ledger_id,
+        expected_database_epoch,
+        expected_previous_confirmed,
+        expected_epoch_link,
+        carry_over_state,
+        keys,
+        h,
+        v,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_records<E: verifier::Record>(
+    entries: &[E],
     checkpoint: Option<&ExternalCheckpoint>,
     expected_ledger_id: &LedgerId,
     expected_database_epoch: &DatabaseEpoch,
@@ -141,6 +174,12 @@ pub fn verify_receipt_chain(
         h,
         v,
     ) else {
+        if entries
+            .windows(2)
+            .any(|pair| pair[0].view().version > pair[1].view().version)
+        {
+            report.status = Invalid(ReceiptError::InvalidSequence);
+        }
         return report;
     };
     report.verified_head_seq = head;
@@ -178,4 +217,94 @@ pub fn verify_receipt_chain(
         },
     };
     report
+}
+
+// Borrow signed fields without copying the ledger or changing the signed representation.
+pub(crate) struct RecordView<'a> {
+    pub seq: u64,
+    pub ledger_id: &'a LedgerId,
+    pub database_epoch: &'a DatabaseEpoch,
+    pub prev_hash: Sha256Digest,
+    pub entry_hash: Sha256Digest,
+    pub signer_key_id: &'a str,
+    pub action: Option<ActionView<'a>>,
+    pub version: u32,
+}
+pub(crate) struct ActionView<'a> {
+    pub seq: u64,
+    pub action_id: &'a ActionId,
+    pub kind: ReceiptKind,
+    pub payload_digest: Sha256Digest,
+    pub consumed_nonce: Option<&'a str>,
+}
+pub(crate) trait Record {
+    fn view(&self) -> RecordView<'_>;
+    fn authenticate(
+        &self,
+        pk: &[u8; 32],
+        h: &dyn Hasher,
+        v: &dyn Ed25519Verifier,
+    ) -> Result<(), ReceiptError>;
+}
+impl Record for ReceiptEntry {
+    fn view(&self) -> RecordView<'_> {
+        RecordView {
+            seq: self.seq,
+            ledger_id: &self.ledger_id,
+            database_epoch: &self.database_epoch,
+            prev_hash: self.prev_hash,
+            entry_hash: self.entry_hash,
+            signer_key_id: &self.signer_key_id,
+            version: 1,
+            action: Some(ActionView {
+                seq: self.seq,
+                action_id: &self.action_id,
+                kind: self.kind,
+                payload_digest: self.payload_digest,
+                consumed_nonce: self.consumed_nonce.as_deref(),
+            }),
+        }
+    }
+    fn authenticate(
+        &self,
+        pk: &[u8; 32],
+        h: &dyn Hasher,
+        v: &dyn Ed25519Verifier,
+    ) -> Result<(), ReceiptError> {
+        self.verify(pk, h, v)
+    }
+}
+impl Record for LedgerReceiptEntry {
+    fn view(&self) -> RecordView<'_> {
+        match self {
+            Self::V1(e) => e.view(),
+            Self::V2(e) => RecordView {
+                seq: e.seq,
+                ledger_id: &e.ledger_id,
+                database_epoch: &e.database_epoch,
+                prev_hash: e.prev_hash,
+                entry_hash: e.entry_hash,
+                signer_key_id: &e.signer_key_id,
+                version: 2,
+                action: match (&e.subject, e.kind.action_kind()) {
+                    (ReceiptSubject::Action { action_id }, Some(kind)) => Some(ActionView {
+                        seq: e.seq,
+                        action_id,
+                        kind,
+                        payload_digest: e.payload_digest,
+                        consumed_nonce: e.consumed_nonce.as_deref(),
+                    }),
+                    _ => None,
+                },
+            },
+        }
+    }
+    fn authenticate(
+        &self,
+        pk: &[u8; 32],
+        h: &dyn Hasher,
+        v: &dyn Ed25519Verifier,
+    ) -> Result<(), ReceiptError> {
+        self.verify(pk, h, v)
+    }
 }

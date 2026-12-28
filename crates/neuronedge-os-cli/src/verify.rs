@@ -340,6 +340,8 @@ fn reason(e: ReceiptError) -> &'static str {
         ReceiptError::ReconciliationRequired => "reconciliation required",
         ReceiptError::NotCovered => "not covered by the checkpoint",
         ReceiptError::InvalidSequence => "no receipt entries",
+        ReceiptError::ExportHeadMismatch => "export head does not match the receipt chain",
+        ReceiptError::NonceMismatch => "export head nonce does not match the expected nonce",
     }
 }
 const KEY_SEPARATION: &str =

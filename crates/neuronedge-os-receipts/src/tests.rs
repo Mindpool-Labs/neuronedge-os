@@ -925,3 +925,1121 @@ fn repeat_dispatch_across_epoch_rollover_requires_reconciliation() -> Test {
     }
     Ok(())
 }
+
+fn as_v2(e: &ReceiptEntry) -> ReceiptEntryV2 {
+    ReceiptEntryV2 {
+        schema_version: 2,
+        seq: e.seq,
+        ledger_id: e.ledger_id.clone(),
+        database_epoch: e.database_epoch.clone(),
+        subject: ReceiptSubject::Action {
+            action_id: e.action_id.clone(),
+        },
+        kind: e.kind.into(),
+        timestamp_ms: e.timestamp_ms,
+        payload_digest: e.payload_digest,
+        consumed_nonce: e.consumed_nonce.clone(),
+        prev_hash: e.prev_hash,
+        entry_hash: ZERO,
+        signer_key_id: "writer".into(),
+        signature: [0; 64],
+    }
+}
+
+fn defense_entry(e: &ReceiptEntry) -> Result<ReceiptEntryV2, ReceiptError> {
+    Ok(ReceiptEntryV2 {
+        subject: ReceiptSubject::Session {
+            session_id: SessionId::parse(&format!("sess_{:032x}", 1))?,
+            task_id: TaskId::parse(&format!("task_{:032x}", 1))?,
+        },
+        kind: ReceiptKindV2::DefenseEvent {
+            kind: DefenseEventKind::SessionContained,
+            severity: DefenseSeverity::High,
+            ttp_id: Some("T1000.1-a_b".into()),
+            metadata_digest: ZERO,
+        },
+        consumed_nonce: None,
+        ..as_v2(e)
+    })
+}
+
+#[test]
+fn v2_subjects_and_validation() -> Test {
+    let e = chain()?;
+    let action = as_v2(&e[0]);
+    let event = defense_entry(&e[0])?;
+    for entry in [
+        action.clone(),
+        event.clone(),
+        ReceiptEntryV2 {
+            subject: action.subject.clone(),
+            ..event.clone()
+        },
+    ] {
+        let mut signed = entry.sign(&Hash, &Key(1))?;
+        signed.verify(KEYS.writer.public_key, &Hash, &Key(0))?;
+        signed.payload_digest = Sha256Digest::from_bytes([1; 32]);
+        assert_eq!(
+            signed.verify(KEYS.writer.public_key, &Hash, &Key(0)),
+            Err(ReceiptError::Invalid)
+        );
+    }
+    for invalid in [
+        ReceiptEntryV2 {
+            schema_version: 1,
+            ..action.clone()
+        },
+        ReceiptEntryV2 {
+            schema_version: 3,
+            ..event.clone()
+        },
+        ReceiptEntryV2 {
+            subject: event.subject.clone(),
+            ..action.clone()
+        },
+        ReceiptEntryV2 {
+            consumed_nonce: Some("nonce".into()),
+            ..event.clone()
+        },
+        ReceiptEntryV2 {
+            seq: 0,
+            ..event.clone()
+        },
+    ] {
+        assert_eq!(invalid.sign(&Hash, &Key(1)), Err(ReceiptError::Invalid));
+    }
+    for bad in ["", "a b", "a\n", "é", "a/", &"x".repeat(65)] {
+        let mut invalid = event.clone();
+        if let ReceiptKindV2::DefenseEvent { ttp_id, .. } = &mut invalid.kind {
+            *ttp_id = Some(bad.into());
+        }
+        assert_eq!(invalid.compute_hash(&Hash), Err(ReceiptError::Invalid));
+    }
+    for kind in [ReceiptKindV2::GrantIssued, ReceiptKindV2::ApprovalConsumed] {
+        let mut entry = ReceiptEntryV2 {
+            kind,
+            ..action.clone()
+        };
+        for nonce in [None, Some("".into()), Some("n".repeat(1025))] {
+            entry.consumed_nonce = nonce;
+            assert_eq!(entry.compute_hash(&Hash), Err(ReceiptError::Invalid));
+        }
+        entry.consumed_nonce = Some("n".repeat(1024));
+        entry.compute_hash(&Hash)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn ledger_upgrade_preserves_roots_and_rejects_downgrade() -> Test {
+    let original = chain()?;
+    let mut entries = vec![LedgerReceiptEntry::V1(original[0].clone())];
+    for e in &original[1..] {
+        let mut next = as_v2(e);
+        next.prev_hash = entries.last().ok_or(ReceiptError::Invalid)?.entry_hash();
+        entries.push(LedgerReceiptEntry::V2(next.sign(&Hash, &Key(1))?));
+    }
+    let verify = |entries: &[LedgerReceiptEntry]| {
+        verify_receipt_chain_ledger(
+            entries,
+            None,
+            &original[0].ledger_id,
+            &original[0].database_epoch,
+            None,
+            None,
+            None,
+            KEYS,
+            &Hash,
+            &Key(0),
+        )
+        .status
+    };
+    assert_eq!(
+        verify(&entries),
+        VerificationStatus::VerifiedWithUnconfirmedSuffix
+    );
+    assert_eq!(
+        state_roots_ledger(&entries, None, &Hash),
+        state_roots(&original, None, &Hash)
+    );
+    let downgrade = ReceiptEntry {
+        seq: 5,
+        prev_hash: entries[3].entry_hash(),
+        ..original[0].clone()
+    }
+    .sign(&Hash, &Key(1))?;
+    entries.push(LedgerReceiptEntry::V1(downgrade));
+    assert_eq!(
+        verify(&entries),
+        VerificationStatus::Invalid(ReceiptError::InvalidSequence)
+    );
+    Ok(())
+}
+
+#[test]
+fn sibling_dispatches_and_defense_confirmation() -> Test {
+    let mut actions = chain()?;
+    let sibling = ActionId::parse(&format!("act_{:032x}", 2))?;
+    for mut e in chain()? {
+        e.action_id = sibling.clone();
+        actions.push(e);
+    }
+    let mut entries = Vec::new();
+    let mut prev = ZERO;
+    for i in [0, 1, 2, 4, 5, 6, 3, 7] {
+        let mut e = as_v2(&actions[i]);
+        if i == 7 {
+            let mut event = defense_entry(&actions[0])?;
+            event.seq = 8;
+            event.prev_hash = prev;
+            event.subject = ReceiptSubject::Action {
+                action_id: actions[0].action_id.clone(),
+            };
+            let signed = event.sign(&Hash, &Key(1))?;
+            prev = signed.entry_hash;
+            entries.push(LedgerReceiptEntry::V2(signed));
+        }
+        e.seq = entries.len() as u64 + 1;
+        e.prev_hash = prev;
+        let signed = e.sign(&Hash, &Key(1))?;
+        prev = signed.entry_hash;
+        entries.push(LedgerReceiptEntry::V2(signed));
+    }
+    let mut c = cp(&actions)?;
+    c.confirmed_seq = 9;
+    c.head_hash = prev;
+    let c = c.sign(None, &Hash, &Key(2))?;
+    let r = expected(&actions)?;
+    for (id, seq) in [(&actions[0].action_id, 7), (&sibling, 9)] {
+        let mut sink = Sink(true);
+        let permit = verify_pre_dispatch_checkpoint_ledger(
+            Some(&c),
+            &entries,
+            &c.ledger_id,
+            &c.database_epoch,
+            None,
+            None,
+            None,
+            id,
+            &ZERO,
+            &ZERO,
+            &ZERO,
+            &[7; 32],
+            &r,
+            DispatchOrigin::FreshLocalWriter,
+            &mut sink,
+            KEYS,
+            &Hash,
+            &Key(0),
+        )?;
+        assert_eq!(permit.dispatch_seq(), seq);
+        assert!(!sink.0);
+    }
+    let check =
+        |seq, kind, challenge: &[u8; 32], requirements: &DispatchRequirements, sink: &mut Sink| {
+            verify_defense_event_checkpoint(
+                Some(&c),
+                &entries,
+                &c.ledger_id,
+                &c.database_epoch,
+                None,
+                None,
+                None,
+                seq,
+                kind,
+                &entries[7].entry_hash(),
+                &ReceiptSubject::Action {
+                    action_id: actions[0].action_id.clone(),
+                },
+                &ZERO,
+                challenge,
+                requirements,
+                sink,
+                KEYS,
+                &Hash,
+                &Key(0),
+            )
+        };
+    let mut sink = Sink(true);
+    let kind = DefenseEventKind::SessionContained;
+    let challenge = &[7; 32];
+    let rejected = Err(ReceiptError::NotCovered);
+    assert_eq!(
+        check(8, DefenseEventKind::CanaryTripped, challenge, &r, &mut sink),
+        rejected
+    );
+    assert_eq!(check(7, kind, challenge, &r, &mut sink), rejected);
+    assert_eq!(check(8, kind, &[0; 32], &r, &mut sink), rejected);
+    for now in [41, 48] {
+        let stale = DispatchRequirements {
+            now_ms: TimestampMs::new(now)?,
+            ..expected(&actions)?
+        };
+        assert_eq!(check(8, kind, challenge, &stale, &mut sink), rejected);
+    }
+    let behind = DispatchRequirements {
+        min_confirmed_seq: 10,
+        ..expected(&actions)?
+    };
+    assert_eq!(check(8, kind, challenge, &behind, &mut sink), rejected);
+    let wrong = DispatchRequirements {
+        live_active_reservations_digest: ZERO,
+        ..expected(&actions)?
+    };
+    assert_eq!(
+        check(8, kind, challenge, &wrong, &mut sink),
+        Err(ReceiptError::RootMismatch)
+    );
+    assert!(sink.0);
+    let confirmed = check(8, kind, challenge, &r, &mut sink)?;
+    assert_eq!(confirmed.confirmed_seq(), 9);
+    assert_eq!(confirmed.event_seq(), 8);
+    assert!(!sink.0);
+    assert_eq!(check(8, kind, challenge, &r, &mut sink), rejected);
+    Ok(())
+}
+
+fn export_head(cp: &ExternalCheckpoint) -> Result<ExportHeadV1, ReceiptError> {
+    ExportHeadV1 {
+        signer_key_id: "".into(),
+        ledger_id: cp.ledger_id.clone(),
+        database_epoch: cp.database_epoch.clone(),
+        epoch_link: None,
+        first_seq: 1,
+        last_seq: cp.confirmed_seq,
+        head_hash: cp.head_hash,
+        total_entries: cp.confirmed_seq,
+        confirmed_seq: cp.confirmed_seq,
+        confirmed_head_hash: Some(cp.head_hash),
+        checkpoint_digest: Some(cp.canonical_digest(&Hash)?),
+        exported_at_ms: TimestampMs::new(43)?,
+        auditor_nonce_hex: "ab".repeat(32),
+        signature: [0; 64],
+    }
+    .sign(&Hash, &Key(1))
+}
+
+#[test]
+fn export_binds_evidence_nonce_and_writer() -> Test {
+    let original = chain()?;
+    let c = cp(&original)?;
+    let entries: Vec<_> = original
+        .iter()
+        .cloned()
+        .map(LedgerReceiptEntry::V1)
+        .collect();
+    let head = export_head(&c)?;
+    let verify = |head: &ExportHeadV1,
+                  key: TrustedKey<'_>,
+                  nonce: Option<&str>,
+                  entries: &[LedgerReceiptEntry],
+                  checkpoint: Option<&ExternalCheckpoint>| {
+        head.verify_head_binding(
+            key,
+            nonce,
+            entries,
+            checkpoint,
+            &c.ledger_id,
+            &c.database_epoch,
+            None,
+            &Hash,
+            &Key(0),
+        )
+    };
+    let nonce = Some(head.auditor_nonce_hex.as_str());
+    verify(&head, KEYS.writer, nonce, &entries, Some(&c))?;
+    let mismatch = Err(ReceiptError::ExportHeadMismatch);
+    for slice in [&entries[..3], &entries[1..]] {
+        assert_eq!(verify(&head, KEYS.writer, nonce, slice, Some(&c)), mismatch);
+    }
+    assert_eq!(verify(&head, KEYS.writer, nonce, &entries, None), mismatch);
+    let swapped = ExternalCheckpoint {
+        sink_challenge: [9; 32],
+        ..c.clone()
+    }
+    .sign(None, &Hash, &Key(2))?;
+    assert_eq!(
+        verify(&head, KEYS.writer, nonce, &entries, Some(&swapped)),
+        mismatch
+    );
+    for bad in [
+        "ff".repeat(32),
+        "AB".repeat(32),
+        "xx".repeat(32),
+        "a".repeat(63),
+    ] {
+        assert_eq!(
+            verify(&head, KEYS.writer, Some(&bad), &entries, Some(&c)),
+            Err(ReceiptError::NonceMismatch)
+        );
+    }
+    let mut altered = head.clone();
+    altered.signature[0] ^= 1;
+    assert_eq!(
+        verify(&altered, KEYS.writer, None, &entries, Some(&c)),
+        Err(ReceiptError::Signature)
+    );
+    assert_eq!(
+        verify(&head, KEYS.checkpoint, None, &entries, Some(&c)),
+        mismatch
+    );
+    let wrong = TrustedKey {
+        id: "writer",
+        public_key: &[3; 32],
+    };
+    assert_eq!(
+        verify(&head, wrong, None, &entries, Some(&c)),
+        Err(ReceiptError::Signature)
+    );
+    let empty = ExportHeadV1 {
+        first_seq: 0,
+        last_seq: 0,
+        total_entries: 0,
+        head_hash: ZERO,
+        confirmed_seq: 0,
+        confirmed_head_hash: None,
+        checkpoint_digest: None,
+        ..head.clone()
+    }
+    .sign(&Hash, &Key(1))?;
+    verify(&empty, KEYS.writer, nonce, &[], None)?;
+    assert_eq!(verify(&empty, KEYS.writer, nonce, &[], Some(&c)), mismatch);
+    Ok(())
+}
+
+#[test]
+fn export_rejects_inconsistent_fields_before_signing() -> Test {
+    let head = export_head(&cp(&chain()?)?)?;
+    for bad in [
+        ExportHeadV1 {
+            first_seq: 0,
+            ..head.clone()
+        },
+        ExportHeadV1 {
+            first_seq: u64::MAX,
+            ..head.clone()
+        },
+        ExportHeadV1 {
+            total_entries: 3,
+            ..head.clone()
+        },
+        ExportHeadV1 {
+            confirmed_seq: 5,
+            ..head.clone()
+        },
+        ExportHeadV1 {
+            confirmed_seq: 0,
+            ..head.clone()
+        },
+        ExportHeadV1 {
+            confirmed_head_hash: None,
+            ..head.clone()
+        },
+        ExportHeadV1 {
+            checkpoint_digest: None,
+            ..head.clone()
+        },
+        ExportHeadV1 {
+            epoch_link: Some(EpochLink {
+                previous_epoch: head.database_epoch.clone(),
+                previous_confirmed_seq: 1,
+                previous_head_hash: ZERO,
+            }),
+            ..head.clone()
+        },
+    ] {
+        assert_eq!(bad.sign(&Hash, &Key(1)), Err(ReceiptError::Invalid));
+    }
+    let malformed = ExportHeadV1 {
+        auditor_nonce_hex: "A".repeat(64),
+        ..head
+    };
+    assert_eq!(
+        malformed.compute_digest(&Hash),
+        Err(ReceiptError::NonceMismatch)
+    );
+    Ok(())
+}
+
+#[test]
+fn session_checkpoint_requires_a_nonzero_challenge_and_event_coverage() -> Test {
+    struct CountingSink(u32);
+    impl ChallengeSink for CountingSink {
+        fn consume(&mut self, _: &[u8; 32]) -> bool {
+            self.0 += 1;
+            true
+        }
+    }
+    let original = chain()?;
+    let prefix = &original[..1];
+    let prior = cp(prefix)?;
+    let mut session = defense_entry(&original[1])?;
+    session.prev_hash = prior.head_hash;
+    let session = session.sign(&Hash, &Key(1))?;
+    let confirmed = ExternalCheckpoint {
+        confirmed_seq: 2,
+        head_hash: session.entry_hash,
+        ..prior.clone()
+    }
+    .sign(None, &Hash, &Key(2))?;
+    let missing = ExternalCheckpoint {
+        sink_challenge: [0; 32],
+        ..confirmed.clone()
+    }
+    .sign(None, &Hash, &Key(2))?;
+    let entries = [
+        LedgerReceiptEntry::V1(original[0].clone()),
+        LedgerReceiptEntry::V2(session.clone()),
+    ];
+    let r = expected(prefix)?;
+    let mut sink = CountingSink(0);
+    let mut check = |cp: &ExternalCheckpoint| {
+        verify_defense_event_checkpoint(
+            Some(cp),
+            &entries,
+            &prior.ledger_id,
+            &prior.database_epoch,
+            None,
+            None,
+            None,
+            2,
+            DefenseEventKind::SessionContained,
+            &session.entry_hash,
+            &session.subject,
+            &ZERO,
+            &cp.sink_challenge,
+            &r,
+            &mut sink,
+            KEYS,
+            &Hash,
+            &Key(0),
+        )
+    };
+    assert_eq!(check(&prior), Err(ReceiptError::NotCovered));
+    assert_eq!(check(&missing), Err(ReceiptError::NotCovered));
+    let proof = check(&confirmed)?;
+    assert_eq!(proof.ledger_id(), &session.ledger_id);
+    assert_eq!(proof.database_epoch(), &session.database_epoch);
+    assert_eq!(proof.kind(), DefenseEventKind::SessionContained);
+    assert_eq!(proof.subject(), &session.subject);
+    assert_eq!(proof.metadata_digest(), &ZERO);
+    assert_eq!(proof.entry_hash(), &session.entry_hash);
+    assert_eq!(proof.confirmed_seq(), 2);
+    assert_eq!(sink.0, 1);
+    Ok(())
+}
+
+#[test]
+fn export_requires_full_prefix_and_consistent_tip() -> Test {
+    let head = export_head(&cp(&chain()?)?)?;
+    let shifted = ExportHeadV1 {
+        first_seq: 2,
+        total_entries: 3,
+        ..head.clone()
+    };
+    let contradictory = ExportHeadV1 {
+        confirmed_head_hash: Some(ZERO),
+        ..head
+    };
+    assert_eq!(
+        [
+            shifted.compute_digest(&Hash),
+            contradictory.compute_digest(&Hash)
+        ],
+        [Err(ReceiptError::Invalid); 2]
+    );
+    Ok(())
+}
+
+#[test]
+fn signed_digest_vectors() -> Test {
+    let entries = chain()?;
+    let action = as_v2(&entries[2]).sign(&Hash, &Key(1))?;
+    let session = defense_entry(&entries[0])?.sign(&Hash, &Key(1))?;
+    let head = export_head(&cp(&entries)?)?;
+    assert_eq!(
+        [
+            action.entry_hash,
+            session.entry_hash,
+            head.compute_digest(&Hash)?
+        ]
+        .map(|d| d.to_oags_string()),
+        [
+            "sha-256:0f9fc5885dbe6e58052de0004db37d17a5a0a41f47ffb3da990a5244b638ce92",
+            "sha-256:de616c1de6f23f2d2b5781d4adf68242a54f9e32bcb34928829e925081ac503b",
+            "sha-256:43acdab0c8538a5b055686fdc6ab98ba852d141f5f3b6147732d286771b877d1",
+        ]
+    );
+    Ok(())
+}
+
+fn other_link() -> Result<EpochLink, ReceiptError> {
+    Ok(EpochLink {
+        previous_epoch: DatabaseEpoch::parse(&format!("ep_{:032x}", 3))?,
+        previous_confirmed_seq: 1,
+        previous_head_hash: ZERO,
+    })
+}
+
+#[test]
+fn rejected_defense_evidence_preserves_challenge() -> Test {
+    #[derive(Clone, Copy)]
+    struct Evidence<'a> {
+        checkpoint: Option<&'a ExternalCheckpoint>,
+        entries: &'a [LedgerReceiptEntry],
+        ledger: &'a LedgerId,
+        epoch: &'a DatabaseEpoch,
+        anchor: Option<&'a CheckpointAnchor>,
+        link: Option<&'a EpochLink>,
+        hash: &'a Sha256Digest,
+        subject: &'a ReceiptSubject,
+        metadata: &'a Sha256Digest,
+        keys: TrustKeys<'a>,
+    }
+    let original = chain()?;
+    let event = defense_entry(&original[1])?.sign(&Hash, &Key(1))?;
+    let entries = [
+        LedgerReceiptEntry::V1(original[0].clone()),
+        LedgerReceiptEntry::V2(event.clone()),
+    ];
+    let c = ExternalCheckpoint {
+        confirmed_seq: 2,
+        head_hash: event.entry_hash,
+        ..cp(&original[..1])?
+    }
+    .sign(None, &Hash, &Key(2))?;
+    let r = expected(&original[..1])?;
+    let valid = Evidence {
+        checkpoint: Some(&c),
+        entries: &entries,
+        ledger: &c.ledger_id,
+        epoch: &c.database_epoch,
+        anchor: None,
+        link: None,
+        hash: &event.entry_hash,
+        subject: &event.subject,
+        metadata: &ZERO,
+        keys: KEYS,
+    };
+    let reject = |e: Evidence<'_>, error| {
+        let mut sink = Sink(true);
+        let result = verify_defense_event_checkpoint(
+            e.checkpoint,
+            e.entries,
+            e.ledger,
+            e.epoch,
+            e.anchor,
+            e.link,
+            None,
+            2,
+            DefenseEventKind::SessionContained,
+            e.hash,
+            e.subject,
+            e.metadata,
+            &[7; 32],
+            &r,
+            &mut sink,
+            e.keys,
+            &Hash,
+            &Key(0),
+        );
+        assert_eq!(result, Err(error));
+        assert!(sink.0);
+    };
+    reject(
+        Evidence {
+            checkpoint: None,
+            ..valid
+        },
+        ReceiptError::MissingCheckpoint,
+    );
+    let mut tampered = original[0].clone();
+    tampered.payload_digest = event.entry_hash;
+    reject(
+        Evidence {
+            entries: &[LedgerReceiptEntry::V1(tampered), entries[1].clone()],
+            ..valid
+        },
+        ReceiptError::Invalid,
+    );
+    let mut bad = c.clone();
+    bad.signature[0] ^= 1;
+    reject(
+        Evidence {
+            checkpoint: Some(&bad),
+            ..valid
+        },
+        ReceiptError::Signature,
+    );
+    reject(
+        Evidence {
+            keys: TrustKeys {
+                checkpoint: TrustedKey {
+                    public_key: KEYS.writer.public_key,
+                    ..KEYS.checkpoint
+                },
+                ..KEYS
+            },
+            ..valid
+        },
+        ReceiptError::KeySeparation,
+    );
+    reject(
+        Evidence {
+            ledger: &LedgerId::parse(&format!("ldg_{:032x}", 2))?,
+            ..valid
+        },
+        ReceiptError::InvalidSequence,
+    );
+    reject(
+        Evidence {
+            epoch: &other_link()?.previous_epoch,
+            ..valid
+        },
+        ReceiptError::InvalidSequence,
+    );
+    reject(
+        Evidence {
+            link: Some(&other_link()?),
+            ..valid
+        },
+        ReceiptError::EpochLinkMismatch,
+    );
+    reject(
+        Evidence {
+            anchor: Some(&CheckpointAnchor {
+                seq: 3,
+                head_hash: ZERO,
+            }),
+            ..valid
+        },
+        ReceiptError::Rollback,
+    );
+    let wrong_head = ExternalCheckpoint {
+        head_hash: ZERO,
+        ..c.clone()
+    }
+    .sign(None, &Hash, &Key(2))?;
+    reject(
+        Evidence {
+            checkpoint: Some(&wrong_head),
+            ..valid
+        },
+        ReceiptError::Rollback,
+    );
+    reject(
+        Evidence {
+            hash: &ZERO,
+            ..valid
+        },
+        ReceiptError::NotCovered,
+    );
+    reject(
+        Evidence {
+            subject: &as_v2(&original[0]).subject,
+            ..valid
+        },
+        ReceiptError::NotCovered,
+    );
+    reject(
+        Evidence {
+            metadata: &event.entry_hash,
+            ..valid
+        },
+        ReceiptError::NotCovered,
+    );
+    Ok(())
+}
+
+#[test]
+fn signed_receipt_fields_reject_individual_changes() -> Test {
+    let original = chain()?;
+    let action = as_v2(&original[2]).sign(&Hash, &Key(1))?;
+    let event = defense_entry(&original[0])?.sign(&Hash, &Key(1))?;
+    let reject = |entry: ReceiptEntryV2| {
+        assert_eq!(
+            entry.verify(KEYS.writer.public_key, &Hash, &Key(0)),
+            Err(ReceiptError::Invalid)
+        );
+    };
+    macro_rules! change {
+        ($base:ident, $field:ident, $value:expr) => {
+            reject(ReceiptEntryV2 {
+                $field: $value,
+                ..$base.clone()
+            })
+        };
+    }
+    for signed in [&action, &event] {
+        change!(signed, schema_version, 1);
+        change!(signed, seq, 5);
+        change!(
+            signed,
+            ledger_id,
+            LedgerId::parse(&format!("ldg_{:032x}", 2))?
+        );
+        change!(signed, database_epoch, other_link()?.previous_epoch);
+        change!(signed, timestamp_ms, TimestampMs::new(43)?);
+        change!(signed, payload_digest, signed.entry_hash);
+        change!(signed, prev_hash, signed.entry_hash);
+        change!(signed, signer_key_id, "other".into());
+    }
+    change!(
+        action,
+        subject,
+        ReceiptSubject::Action {
+            action_id: ActionId::parse(&format!("act_{:032x}", 2))?
+        }
+    );
+    change!(action, kind, ReceiptKindV2::GrantIssued);
+    change!(action, consumed_nonce, Some("changed".into()));
+    change!(event, subject, action.subject.clone());
+    for (session, task) in [(1, 2), (2, 1)] {
+        change!(
+            event,
+            subject,
+            ReceiptSubject::Session {
+                session_id: SessionId::parse(&format!("sess_{session:032x}"))?,
+                task_id: TaskId::parse(&format!("task_{task:032x}"))?,
+            }
+        );
+    }
+    for field in ["kind", "severity", "ttp_id", "metadata_digest"] {
+        let mut changed = event.clone();
+        let ReceiptKindV2::DefenseEvent {
+            kind,
+            severity,
+            ttp_id,
+            metadata_digest,
+        } = &mut changed.kind
+        else {
+            return Err(ReceiptError::Invalid);
+        };
+        match field {
+            "kind" => *kind = DefenseEventKind::CanaryTripped,
+            "severity" => *severity = DefenseSeverity::Low,
+            "ttp_id" => *ttp_id = None,
+            _ => *metadata_digest = event.entry_hash,
+        }
+        reject(changed);
+    }
+    Ok(())
+}
+
+#[test]
+fn signed_export_fields_reject_individual_changes() -> Test {
+    let original = chain()?;
+    let c = cp(&original[..2])?;
+    let head = ExportHeadV1 {
+        last_seq: 4,
+        total_entries: 4,
+        head_hash: original[3].entry_hash,
+        ..export_head(&c)?
+    }
+    .sign(&Hash, &Key(1))?;
+    let entries: Vec<_> = original.into_iter().map(LedgerReceiptEntry::V1).collect();
+    let verify = |candidate: &ExportHeadV1| {
+        candidate.verify_head_binding(
+            KEYS.writer,
+            None,
+            &entries,
+            Some(&c),
+            &head.ledger_id,
+            &head.database_epoch,
+            None,
+            &Hash,
+            &Key(0),
+        )
+    };
+    assert_eq!(verify(&head), Ok(false));
+    macro_rules! change {
+        ($field:ident, $value:expr) => {{
+            let changed = ExportHeadV1 {
+                $field: $value,
+                ..head.clone()
+            };
+            assert_ne!(
+                changed.compute_digest(&Hash),
+                head.compute_digest(&Hash),
+                stringify!($field)
+            );
+            assert!(verify(&changed).is_err(), stringify!($field));
+        }};
+    }
+    change!(signer_key_id, "other".into());
+    change!(ledger_id, LedgerId::parse(&format!("ldg_{:032x}", 2))?);
+    change!(database_epoch, other_link()?.previous_epoch);
+    change!(epoch_link, Some(other_link()?));
+    change!(first_seq, 2);
+    change!(last_seq, 5);
+    change!(head_hash, ZERO);
+    change!(total_entries, 3);
+    change!(confirmed_seq, 1);
+    change!(confirmed_head_hash, Some(ZERO));
+    change!(checkpoint_digest, Some(ZERO));
+    change!(exported_at_ms, TimestampMs::new(44)?);
+    change!(auditor_nonce_hex, "cd".repeat(32));
+    Ok(())
+}
+
+#[test]
+fn export_authenticates_the_entire_chain_and_checkpoint() -> Test {
+    let original = chain()?;
+    let c = cp(&original)?;
+    let head = export_head(&c)?;
+    let entries: Vec<_> = original
+        .iter()
+        .cloned()
+        .map(LedgerReceiptEntry::V1)
+        .collect();
+    let binding = |records: &[LedgerReceiptEntry]| {
+        head.verify_head_binding(
+            KEYS.writer,
+            None,
+            records,
+            Some(&c),
+            &c.ledger_id,
+            &c.database_epoch,
+            None,
+            &Hash,
+            &Key(0),
+        )
+    };
+    let verify =
+        |records: &[LedgerReceiptEntry], checkpoint: &ExternalCheckpoint, nonce: Option<&str>| {
+            verify_receipt_export(
+                &head,
+                records,
+                Some(checkpoint),
+                nonce,
+                &c.ledger_id,
+                &c.database_epoch,
+                None,
+                None,
+                None,
+                KEYS,
+                &Hash,
+                &Key(0),
+            )
+        };
+    for nonce in [None, Some(head.auditor_nonce_hex.as_str())] {
+        let report = verify(&entries, &c, nonce)?;
+        assert_eq!(report.nonce_verified, nonce.is_some());
+        assert_eq!(report.exported_at_ms, head.exported_at_ms);
+        assert_eq!(report.chain.status, VerificationStatus::Verified);
+        assert_eq!(report.chain.confirmed_checkpoint_seq, Some(4));
+    }
+    assert_eq!(
+        verify(&entries, &c, Some(&"ff".repeat(32))),
+        Err(ReceiptError::NonceMismatch)
+    );
+    let mut bad = c.clone();
+    bad.signature[0] ^= 1;
+    assert_eq!(verify(&entries, &bad, None), Err(ReceiptError::Signature));
+    let mut shifted = entries.clone();
+    shifted[0] = entries[1].clone();
+    assert_eq!(binding(&shifted), Err(ReceiptError::ExportHeadMismatch));
+    for i in [0, 1, 3] {
+        let mut changed = entries.clone();
+        let replacement = ReceiptEntry {
+            payload_digest: c.head_hash,
+            ..original[i].clone()
+        }
+        .sign(&Hash, &Key(1))?;
+        changed[i] = LedgerReceiptEntry::V1(replacement);
+        if i == 3 {
+            assert_eq!(binding(&changed), Err(ReceiptError::ExportHeadMismatch));
+            assert_eq!(
+                verify(&changed, &c, None),
+                Err(ReceiptError::ExportHeadMismatch)
+            );
+        } else {
+            assert_eq!(binding(&changed), Ok(false));
+            assert_eq!(verify(&changed, &c, None), Err(ReceiptError::Invalid));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn export_binds_trusted_identity_and_checkpoint_position() -> Test {
+    let original = chain()?;
+    let c = cp(&original[..2])?;
+    let head = ExportHeadV1 {
+        last_seq: 4,
+        total_entries: 4,
+        head_hash: original[3].entry_hash,
+        ..export_head(&c)?
+    }
+    .sign(&Hash, &Key(1))?;
+    let entries: Vec<_> = original.into_iter().map(LedgerReceiptEntry::V1).collect();
+    let ledger = LedgerId::parse(&format!("ldg_{:032x}", 2))?;
+    let epoch = DatabaseEpoch::parse(&format!("ep_{:032x}", 2))?;
+    let link = other_link()?;
+    let mismatch = Err(ReceiptError::ExportHeadMismatch);
+    for (id, generation, history) in [
+        (&ledger, &c.database_epoch, None),
+        (&c.ledger_id, &epoch, None),
+        (&c.ledger_id, &c.database_epoch, Some(&link)),
+    ] {
+        assert_eq!(
+            head.verify_head_binding(
+                KEYS.writer,
+                None,
+                &entries,
+                Some(&c),
+                id,
+                generation,
+                history,
+                &Hash,
+                &Key(0)
+            ),
+            mismatch
+        );
+        assert_eq!(
+            verify_receipt_export(
+                &head,
+                &entries,
+                Some(&c),
+                None,
+                id,
+                generation,
+                None,
+                history,
+                None,
+                KEYS,
+                &Hash,
+                &Key(0)
+            ),
+            Err(ReceiptError::ExportHeadMismatch)
+        );
+    }
+    let report = verify_receipt_export(
+        &head,
+        &entries,
+        Some(&c),
+        None,
+        &c.ledger_id,
+        &c.database_epoch,
+        None,
+        None,
+        None,
+        KEYS,
+        &Hash,
+        &Key(0),
+    )?;
+    assert_eq!(
+        report.chain.status,
+        VerificationStatus::VerifiedWithUnconfirmedSuffix
+    );
+    assert_eq!(report.chain.unconfirmed_suffix_count, 2);
+    // Re-sign both objects so only the checkpoint's identity or position conflicts.
+    for changed in [
+        ExternalCheckpoint {
+            ledger_id: ledger,
+            ..c.clone()
+        },
+        ExternalCheckpoint {
+            database_epoch: epoch,
+            ..c.clone()
+        },
+        ExternalCheckpoint {
+            epoch_link: Some(link),
+            ..c.clone()
+        },
+        ExternalCheckpoint {
+            head_hash: entries[0].entry_hash(),
+            ..c.clone()
+        },
+    ] {
+        let changed = changed.sign(None, &Hash, &Key(2))?;
+        let signed = ExportHeadV1 {
+            checkpoint_digest: Some(changed.canonical_digest(&Hash)?),
+            confirmed_head_hash: Some(changed.head_hash),
+            ..head.clone()
+        }
+        .sign(&Hash, &Key(1))?;
+        assert_eq!(
+            signed.verify_head_binding(
+                KEYS.writer,
+                None,
+                &entries,
+                Some(&changed),
+                &c.ledger_id,
+                &c.database_epoch,
+                None,
+                &Hash,
+                &Key(0)
+            ),
+            mismatch
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_export_requires_empty_evidence_and_no_prior_anchor_or_link() -> Test {
+    let original = chain()?;
+    let c = cp(&original)?;
+    let head = export_head(&c)?;
+    let entries: Vec<_> = original.into_iter().map(LedgerReceiptEntry::V1).collect();
+    let empty = ExportHeadV1 {
+        first_seq: 0,
+        last_seq: 0,
+        total_entries: 0,
+        head_hash: ZERO,
+        confirmed_seq: 0,
+        confirmed_head_hash: None,
+        checkpoint_digest: None,
+        ..head.clone()
+    }
+    .sign(&Hash, &Key(1))?;
+    let verify = |candidate: &ExportHeadV1,
+                  records: &[LedgerReceiptEntry],
+                  checkpoint: Option<&ExternalCheckpoint>,
+                  anchor: Option<&CheckpointAnchor>,
+                  link: Option<&EpochLink>| {
+        verify_receipt_export(
+            candidate,
+            records,
+            checkpoint,
+            None,
+            &c.ledger_id,
+            &c.database_epoch,
+            anchor,
+            link,
+            None,
+            KEYS,
+            &Hash,
+            &Key(0),
+        )
+    };
+    let report = verify(&empty, &[], None, None, None)?;
+    assert_eq!(report.chain.status, VerificationStatus::Verified);
+    assert_eq!(report.chain.verified_head_seq, 0);
+    assert_eq!(report.chain.unconfirmed_suffix_count, 0);
+    assert_eq!(report.chain.confirmed_checkpoint_seq, None);
+    let mismatch = Err(ReceiptError::ExportHeadMismatch);
+    assert_eq!(verify(&head, &[], Some(&c), None, None), mismatch);
+    assert_eq!(verify(&empty, &entries, None, None, None), mismatch);
+    assert_eq!(verify(&empty, &[], Some(&c), None, None), mismatch);
+    let anchor = CheckpointAnchor {
+        seq: c.confirmed_seq,
+        head_hash: c.head_hash,
+    };
+    assert_eq!(
+        verify(&empty, &[], None, Some(&anchor), None),
+        Err(ReceiptError::Rollback)
+    );
+    let link = other_link()?;
+    let linked = ExportHeadV1 {
+        epoch_link: Some(link.clone()),
+        ..empty
+    }
+    .sign(&Hash, &Key(1))?;
+    assert_eq!(
+        verify(&linked, &[], None, None, Some(&link)),
+        Err(ReceiptError::EpochLinkMismatch)
+    );
+    Ok(())
+}

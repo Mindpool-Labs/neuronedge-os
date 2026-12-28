@@ -185,6 +185,50 @@ fn m10_published_ids() -> Result<(), Error> {
 }
 
 #[test]
+fn boot_session_epoch_identifier() {
+    assert!(BootSessionEpoch::parse("boot_00000000000000000000000000000001").is_ok());
+    for bad in [
+        "boot_",
+        "boot_0000000000000000000000000000000A",
+        "ep_00000000000000000000000000000001",
+    ] {
+        assert!(BootSessionEpoch::parse(bad).is_err());
+    }
+}
+
+#[test]
+fn defense_enum_wire_and_serde_round_trips() {
+    macro_rules! check {
+        ($ty:ty, [$($value:ident => $wire:literal),+ $(,)?]) => {{
+            $(
+                let value = <$ty>::$value;
+                assert_eq!(value.wire(), $wire);
+                assert_eq!(<$ty>::parse($wire), Ok(value));
+                let json = serde_json::to_string(&value).ok();
+                assert_eq!(json.as_deref(), Some(format!("\"{}\"", $wire).as_str()));
+                assert_eq!(json.and_then(|text| serde_json::from_str::<$ty>(&text).ok()), Some(value));
+            )+
+            assert!(<$ty>::parse("invalid").is_err());
+        }};
+    }
+    check!(ContainmentDisposition, [Draining => "draining", Contained => "contained"]);
+    check!(DefenseEventKind, [
+        SessionContained => "session_contained",
+        CanaryTripped => "canary_tripped",
+        TaintEscalated => "taint_escalated",
+        FrictionFreeze => "friction_freeze",
+        DefensePolicyChanged => "defense_policy_changed",
+    ]);
+    check!(DefenseSeverity, [Info => "info", Low => "low", Medium => "medium", High => "high", Critical => "critical"]);
+    check!(OperatorErrorCode, [
+        SessionContained => "session_contained",
+        StaleInspection => "stale_inspection",
+        CheckpointUnavailable => "checkpoint_unavailable",
+        UnsupportedCapability => "unsupported_capability",
+    ]);
+}
+
+#[test]
 fn published_oags_prefixes_round_trip() -> Result<(), Error> {
     macro_rules! round_trip {
         ($ty:ty, $prefix:literal) => {{

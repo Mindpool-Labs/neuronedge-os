@@ -15,6 +15,9 @@ pub use manifest::*;
 /// verifier.
 pub mod verifier;
 pub use verifier::*;
+/// Versioned ledger receipts and signed export heads.
+pub mod v2;
+pub use v2::*;
 /// Evidence validation failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReceiptError {
@@ -38,6 +41,10 @@ pub enum ReceiptError {
     NotCovered,
     /// Invalid Sequence.
     InvalidSequence,
+    /// The export head differs from the supplied evidence or trusted identity.
+    ExportHeadMismatch,
+    /// The auditor nonce is malformed or differs from the expected value.
+    NonceMismatch,
 }
 
 impl From<neuronedge_os_types::Error> for ReceiptError {

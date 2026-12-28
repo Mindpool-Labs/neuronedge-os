@@ -125,12 +125,19 @@ pub fn state_roots(
     carry_over_state: Option<&LiveStateIndex>,
     h: &dyn Hasher,
 ) -> (Sha256Digest, Sha256Digest) {
+    checkpoint::record_roots(entries, carry_over_state, h)
+}
+pub(crate) fn record_roots<E: verifier::Record>(
+    entries: &[E],
+    carry_over_state: Option<&LiveStateIndex>,
+    h: &dyn Hasher,
+) -> (Sha256Digest, Sha256Digest) {
     let LiveStateIndex {
         mut approvals,
         mut grants,
         mut holds,
     } = carry_over_state.cloned().unwrap_or_default();
-    for e in entries {
+    for e in entries.iter().filter_map(|e| e.view().action) {
         match e.kind {
             ReceiptKind::GrantIssued | ReceiptKind::ApprovalConsumed => {
                 let set = if e.kind == ReceiptKind::GrantIssued {
@@ -138,11 +145,11 @@ pub fn state_roots(
                 } else {
                     &mut approvals
                 };
-                if let Some(nonce) = &e.consumed_nonce {
+                if let Some(nonce) = e.consumed_nonce {
                     set.insert((
                         e.action_id.clone(),
                         *e.payload_digest.as_bytes(),
-                        nonce.clone(),
+                        nonce.into(),
                     ));
                 }
             }
@@ -150,7 +157,7 @@ pub fn state_roots(
                 holds.insert(e.action_id.clone(), e.payload_digest);
             }
             ReceiptKind::DispatchOutcomeKnown | ReceiptKind::Reconciled => {
-                holds.remove(&e.action_id);
+                holds.remove(e.action_id);
             }
             _ => {}
         }
@@ -158,6 +165,10 @@ pub fn state_roots(
     live_state_roots(&approvals, &grants, &holds, h)
 }
 impl ExternalCheckpoint {
+    /// Return the canonical digest covered by the checkpoint signature.
+    pub fn canonical_digest(&self, h: &dyn Hasher) -> Result<Sha256Digest, ReceiptError> {
+        self.digest(h).map(Sha256Digest::from_bytes)
+    }
     fn digest(&self, h: &dyn Hasher) -> Result<[u8; 32], ReceiptError> {
         if self.confirmed_seq == 0 || !key_valid(&self.checkpoint_key_id) {
             return Err(ReceiptError::Invalid);
@@ -177,17 +188,7 @@ impl ExternalCheckpoint {
                 ])
             }
         };
-        let link = match &self.epoch_link {
-            None => CanonicalValue::Null,
-            Some(l) if l.previous_epoch != self.database_epoch && l.previous_confirmed_seq > 0 => {
-                object([
-                    ("previous_epoch", l.previous_epoch.as_str().into()),
-                    ("previous_confirmed_seq", l.previous_confirmed_seq.into()),
-                    ("previous_head_hash", l.previous_head_hash.into()),
-                ])
-            }
-            _ => return Err(ReceiptError::Invalid),
-        };
+        let link = canonical_link(self.epoch_link.as_ref(), &self.database_epoch)?;
         Ok(h.sha256(
             &object([
                 ("domain", "neuronedge-os.external-checkpoint.v1".into()),
@@ -347,6 +348,48 @@ pub fn verify_pre_dispatch_checkpoint(
     h: &dyn Hasher,
     v: &dyn Ed25519Verifier,
 ) -> Result<DispatchPermit, ReceiptError> {
+    checkpoint::dispatch_records(
+        checkpoint,
+        entries,
+        expected_ledger_id,
+        expected_database_epoch,
+        expected_previous_confirmed,
+        expected_epoch_link,
+        carry_over_state,
+        expected_action_id,
+        expected_approval_digest,
+        expected_reservation_digest,
+        expected_dispatch_digest,
+        expected_sink_challenge,
+        r,
+        origin,
+        sink,
+        keys,
+        h,
+        v,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_records<E: verifier::Record>(
+    checkpoint: Option<&ExternalCheckpoint>,
+    entries: &[E],
+    expected_ledger_id: &LedgerId,
+    expected_database_epoch: &DatabaseEpoch,
+    expected_previous_confirmed: Option<&CheckpointAnchor>,
+    expected_epoch_link: Option<&EpochLink>,
+    carry_over_state: Option<&LiveStateIndex>,
+    expected_action_id: &ActionId,
+    expected_approval_digest: &Sha256Digest,
+    expected_reservation_digest: &Sha256Digest,
+    expected_dispatch_digest: &Sha256Digest,
+    expected_sink_challenge: &[u8; 32],
+    r: &DispatchRequirements,
+    origin: DispatchOrigin,
+    sink: &mut dyn ChallengeSink,
+    keys: TrustKeys<'_>,
+    h: &dyn Hasher,
+    v: &dyn Ed25519Verifier,
+) -> Result<DispatchPermit, ReceiptError> {
     use ReceiptKind::*;
     let cp = checkpoint.ok_or(ReceiptError::MissingCheckpoint)?;
     crate::verifier::validate_chain(
@@ -380,7 +423,8 @@ pub fn verify_pre_dispatch_checkpoint(
     }
     let mut events = entries
         .iter()
-        .filter(|e| &e.action_id == expected_action_id);
+        .filter_map(|e| e.view().action)
+        .filter(|e| e.action_id == expected_action_id);
     if origin == DispatchOrigin::Recovery && events.clone().any(|e| e.kind == DispatchStarted) {
         return Err(ReceiptError::ReconciliationRequired);
     }
@@ -397,8 +441,58 @@ pub fn verify_pre_dispatch_checkpoint(
         }
         dispatch_seq = e.seq;
     }
-    if events.next().is_some()
-        || cp.confirmed_seq < dispatch_seq
+    if events.next().is_some() {
+        return Err(ReceiptError::NotCovered);
+    }
+    confirm_live(
+        cp,
+        entries,
+        carry_over_state,
+        dispatch_seq,
+        expected_sink_challenge,
+        r,
+        sink,
+        h,
+    )?;
+    Ok(DispatchPermit {
+        ledger_id: expected_ledger_id.clone(),
+        database_epoch: expected_database_epoch.clone(),
+        action_id: expected_action_id.clone(),
+        approval_digest: *expected_approval_digest,
+        reservation_digest: *expected_reservation_digest,
+        dispatch_digest: *expected_dispatch_digest,
+        dispatch_seq,
+        confirmed_seq: cp.confirmed_seq,
+    })
+}
+
+pub(crate) fn canonical_link(
+    link: Option<&EpochLink>,
+    epoch: &DatabaseEpoch,
+) -> Result<CanonicalValue, ReceiptError> {
+    Ok(match link {
+        None => CanonicalValue::Null,
+        Some(l) if &l.previous_epoch != epoch && l.previous_confirmed_seq > 0 => object([
+            ("previous_epoch", l.previous_epoch.as_str().into()),
+            ("previous_confirmed_seq", l.previous_confirmed_seq.into()),
+            ("previous_head_hash", l.previous_head_hash.into()),
+        ]),
+        _ => return Err(ReceiptError::Invalid),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn confirm_live(
+    cp: &ExternalCheckpoint,
+    entries: &[impl verifier::Record],
+    carry_over_state: Option<&LiveStateIndex>,
+    required_seq: u64,
+    expected_sink_challenge: &[u8; 32],
+    r: &DispatchRequirements,
+    sink: &mut dyn ChallengeSink,
+    h: &dyn Hasher,
+) -> Result<(), ReceiptError> {
+    if cp.confirmed_seq < required_seq
         || cp.confirmed_seq < r.min_confirmed_seq
         || cp.checkpointed_at > r.now_ms
         || r.now_ms.get().saturating_sub(cp.checkpointed_at.get()) > r.max_checkpoint_age_ms
@@ -412,8 +506,10 @@ pub fn verify_pre_dispatch_checkpoint(
         r.live_consumed_approvals_digest,
         r.live_active_reservations_digest,
     );
-    if (entries.last().is_some_and(|e| e.seq > cp.confirmed_seq)
-        && state_roots(entries, carry_over_state, h) != live)
+    if (entries
+        .last()
+        .is_some_and(|e| e.view().seq > cp.confirmed_seq)
+        && record_roots(entries, carry_over_state, h) != live)
         || cp.consumed_approvals_digest != r.live_consumed_approvals_digest
         || cp.active_reservations_digest != r.live_active_reservations_digest
     {
@@ -422,14 +518,5 @@ pub fn verify_pre_dispatch_checkpoint(
     if !sink.consume(expected_sink_challenge) {
         return Err(ReceiptError::NotCovered);
     }
-    Ok(DispatchPermit {
-        ledger_id: expected_ledger_id.clone(),
-        database_epoch: expected_database_epoch.clone(),
-        action_id: expected_action_id.clone(),
-        approval_digest: *expected_approval_digest,
-        reservation_digest: *expected_reservation_digest,
-        dispatch_digest: *expected_dispatch_digest,
-        dispatch_seq,
-        confirmed_seq: cp.confirmed_seq,
-    })
+    Ok(())
 }

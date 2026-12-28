@@ -27,6 +27,9 @@ pub use canonical::*;
 /// capability.
 pub mod capability;
 pub use capability::*;
+/// Defense events and operator state types.
+pub mod defense;
+pub use defense::*;
 /// Validation failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {

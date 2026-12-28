@@ -26,7 +26,7 @@ pub enum ReceiptKind {
 }
 
 impl ReceiptKind {
-    fn wire(self) -> &'static str {
+    pub(crate) fn wire(self) -> &'static str {
         match self {
             Self::GrantIssued => "grant_issued",
             Self::IntentRecorded => "intent_recorded",
@@ -75,17 +75,7 @@ impl ReceiptEntry {
         if self.seq == 0 || !key_valid(&self.signer_key_id) {
             return Err(ReceiptError::Invalid);
         }
-        let nonce = match (self.kind, self.consumed_nonce.as_deref()) {
-            (ReceiptKind::GrantIssued | ReceiptKind::ApprovalConsumed, Some(n))
-                if !n.trim().is_empty() && n.len() <= 1024 =>
-            {
-                n.into()
-            }
-            (ReceiptKind::GrantIssued | ReceiptKind::ApprovalConsumed, _) | (_, Some(_)) => {
-                return Err(ReceiptError::Invalid)
-            }
-            (_, None) => CanonicalValue::Null,
-        };
+        let nonce = canonical_nonce(Some(self.kind), self.consumed_nonce.as_deref())?;
         let b = object([
             ("domain", "neuronedge-os.receipt-entry.v1".into()),
             ("seq", self.seq.into()),
@@ -121,4 +111,21 @@ impl ReceiptEntry {
         }
         Ok(v.verify(pk, self.entry_hash.as_bytes(), &self.signature)?)
     }
+}
+
+pub(crate) fn canonical_nonce(
+    kind: Option<ReceiptKind>,
+    nonce: Option<&str>,
+) -> Result<CanonicalValue, ReceiptError> {
+    Ok(match (kind, nonce) {
+        (Some(ReceiptKind::GrantIssued | ReceiptKind::ApprovalConsumed), Some(n))
+            if !n.trim().is_empty() && n.len() <= 1024 =>
+        {
+            n.into()
+        }
+        (Some(ReceiptKind::GrantIssued | ReceiptKind::ApprovalConsumed), _) | (_, Some(_)) => {
+            return Err(ReceiptError::Invalid)
+        }
+        (_, None) => CanonicalValue::Null,
+    })
 }
