@@ -233,12 +233,8 @@ impl SinkholeCaptureFrameV1 {
             || self.observed_at_ms > MAX_SAFE_INT
             || !identifier(&self.tool_or_model, 128)
             || !identifier(&self.method, 32)
-            || (self.truncated
-                && self.inspection_report.byte_len <= 8_192
-                && !self
-                    .inspection_report
-                    .warnings
-                    .contains(&InspectionWarning::PayloadTruncated))
+            // The report measures unescaped bytes. Only the producer sees
+            // whether JSON escaping would exceed the encoded frame limit.
             || self
                 .canonical_action_bytes_utf8
                 .as_ref()

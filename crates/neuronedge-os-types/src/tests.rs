@@ -1374,6 +1374,30 @@ fn sinkhole_bounds_and_closed_wire_values() -> Result<(), Error> {
 }
 
 #[test]
+fn escaped_overflow_frame() -> Result<(), Error> {
+    let mut frame = SinkholeCaptureFrameV1 {
+        capture_seq: 1,
+        observed_at_ms: MAX_SAFE_INT,
+        channel: SinkholeChannel::WasmToolCall,
+        tool_or_model: "service/v1".into(),
+        method: "GET".into(),
+        side_effecting: Some(false),
+        canonical_action_bytes_utf8: None,
+        scrubbed: false,
+        truncated: true,
+        inspection_report: scan(&vec![b'"'; 8083])?,
+        taint_classes: vec![TaintClass::CrossSessionArtifact, TaintClass::UntrustedWeb],
+        friction_score: 0,
+        synthetic_template_id: "reply_1".into(),
+    };
+    assert_eq!(frame.inspection_report.byte_len, 8083);
+    frame.validate()?;
+    frame.canonical_action_bytes_utf8 = Some("x".into());
+    assert_eq!(frame.validate(), Err(Error::Invalid));
+    Ok(())
+}
+
+#[test]
 fn capture_frame_canonical_limits_and_strict_decode() -> Result<(), Error> {
     let mut frame = SinkholeCaptureFrameV1 {
         capture_seq: 1,
@@ -1412,7 +1436,7 @@ fn capture_frame_canonical_limits_and_strict_decode() -> Result<(), Error> {
     assert_eq!(truncated.validate(), Err(Error::Invalid));
     truncated.canonical_action_bytes_utf8 = None;
     truncated.inspection_report = scan(&vec![b' '; 8192])?;
-    assert_eq!(truncated.validate(), Err(Error::Invalid));
+    truncated.validate()?;
     truncated.inspection_report = scan(&vec![b' '; 8193])?;
     truncated.validate()?;
     truncated.canonical_action_bytes_utf8 = Some("{}".into());
