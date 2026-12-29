@@ -65,6 +65,13 @@ pub(super) enum ApprovalCommand {
 }
 #[derive(Subcommand)]
 pub(super) enum ReceiptCommand {
+    /// Ask the coordinator to verify the current signed receipt head.
+    Anchor {
+        #[command(flatten)]
+        daemon: Daemon,
+        #[arg(long, value_parser = |value: &str| TenantId::parse(value).map_err(|_| "invalid tenant ID"))]
+        tenant_id: TenantId,
+    },
     Export {
         #[command(flatten)]
         daemon: Daemon,
@@ -378,12 +385,38 @@ fn save(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
     }
     Ok(result?)
 }
-pub(super) fn export(cmd: ReceiptCommand, json: bool) -> Result<String, CliError> {
-    let ReceiptCommand::Export {
-        daemon,
-        out,
-        auditor_nonce,
-    } = cmd;
+pub(super) fn receipt(cmd: ReceiptCommand, json: bool) -> Result<(String, u8), CliError> {
+    use neuronedge_osd::ipc::ReceiptHeadAnchorStatus::*;
+    let (daemon, out, auditor_nonce) = match cmd {
+        ReceiptCommand::Anchor { daemon, tenant_id } => {
+            let ResponsePayload::ReceiptHeadAnchored(p) =
+                call_daemon(&daemon, &DaemonRequest::AnchorReceiptHead { tenant_id })?
+            else {
+                return Err(ResponseMismatch);
+            };
+            let exit = match p.status {
+                Anchored
+                    if matches!(
+                        p.integrity_status.as_deref(),
+                        Some("verified_baseline" | "verified" | "epoch_linked_unproven_gap")
+                    ) && p.last_seq.is_some()
+                        && p.confirmed_seq.is_some()
+                        && p.head_hash.is_some() =>
+                {
+                    0
+                }
+                Anchored => return Err(ResponseMismatch),
+                ContinuityViolation => EXIT_EVIDENCE_REJECTED,
+                Disabled | UnsupportedByCoordinator => EXIT_FAILURE,
+            };
+            return Ok((emit(json, &p, render::anchor)?, exit));
+        }
+        ReceiptCommand::Export {
+            daemon,
+            out,
+            auditor_nonce,
+        } => (daemon, out, auditor_nonce),
+    };
     let nonce = match auditor_nonce {
         Some(n)
             if n.len() == 64
@@ -455,7 +488,7 @@ pub(super) fn export(cmd: ReceiptCommand, json: bool) -> Result<String, CliError
         return Err(ResponseMismatch);
     }
     save(&out, &bytes)?;
-    emit(
+    let output = emit(
         json,
         &serde_json::json!({"auditor_nonce":nonce,"total_entries":bundle.total_entries,"out":out}),
         |v| {
@@ -465,7 +498,8 @@ pub(super) fn export(cmd: ReceiptCommand, json: bool) -> Result<String, CliError
                 v["total_entries"]
             )
         },
-    )
+    )?;
+    Ok((output, 0))
 }
 
 fn sinkhole(command: SinkholeCommand, json: bool) -> Result<(String, u8), CliError> {

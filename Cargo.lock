@@ -2604,7 +2604,7 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 [[package]]
 name = "task-runtime-adapters"
 version = "0.0.0"
-source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=30804d7bda98b2e03f3d00af304f904f17e77c94#30804d7bda98b2e03f3d00af304f904f17e77c94"
+source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=ade448b35bd51c39dba50b0a5f8aa84750493a10#ade448b35bd51c39dba50b0a5f8aa84750493a10"
 dependencies = [
  "async-trait",
  "hex",
@@ -2630,7 +2630,7 @@ dependencies = [
 [[package]]
 name = "task-runtime-core"
 version = "0.0.0"
-source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=30804d7bda98b2e03f3d00af304f904f17e77c94#30804d7bda98b2e03f3d00af304f904f17e77c94"
+source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=ade448b35bd51c39dba50b0a5f8aa84750493a10#ade448b35bd51c39dba50b0a5f8aa84750493a10"
 dependencies = [
  "aws-lc-rs",
  "crypto-bigint",
@@ -2650,7 +2650,7 @@ dependencies = [
 [[package]]
 name = "task-runtime-runtime"
 version = "0.0.0"
-source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=30804d7bda98b2e03f3d00af304f904f17e77c94#30804d7bda98b2e03f3d00af304f904f17e77c94"
+source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=ade448b35bd51c39dba50b0a5f8aa84750493a10#ade448b35bd51c39dba50b0a5f8aa84750493a10"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -2679,7 +2679,7 @@ dependencies = [
 [[package]]
 name = "task-runtime-store"
 version = "0.0.0"
-source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=30804d7bda98b2e03f3d00af304f904f17e77c94#30804d7bda98b2e03f3d00af304f904f17e77c94"
+source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=ade448b35bd51c39dba50b0a5f8aa84750493a10#ade448b35bd51c39dba50b0a5f8aa84750493a10"
 dependencies = [
  "hex",
  "neuronedge-os-crypto-fips",

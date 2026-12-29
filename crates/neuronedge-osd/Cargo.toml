@@ -52,6 +52,7 @@ tracing-subscriber.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 neuronedge-os-infer = { workspace = true, features = ["test-fixtures"] }
 rcgen.workspace = true
 tempfile.workspace = true

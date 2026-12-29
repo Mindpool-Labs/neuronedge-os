@@ -262,9 +262,11 @@ async fn connection(
                 }
                 if matches!(
                     req,
-                    DaemonRequest::Infer { .. } | DaemonRequest::RunWasmTool { .. }
+                    DaemonRequest::Infer { .. }
+                        | DaemonRequest::RunWasmTool { .. }
+                        | DaemonRequest::AnchorReceiptHead { .. }
                 ) {
-                    // Dropping the router future signals its blocking worker.
+                    // Drop the active request on disconnect or shutdown.
                     let mut extra = zeroize::Zeroizing::new([0u8; 1]);
                     tokio::select! {
                         biased;
@@ -356,6 +358,33 @@ impl DualSocketServer {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
         }
+        // Dropping the set aborts an in-flight exchange even if serve is cancelled.
+        let mut background = JoinSet::new();
+        if let Some(tenant) = daemon
+            .runtime()
+            .export_head_anchor_opt_in()
+            .filter(|_| daemon.runtime().coordinator().is_ok())
+            .cloned()
+        {
+            let interval = daemon.anchor_interval;
+            let runtime = daemon.runtime().clone();
+            background.spawn(async move {
+                loop {
+                    tokio::time::sleep(interval).await;
+                    match runtime.anchor_receipt_head(&tenant).await {
+                        Err(e) => {
+                            tracing::warn!(reason=%e.reason_code, "receipt head anchor failed")
+                        }
+                        Ok(
+                            task_runtime_runtime::ExportHeadAnchorOutcome::ContinuityViolation {
+                                ..
+                            },
+                        ) => tracing::warn!("receipt head continuity violation"),
+                        _ => {}
+                    }
+                }
+            });
+        }
         let (stop, rx) = tokio::sync::watch::channel(false);
         let mut other = rx.clone();
         let mut rx = rx;
@@ -371,6 +400,13 @@ impl DualSocketServer {
             Ok(())
         };
         tokio::pin!(servers);
-        tokio::select! {r=&mut servers=>r,()=shutdown=>{stop.send_replace(true);servers.await}}
+        tokio::select! {
+            result = &mut servers => result,
+            () = shutdown => {
+                stop.send_replace(true);
+                background.shutdown().await;
+                servers.await
+            }
+        }
     }
 }

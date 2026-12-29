@@ -28,15 +28,26 @@ impl DefenseTelemetryEmitter {
                 .spawn(move || {
                     executor.block_on(async move {
                         while let Some((rt, finding)) = rx.recv().await {
-                            if !matches!(
-                                tokio::time::timeout(
-                                    std::time::Duration::from_secs(5),
-                                    rt.emit_defense_telemetry(vec![finding])
-                                )
-                                .await,
-                                Ok(Ok(DefenseTelemetryDelivery::Delivered { .. }))
-                            ) {
-                                lost.fetch_add(1, Ordering::Relaxed);
+                            let sinkhole = matches!(
+                                finding.kind,
+                                DefenseEventKind::SinkholeEngaged
+                                    | DefenseEventKind::SinkholeClosed
+                            );
+                            match tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                rt.emit_defense_telemetry(vec![finding]),
+                            )
+                            .await
+                            {
+                                Ok(Ok(DefenseTelemetryDelivery::Delivered { .. })) => continue,
+                                Ok(Ok(DefenseTelemetryDelivery::UnsupportedByCoordinator))
+                                    if sinkhole =>
+                                {
+                                    continue
+                                }
+                                _ => {
+                                    lost.fetch_add(1, Ordering::Relaxed);
+                                }
                             }
                         }
                     })
@@ -51,16 +62,6 @@ impl DefenseTelemetryEmitter {
         })
     }
     pub(in crate::daemon) fn offer(&self, d: &NeuronEdgeOsDaemon, entry: &ReceiptEntryV2) {
-        use neuronedge_os_types::DefenseEventKind::{SinkholeClosed, SinkholeEngaged};
-        if matches!(
-            entry.kind,
-            ReceiptKindV2::DefenseEvent {
-                kind: SinkholeClosed | SinkholeEngaged,
-                ..
-            }
-        ) {
-            return;
-        }
         let (Some(t), Some(tx)) = (&self.tenant, &self.sender) else {
             return;
         };
@@ -162,7 +163,7 @@ fn random_id() -> Result<DefenseEventId, DaemonError> {
 
 #[cfg(test)]
 #[tokio::test]
-async fn opted_in_sinkhole_events_send_nothing_and_do_not_count_as_drops(
+async fn unsupported_telemetry_counts_only_non_sinkhole_drops(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use crate::tests::{config, open_test_session, session_daemon, task_id, ORG};
     use neuronedge_os_types::{DatabaseEpoch, LedgerId, TimestampMs};
@@ -198,6 +199,7 @@ async fn opted_in_sinkhole_events_send_nothing_and_do_not_count_as_drops(
     for (seq, kind) in [
         (1, DefenseEventKind::SinkholeEngaged),
         (2, DefenseEventKind::SinkholeClosed),
+        (3, DefenseEventKind::CanaryTripped),
     ] {
         emitter.offer(
             &d,
@@ -235,6 +237,70 @@ async fn opted_in_sinkhole_events_send_nothing_and_do_not_count_as_drops(
     })
     .await?;
     assert_eq!(transport.requests().len(), 0);
-    assert_eq!(drops.load(Ordering::Relaxed), 0);
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[cfg(test)]
+impl NeuronEdgeOsDaemon {
+    pub(crate) fn telemetry_counter(&self) -> Arc<AtomicU64> {
+        self.telemetry.drops.clone()
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn signed_sinkhole_findings_require_negotiation() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::tests::{
+        config, negotiate_test_capabilities, open_test_session, session_daemon, task_id, ORG,
+    };
+    for supported in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = config(dir.path());
+        cfg.defense_telemetry_opt_in_tenant = Some(TenantId::parse(ORG).map_err(|_| "tenant")?);
+        let d = session_daemon(cfg, dir.path(), &[0], &[13]);
+        let mut caps = vec!["defense_telemetry_v1"];
+        if supported {
+            caps.push("sinkhole_telemetry_v1");
+        }
+        let http = negotiate_test_capabilities(&d, dir.path(), &caps).await;
+        let session = open_test_session(&d, 0, 1).await;
+        let task = TaskId::parse(task_id(1).as_str()).map_err(|_| "task")?;
+        for kind in [
+            DefenseEventKind::SinkholeEngaged,
+            DefenseEventKind::SinkholeClosed,
+            DefenseEventKind::CanaryTripped,
+        ] {
+            d.record_event(&task, &session, kind, Sha256Digest::from_bytes([1; 32]))
+                .await?;
+        }
+        let drops = d.telemetry_counter();
+        drop(d);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while Arc::strong_count(&drops) != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        let mut kinds = Vec::new();
+        for request in http.requests().iter().skip(1) {
+            assert_eq!(request.path, "/v1/coordination/defense-telemetry");
+            let body: serde_json::Value =
+                serde_json::from_slice(request.body.as_deref().ok_or("body")?)?;
+            kinds.push(
+                body["findings"][0]["kind"]
+                    .as_str()
+                    .ok_or("kind")?
+                    .to_owned(),
+            );
+        }
+        kinds.sort();
+        let mut expected = vec!["canary_tripped"];
+        if supported {
+            expected.extend(["sinkhole_closed", "sinkhole_engaged"]);
+        }
+        assert_eq!(kinds, expected);
+    }
     Ok(())
 }

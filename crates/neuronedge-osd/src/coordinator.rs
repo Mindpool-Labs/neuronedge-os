@@ -95,6 +95,17 @@ impl CoordinatorClient for Client {
     fn authenticated_exchanges(&self) -> bool {
         self.0.authenticated_exchanges()
     }
+    async fn request_export_head_challenge(
+        &self,
+    ) -> Result<ExportHeadChallengeReply, ExportHeadAnchorError> {
+        self.0.request_export_head_challenge().await
+    }
+    async fn submit_export_head_anchor(
+        &self,
+        body_json: Vec<u8>,
+    ) -> Result<SubmitExportHeadAnchorReply, ExportHeadAnchorError> {
+        self.0.submit_export_head_anchor(body_json).await
+    }
     async fn submit_defense_telemetry(
         &self,
         batch: &DefenseTelemetryBatch,
@@ -155,5 +166,12 @@ impl CoordinatorClient for Client {
         _: &PublishTakeoverDescriptorBody,
     ) -> Result<(), ReasonCode> {
         Err(AuthorityDenied)
+    }
+}
+
+#[cfg(test)]
+impl From<HttpCoordinatorClient> for Client {
+    fn from(client: HttpCoordinatorClient) -> Self {
+        Self(client)
     }
 }

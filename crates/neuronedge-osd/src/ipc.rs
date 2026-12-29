@@ -13,6 +13,14 @@ use neuronedge_os_types::{
 use serde::{Deserialize, Serialize};
 use task_runtime_runtime::HardwareKeySubmission;
 
+/// Client ceiling for the maximum coordinator timeout of 120 seconds.
+pub const ANCHOR_DEADLINE: std::time::Duration = anchor_deadline(120_000);
+
+pub(crate) const fn anchor_deadline(timeout_ms: u64) -> std::time::Duration {
+    // Two challenge/submission pairs and time for local signing and storage.
+    std::time::Duration::from_millis(timeout_ms.saturating_mul(4).saturating_add(10_000))
+}
+
 /// Maximum single IPC frame size in bytes (256 KiB).
 pub const MAX_IPC_FRAME_BYTES: usize = 256 * 1024;
 
@@ -53,6 +61,11 @@ impl std::fmt::Debug for RedactedText {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DaemonRequest {
+    /// Publish the signed receipt head for the configured tenant.
+    AnchorReceiptHead {
+        /// Tenant authorized to publish.
+        tenant_id: TenantId,
+    },
     /// EngageSinkhole operator request.
     EngageSinkhole {
         /// Tenant id.
@@ -337,6 +350,7 @@ impl DaemonRequest {
         match self {
             Self::OpenSession { .. } => "OpenSession",
             Self::CloseSession { .. } => "CloseSession",
+            Self::AnchorReceiptHead { .. } => "AnchorReceiptHead",
             Self::EngageSinkhole { .. } => "EngageSinkhole",
             Self::SinkholeStatus { .. } => "SinkholeStatus",
             Self::EscalateSinkhole { .. } => "EscalateSinkhole",
@@ -492,6 +506,8 @@ pub enum ResponsePayload {
     Approved(ApprovedPayload),
     /// Exported signed receipt chain + external checkpoint bundle (JSON-serializable for CLI `verify-receipt`).
     ReceiptExport(ReceiptExportPayload),
+    /// Coordinator verdict for the signed receipt head.
+    ReceiptHeadAnchored(ReceiptHeadAnchorPayload),
     /// Sign the decoded challenge with the enrolled authenticator.
     CapabilityChallenge {
         /// Base64url challenge without padding.
@@ -1140,4 +1156,106 @@ fn requested_bounds<'de, D: serde::Deserializer<'de>>(
             max_capture_bytes: b.max_capture_bytes,
         }),
     )
+}
+
+/// Result of a receipt head publication attempt.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptHeadAnchorStatus {
+    /// No local consent.
+    Disabled,
+    /// No compatible coordinator.
+    UnsupportedByCoordinator,
+    /// The coordinator accepted the signed head.
+    Anchored,
+    /// The coordinator rejected the ledger history.
+    ContinuityViolation,
+}
+
+/// Public receipt bounds and coordinator verdict. Never includes challenge material.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReceiptHeadAnchorPayload {
+    /// Outcome of the attempt.
+    pub status: ReceiptHeadAnchorStatus,
+    /// Coordinator integrity verdict on success.
+    pub integrity_status: Option<String>,
+    /// Local ledger position.
+    pub last_seq: Option<u64>,
+    /// Position confirmed by the checkpoint.
+    pub confirmed_seq: Option<u64>,
+    /// Lowercase hexadecimal head digest.
+    pub head_hash: Option<String>,
+    /// Ledger identifier.
+    pub ledger_id: Option<String>,
+    /// Database epoch at submission.
+    pub database_epoch: Option<String>,
+    /// Public identifier of the signing key.
+    pub signer_key_id: Option<String>,
+    /// Whether the submission included a signed prefix.
+    pub used_prefix_anchor: Option<bool>,
+}
+
+impl From<task_runtime_runtime::ExportHeadAnchorOutcome> for ReceiptHeadAnchorPayload {
+    fn from(outcome: task_runtime_runtime::ExportHeadAnchorOutcome) -> Self {
+        use task_runtime_core::coordinator::ExportHeadAnchorIntegrityStatus::*;
+        use task_runtime_runtime::ExportHeadAnchorOutcome as Outcome;
+        use ReceiptHeadAnchorStatus as Status;
+        let empty = Self {
+            status: Status::Disabled,
+            integrity_status: None,
+            last_seq: None,
+            confirmed_seq: None,
+            head_hash: None,
+            ledger_id: None,
+            database_epoch: None,
+            signer_key_id: None,
+            used_prefix_anchor: None,
+        };
+        match outcome {
+            Outcome::Disabled => empty,
+            Outcome::UnsupportedByCoordinator => Self {
+                status: Status::UnsupportedByCoordinator,
+                ..empty
+            },
+            Outcome::ContinuityViolation {
+                last_seq,
+                confirmed_seq,
+                head_hash,
+            } => Self {
+                status: Status::ContinuityViolation,
+                last_seq: Some(last_seq),
+                confirmed_seq: Some(confirmed_seq),
+                head_hash: Some(head_hash),
+                ..empty
+            },
+            Outcome::Anchored {
+                integrity_status,
+                last_seq,
+                confirmed_seq,
+                head_hash,
+                ledger_id,
+                database_epoch,
+                signer_key_id,
+                used_prefix_anchor,
+            } => Self {
+                status: Status::Anchored,
+                integrity_status: Some(
+                    match integrity_status {
+                        VerifiedBaseline => "verified_baseline",
+                        Verified => "verified",
+                        EpochLinkedUnprovenGap => "epoch_linked_unproven_gap",
+                    }
+                    .into(),
+                ),
+                last_seq: Some(last_seq),
+                confirmed_seq: Some(confirmed_seq),
+                head_hash: Some(head_hash),
+                ledger_id: Some(ledger_id),
+                database_epoch: Some(database_epoch),
+                signer_key_id: Some(signer_key_id),
+                used_prefix_anchor: Some(used_prefix_anchor),
+            },
+        }
+    }
 }

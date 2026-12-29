@@ -145,9 +145,20 @@ impl WasmSettings {
         .map_err(|_| Denied)
     }
 }
+pub(crate) fn anchor_interval(seconds: Option<u64>) -> Result<std::time::Duration, DaemonError> {
+    match seconds.unwrap_or(300) {
+        n @ 60..=86_400 => Ok(std::time::Duration::from_secs(n)),
+        _ => Err(Denied),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Settings {
+    #[serde(default)]
+    pub export_head_anchor_opt_in_tenant: Option<neuronedge_os_types::TenantId>,
+    #[serde(default)]
+    pub export_head_anchor_interval_secs: Option<u64>,
     pub defense_telemetry_opt_in_tenant: Option<neuronedge_os_types::TenantId>,
     #[serde(default)]
     pub defense_policies:
@@ -325,6 +336,7 @@ impl NeuronEdgeOsDaemonConfig {
         Self::from_settings(serde_json::from_slice(bytes).map_err(|_| Denied)?)
     }
     fn from_settings(mut settings: Settings) -> Result<Self, DaemonError> {
+        anchor_interval(settings.export_head_anchor_interval_secs)?;
         if !(1..=2).contains(&settings.max_per_tenant_sinkholes)
             || !(1..=4).contains(&settings.max_concurrent_sinkholes)
             || !(1_048_576..=67_108_864).contains(&settings.max_total_forensic_bytes)
@@ -361,6 +373,8 @@ impl NeuronEdgeOsDaemonConfig {
             .map(WasmSettings::supervisor)
             .transpose()?;
         Ok(Self {
+            export_head_anchor_opt_in_tenant: settings.export_head_anchor_opt_in_tenant.take(),
+            export_head_anchor_interval_secs: settings.export_head_anchor_interval_secs,
             defense_telemetry_opt_in_tenant: settings.defense_telemetry_opt_in_tenant.take(),
             defense_policies: std::mem::take(&mut settings.defense_policies),
             pinned_sim_actuators: std::mem::take(&mut settings.pinned_sim_actuators),

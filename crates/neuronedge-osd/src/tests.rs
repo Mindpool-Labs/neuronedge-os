@@ -2410,3 +2410,249 @@ async fn motion_retransmission_counts_one_fault() {
         5
     );
 }
+
+pub(crate) async fn negotiate_test_capabilities(
+    d: &NeuronEdgeOsDaemon,
+    root: &Path,
+    capabilities: &[&str],
+) -> Arc<task_runtime_adapters::fakes::transport::ScriptedTransport> {
+    use task_runtime_adapters::fakes::coordinator::{scripted_client, success};
+    use task_runtime_core::{coordinator::AuthorityQuery, records::task_run::ExternalRef};
+    let path = root.join("role-map.toml");
+    private(
+        &path,
+        format!(
+            "{}\n[[entries]]\nuid=90006\nroles=[\"coordinator_adapter\"]\norg_ids=[\"{ORG}\"]\n",
+            fs::read_to_string(&path).unwrap()
+        )
+        .as_bytes(),
+    );
+    let (client, http) = scripted_client(vec![
+        success(json!({"decision":"allow","reason_code":"OK","retryable":false,"capabilities":capabilities})),
+        success(json!({"accepted":1,"deduplicated":0})),
+        success(json!({"accepted":1,"deduplicated":0})),
+        success(json!({"accepted":1,"deduplicated":0})),
+    ]).unwrap();
+    let rt = d.runtime();
+    rt.attach_coordinator(Arc::new(crate::coordinator::Client::from(client)))
+        .unwrap();
+    let mut request = create_request(3);
+    request.external_refs.push(ExternalRef {
+        kind: "coordination".into(),
+        coordinator_id: Some("coordinator-1".into()),
+        proposal_ref: None,
+    });
+    rt.create_task(&Principal { uid: 90001 }, request)
+        .await
+        .unwrap();
+    rt.coordinator()
+        .unwrap()
+        .preflight_authority(
+            &Principal { uid: 90006 },
+            &task_id(3),
+            &AuthorityQuery {
+                unit_id: task_id(3).to_string(),
+                approval_id: None,
+                grant_request_id: None,
+                core_digest: None,
+            },
+        )
+        .await
+        .unwrap();
+    http
+}
+
+#[tokio::test(start_paused = true)]
+async fn receipt_anchor_timer_obeys_startup_consent_and_shutdown() {
+    use std::time::Duration;
+    use task_runtime_adapters::fakes::coordinator::{rejection, scripted_client};
+    let mut servers = Vec::new();
+    for enabled in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let default = config(root);
+        assert!(default.export_head_anchor_opt_in_tenant.is_none());
+        assert_eq!(
+            config::anchor_interval(default.export_head_anchor_interval_secs).unwrap(),
+            Duration::from_secs(300)
+        );
+        let mut v: Value = serde_json::from_slice(&fs::read(root.join("config")).unwrap()).unwrap();
+        if enabled {
+            v["export_head_anchor_opt_in_tenant"] = json!(ORG);
+        }
+        v["operator_gid"] = Value::Null;
+        for seconds in [10, 59, 86_401] {
+            v["export_head_anchor_interval_secs"] = json!(seconds);
+            assert!(NeuronEdgeOsDaemonConfig::from_json(&serde_json::to_vec(&v).unwrap()).is_err());
+        }
+        assert!(config::anchor_interval(Some(86_400)).is_ok());
+        v["export_head_anchor_interval_secs"] = json!(60);
+        let mut cfg =
+            NeuronEdgeOsDaemonConfig::from_json(&serde_json::to_vec(&v).unwrap()).unwrap();
+        cfg.confinement_policy.allowed_fds = default.confinement_policy.allowed_fds;
+        let d = Arc::new(session_daemon(cfg, root, &[1], &[13]));
+        let (client, http) = scripted_client(vec![rejection(404, "NOT_FOUND")]).unwrap();
+        d.runtime()
+            .attach_coordinator(Arc::new(crate::coordinator::Client::from(client)))
+            .unwrap();
+        let server = DualSocketServer::bind(&root.join("op"), &root.join("agent")).unwrap();
+        let (stop, rx) = tokio::sync::oneshot::channel();
+        let job = tokio::spawn(server.serve(d, async {
+            let _ = rx.await;
+        }));
+        servers.push((dir, stop, job, http));
+    }
+    tokio::time::timeout(Duration::from_secs(61), async {
+        while servers[1].3.requests().is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for (i, (dir, stop, job, http)) in servers.into_iter().enumerate() {
+        stop.send(()).unwrap();
+        job.await.unwrap().unwrap();
+        assert!(!dir.path().join("op").exists());
+        assert_eq!(http.requests().len(), i);
+    }
+}
+
+mod anchor_tests {
+    use super::*;
+    use std::time::Duration;
+    use task_runtime_adapters::{
+        reference::coordinator::{CoordinatorConfig, HttpCoordinatorClient},
+        transport::{HttpRequest, HttpResponse, HttpTransport, Origin, TransportError},
+    };
+    use tokio::sync::{mpsc, oneshot};
+    use tokio::time::timeout;
+
+    struct PausedTransport(mpsc::UnboundedSender<oneshot::Receiver<()>>);
+
+    #[async_trait::async_trait]
+    impl HttpTransport for PausedTransport {
+        async fn send(&self, _: HttpRequest) -> Result<HttpResponse, TransportError> {
+            let (mut tx, rx) = oneshot::channel();
+            self.0.send(rx).map_err(|_| TransportError::Transport)?;
+            // The receiver observes cancellation when the request future drops tx.
+            tx.closed().await;
+            Err(TransportError::Transport)
+        }
+    }
+
+    fn anchor() -> DaemonRequest {
+        DaemonRequest::AnchorReceiptHead {
+            tenant_id: TenantId::parse(ORG).unwrap(),
+        }
+    }
+
+    fn setup(
+        root: &Path,
+    ) -> (
+        Arc<NeuronEdgeOsDaemon>,
+        mpsc::UnboundedReceiver<oneshot::Receiver<()>>,
+    ) {
+        let mut cfg = config(root);
+        cfg.settings.operator_gid = None;
+        cfg.export_head_anchor_opt_in_tenant = Some(TenantId::parse(ORG).unwrap());
+        cfg.export_head_anchor_interval_secs = Some(60);
+        let d = Arc::new(session_daemon(cfg, root, &[], &[uid()]));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let client = HttpCoordinatorClient::new(
+            CoordinatorConfig {
+                coordinator_id: "coord".into(),
+                origin: Origin::parse("https://coord.example.com").unwrap(),
+                keyid: "test".into(),
+                timeout_ms: 120_000,
+            },
+            &[41; 32],
+            Some(Arc::new(PausedTransport(tx))),
+        )
+        .unwrap();
+        d.runtime()
+            .attach_coordinator(Arc::new(crate::coordinator::Client::from(client)))
+            .unwrap();
+        (d, rx)
+    }
+
+    #[tokio::test]
+    async fn anchor_cancellation_and_operator_capacity() {
+        let limit = Duration::from_secs(1);
+        for (background, disconnect) in [(false, true), (false, false), (true, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let (d, mut started) = setup(root);
+            let path = root.join("op");
+            let server = DualSocketServer::bind(&path, &root.join("agent")).unwrap();
+            let (stop, rx) = oneshot::channel::<()>();
+            let job = tokio::spawn(server.serve(d, async {
+                let _ = rx.await;
+            }));
+            let mut client = None;
+            if background {
+                tokio::time::pause();
+                tokio::task::yield_now().await;
+                tokio::time::advance(Duration::from_secs(60)).await;
+                tokio::time::resume();
+            } else {
+                let mut stream = UnixStream::connect(&path).await.unwrap();
+                let mut frame = serde_json::to_vec(&anchor()).unwrap();
+                frame.push(b'\n');
+                stream.write_all(&frame).await.unwrap();
+                client = Some(stream);
+            }
+            let cancelled = timeout(limit, started.recv()).await.unwrap().unwrap();
+            if disconnect {
+                for _ in 0..8 {
+                    let reply = timeout(limit, request(&path, anchor())).await.unwrap();
+                    assert!(matches!(reply, DaemonResponse::Err{code,..} if code=="anchor_busy"));
+                }
+                assert!(matches!(
+                    timeout(limit, request(&path, DaemonRequest::Status {}))
+                        .await
+                        .unwrap(),
+                    DaemonResponse::Ok { .. }
+                ));
+                drop(client.take());
+                assert!(timeout(limit, cancelled).await.unwrap().is_err());
+                stop.send(()).unwrap();
+            } else {
+                stop.send(()).unwrap();
+                assert!(timeout(limit, cancelled).await.unwrap().is_err());
+            }
+            timeout(limit, job).await.unwrap().unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn anchor_deadline_uses_configured_exchange_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut cfg = config(root);
+        let seed = root.join("coordinator-key");
+        private(&seed, &[41; 32]);
+        cfg.settings.coordinator = Some(config::Coordinator {
+            coordinator_id: "coord".into(),
+            origin: "https://coord.example.com".into(),
+            key_id: "test".into(),
+            seed,
+            timeout_ms: 750,
+        });
+        let d = session_daemon(cfg, root, &[], &[uid()]);
+        assert_eq!(d.manual_anchor_deadline, Duration::from_secs(13));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn anchor_timeout_and_unavailable_release_the_permit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, mut started) = setup(dir.path());
+        let before = tokio::time::Instant::now();
+        let reply = d.handle_request(uid(), anchor()).await;
+        assert!(matches!(reply, DaemonResponse::Err{code,..} if code=="anchor_timeout"));
+        assert_eq!(before.elapsed(), Duration::from_secs(490));
+        assert!(started.recv().await.unwrap().await.is_err());
+        drop(started);
+        let reply = d.handle_request(uid(), anchor()).await;
+        assert!(matches!(reply, DaemonResponse::Err{code,..} if code=="anchor_unavailable"));
+    }
+}

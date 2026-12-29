@@ -15,6 +15,9 @@ fn sinkhole_and_replay_gates() -> std::io::Result<()> {
     );
     for name in [
         "authority_and_fallback",
+        "receipt_anchor_consent_and_scope",
+        "receipt_anchor_verdicts",
+        "sinkhole_telemetry_negotiation",
         "capture_and_replay",
         "terminal_limits",
         "concurrent_close_and_quota",

@@ -496,3 +496,29 @@ pub(crate) fn operator(payload: &neuronedge_osd::ipc::ResponsePayload) -> String
         _ => String::new(),
     }
 }
+
+pub(crate) fn anchor(p: &neuronedge_osd::ipc::ReceiptHeadAnchorPayload) -> String {
+    use neuronedge_osd::ipc::ReceiptHeadAnchorStatus::*;
+    let mut out = match p.status {
+        Disabled => "Receipt head anchoring is disabled.\n",
+        UnsupportedByCoordinator => "The coordinator does not support receipt head anchoring.\n",
+        ContinuityViolation => {
+            "The coordinator rejected the receipt head due to a continuity violation.\n"
+        }
+        Anchored => "Receipt head anchored.\n",
+    }
+    .to_owned();
+    if let Some(verdict) = &p.integrity_status {
+        let _ = writeln!(out, "Integrity  {}", safe(verdict));
+    }
+    if let (Some(last), Some(confirmed)) = (p.last_seq, p.confirmed_seq) {
+        let _ = writeln!(
+            out,
+            "Last sequence  {last}\nConfirmed sequence  {confirmed}"
+        );
+    }
+    if let Some(hash) = &p.head_hash {
+        let _ = writeln!(out, "Head hash  {}", safe(hash));
+    }
+    out
+}

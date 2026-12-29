@@ -11,6 +11,10 @@ use zeroize::Zeroizing;
 /// Default deadline for each of the connect, write and read phases.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Include time for the daemon to send the coordinator verdict over IPC.
+pub(crate) const ANCHOR_TIMEOUT: Duration =
+    neuronedge_osd::ipc::ANCHOR_DEADLINE.saturating_add(DEFAULT_TIMEOUT);
+
 /// Transport or framing failure. Messages never include frame contents.
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {

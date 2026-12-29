@@ -2965,3 +2965,102 @@ mod replay_tests {
         Ok(())
     }
 }
+
+#[test]
+fn receipt_anchor_operator_request_and_verdicts() -> Test {
+    use task_runtime_runtime::ExportHeadAnchorOutcome::*;
+    let org = id("org");
+    let args = ["receipt", "anchor", "--tenant-id", &org];
+    for (outcome, exit, message) in [
+        (Disabled, EXIT_FAILURE, "disabled"),
+        (UnsupportedByCoordinator, EXIT_FAILURE, "does not support"),
+        (
+            ContinuityViolation {
+                last_seq: 7,
+                confirmed_seq: 6,
+                head_hash: "ab".repeat(32),
+            },
+            EXIT_EVIDENCE_REJECTED,
+            "continuity violation",
+        ),
+    ] {
+        let (out, request) =
+            Mock::ok(ResponsePayload::ReceiptHeadAnchored(outcome.into()))?.run(&args)?;
+        assert_eq!(
+            request,
+            json!({"method":"anchor_receipt_head","tenant_id":org})
+        );
+        assert_eq!(out.exit_code, exit);
+        assert!(out.stdout.contains(message));
+    }
+    assert!(serde_json::from_value::<DaemonRequest>(
+        json!({"method":"anchor_receipt_head","tenant_id":org,"extra":true})
+    )
+    .is_err());
+    assert!(serde_json::from_value::<ReceiptHeadAnchorPayload>(
+        json!({"status":"disabled","extra":true})
+    )
+    .is_err());
+    Ok(())
+}
+
+#[test]
+fn anchor_rejects_incomplete_or_unknown_verdicts() -> Test {
+    let org = id("org");
+    let complete = json!({
+        "status":"anchored", "integrity_status":"verified",
+        "last_seq":7, "confirmed_seq":6, "head_hash":"ab".repeat(32)
+    });
+    let mut unknown = complete.clone();
+    unknown["integrity_status"] = json!("unknown");
+    let mut invalid = vec![json!({"status":"anchored"}), unknown];
+    for field in ["integrity_status", "last_seq", "confirmed_seq", "head_hash"] {
+        let mut partial = complete.clone();
+        partial
+            .as_object_mut()
+            .ok_or("expected object")?
+            .remove(field);
+        invalid.push(partial);
+    }
+    for payload in invalid {
+        let (out, _) = Mock::ok(ResponsePayload::ReceiptHeadAnchored(
+            serde_json::from_value(payload)?,
+        ))?
+        .run(&["receipt", "anchor", "--tenant-id", &org, "--json"])?;
+        assert_eq!(out.exit_code, EXIT_FAILURE);
+        assert!(out.stdout.contains("response_mismatch"));
+    }
+    Ok(())
+}
+
+#[test]
+fn anchor_waits_for_a_delayed_verdict() -> Test {
+    let dir = tempfile::tempdir()?;
+    let socket = dir.path().join("anchor.sock");
+    let mut frame = serde_json::to_vec(&DaemonResponse::Ok {
+        payload: ResponsePayload::ReceiptHeadAnchored(
+            task_runtime_runtime::ExportHeadAnchorOutcome::ContinuityViolation {
+                last_seq: 2,
+                confirmed_seq: 1,
+                head_hash: "ab".repeat(32),
+            }
+            .into(),
+        ),
+    })?;
+    frame.push(b'\n');
+    slow_daemon(
+        &socket,
+        vec![frame],
+        client::DEFAULT_TIMEOUT + Duration::from_millis(250),
+    )?;
+    let out = run_with_socket(
+        &socket,
+        &["receipt", "anchor", "--tenant-id", &id("org"), "--json"],
+    );
+    assert_eq!(out.exit_code, EXIT_EVIDENCE_REJECTED);
+    assert_eq!(
+        serde_json::from_str::<Value>(&out.stdout)?["status"],
+        "continuity_violation"
+    );
+    Ok(())
+}

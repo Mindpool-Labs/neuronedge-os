@@ -183,7 +183,7 @@ enum Command {
         #[command(subcommand)]
         command: ApprovalCommand,
     },
-    /// Export signed evidence.
+    /// Export signed evidence or anchor the receipt head.
     Receipt {
         #[command(subcommand)]
         command: ReceiptCommand,
@@ -619,7 +619,8 @@ impl Command {
                     | ApprovalCommand::Deny { daemon, .. },
             }
             | Self::Receipt {
-                command: ReceiptCommand::Export { daemon, .. },
+                command:
+                    ReceiptCommand::Export { daemon, .. } | ReceiptCommand::Anchor { daemon, .. },
             }
             | Self::Approve { daemon, .. }
             | Self::Grant {
@@ -826,6 +827,18 @@ fn refusal(code: &str) -> CliError {
             "outcome_unknown_after_send",
             "remote inference may have run. Check the outcome before retrying",
         ),
+        "anchor_busy" => (
+            "anchor_busy",
+            "a manual receipt head anchor is already in progress",
+        ),
+        "anchor_unavailable" => (
+            "anchor_unavailable",
+            "the receipt head coordinator is unavailable",
+        ),
+        "anchor_timeout" => (
+            "anchor_timeout",
+            "receipt head anchor timed out. The outcome is unknown",
+        ),
         "request_denied" => (
             "request_denied",
             "the request is not permitted or not valid in the current state",
@@ -851,10 +864,10 @@ fn call(
     request: &DaemonRequest,
 ) -> Result<ResponsePayload, CliError> {
     // Allow the relay's 60-second exchange deadline plus IPC overhead.
-    let timeout = if matches!(request, DaemonRequest::Infer { .. }) {
-        std::time::Duration::from_secs(65)
-    } else {
-        client::DEFAULT_TIMEOUT
+    let timeout = match request {
+        DaemonRequest::Infer { .. } => std::time::Duration::from_secs(65),
+        DaemonRequest::AnchorReceiptHead { .. } => client::ANCHOR_TIMEOUT,
+        _ => client::DEFAULT_TIMEOUT,
     };
     match client::send(socket, request, expected_uid, timeout)? {
         DaemonResponse::Ok { payload } => Ok(payload),
@@ -921,7 +934,7 @@ fn execute(command: Command, json: bool) -> Result<(String, u8), CliError> {
             reason,
         } => return operator::contain(daemon, owner, task, reason, json),
         Command::Approval { command } => return operator::approval(command, json),
-        Command::Receipt { command } => operator::export(command, json)?,
+        Command::Receipt { command } => return operator::receipt(command, json),
         Command::Model {
             command: ModelCommand::Status { connection },
         } => match call(

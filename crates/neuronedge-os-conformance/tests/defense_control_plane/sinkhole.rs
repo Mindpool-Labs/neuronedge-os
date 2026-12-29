@@ -1033,3 +1033,195 @@ async fn published_bundle_retry() {
     };
     assert_eq!(b.frames.len(), 1);
 }
+
+const ANCHOR: &[&str] = &["receipt", "anchor", "--tenant-id", ORG];
+
+#[tokio::test]
+async fn receipt_anchor_consent_and_scope() {
+    use task_runtime_adapters::fakes::coordinator::scripted_client;
+    for enabled in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut cfg = config(root);
+        cfg.export_head_anchor_opt_in_tenant = enabled.then(tenant);
+        let d = build(root, cfg);
+        let (client, http) = scripted_client(vec![]).unwrap();
+        d.runtime()
+            .attach_coordinator(Arc::new(crate::coordinator::Client::from(client)))
+            .unwrap();
+        assert!(d
+            .runtime()
+            .enable_export_head_anchor_opt_in(Some(tenant()))
+            .is_err());
+        let server = UnixSocketServer::bind(&root.join("ipc"), false).unwrap();
+        let job = tokio::spawn(server.serve(d.clone(), std::future::pending()));
+        let req = DaemonRequest::AnchorReceiptHead {
+            tenant_id: tenant(),
+        };
+        for (plane, user) in [
+            (SocketPlane::Agent, AGENT),
+            (SocketPlane::Agent, uid()),
+            (SocketPlane::Operator, AUDIT),
+            (SocketPlane::Operator, 90005),
+        ] {
+            denied(d.handle_request_on_plane(plane, user, req.clone()).await);
+        }
+        let other = TenantId::parse("org_00000000000000000000000000000002").unwrap();
+        denied(
+            d.handle_request(
+                uid(),
+                DaemonRequest::AnchorReceiptHead {
+                    tenant_id: other.clone(),
+                },
+            )
+            .await,
+        );
+        if enabled {
+            fresh(&d, 1).await;
+            d.runtime()
+                .tighten_defense_policy(
+                    &Principal { uid: 90005 },
+                    &other,
+                    DefensePolicyV1 {
+                        friction_freeze_threshold: 15,
+                        ..DefensePolicyV1::strict_default()
+                    },
+                )
+                .await
+                .unwrap();
+            denied(d.handle_request(uid(), req).await);
+        } else {
+            assert_eq!(cli(root, ANCHOR, 1).await["status"], "disabled");
+        }
+        assert!(http.requests().is_empty());
+        job.abort();
+    }
+}
+
+#[tokio::test]
+async fn receipt_anchor_verdicts() {
+    use task_runtime_adapters::fakes::coordinator::{rejection, scripted_client, success};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut cfg = config(root);
+    cfg.export_head_anchor_opt_in_tenant = Some(tenant());
+    let d = build(root, cfg);
+    let challenge = |n: u64, prefix: Option<u64>| {
+        success(json!({
+            "schema_version":1,"challenge_id":format!("ehc_{n:032x}"),
+            "auditor_nonce_hex":format!("{n:064x}"),"required_prefix_seq":prefix,
+            "expires_at_ms":9_007_199_254_740_991_u64
+        }))
+    };
+    let accepted = |verdict: &str| success(json!({"schema_version":1,"integrity_status":verdict}));
+    let (client, http) = scripted_client(vec![
+        challenge(1, None),
+        accepted("verified_baseline"),
+        challenge(2, None),
+        accepted("verified"),
+        challenge(3, Some(1)),
+        rejection(409, "CONFLICT"),
+        challenge(4, Some(1)),
+        accepted("verified"),
+        challenge(5, None),
+        rejection(409, "LEDGER_CONTINUITY_VIOLATION"),
+        rejection(404, "NOT_FOUND"),
+    ])
+    .unwrap();
+    d.runtime()
+        .attach_coordinator(Arc::new(crate::coordinator::Client::from(client)))
+        .unwrap();
+    let server = UnixSocketServer::bind(&root.join("ipc"), false).unwrap();
+    let job = tokio::spawn(server.serve(d.clone(), std::future::pending()));
+    let first = cli(root, ANCHOR, 0).await;
+    assert_eq!(first["status"], "anchored");
+    assert_eq!(first["integrity_status"], "verified_baseline");
+    assert_eq!(first["last_seq"], 0);
+    assert_eq!(first["used_prefix_anchor"], false);
+    for (n, prefix) in [(1, false), (2, true)] {
+        let session = fresh(&d, n).await;
+        ok(&d, uid(), contain(n, &session)).await;
+        let reply = cli(root, ANCHOR, 0).await;
+        assert_eq!(reply["integrity_status"], "verified");
+        assert_eq!(reply["last_seq"], n);
+        assert_eq!(reply["used_prefix_anchor"], prefix);
+    }
+    let requests = http.requests();
+    assert_eq!(requests.len(), 8);
+    for pair in requests.chunks_exact(2) {
+        assert_eq!(pair[0].path, "/v1/coordination/export-head-challenge");
+        assert_eq!(pair[1].path, "/v1/coordination/export-head-anchor");
+    }
+    let body =
+        |i: usize| serde_json::from_slice::<Value>(requests[i].body.as_ref().unwrap()).unwrap();
+    assert_ne!(body(5)["challenge_id"], body(7)["challenge_id"]);
+    let prefix = &body(7)["prefix_anchor_head"];
+    assert_eq!(prefix["last_seq"], 1);
+    assert_eq!(prefix["head_hash"], body(3)["export_head"]["head_hash"]);
+    assert_eq!(
+        prefix["auditor_nonce_hex"],
+        task_runtime_runtime::derive_prefix_anchor_nonce_hex(&format!("{:064x}", 4), 1)
+    );
+    assert_eq!(cli(root, ANCHOR, 2).await["status"], "continuity_violation");
+    assert_eq!(
+        cli(root, ANCHOR, 1).await["status"],
+        "unsupported_by_coordinator"
+    );
+    assert_eq!(http.requests().len(), 11);
+    job.abort();
+}
+
+#[tokio::test]
+async fn sinkhole_telemetry_negotiation() {
+    for supported in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut cfg = settings(root);
+        cfg.defense_telemetry_opt_in_tenant = Some(tenant());
+        cfg.export_head_anchor_opt_in_tenant = Some(tenant());
+        let d = build(root, cfg);
+        enable(&d);
+        d.set_sinkhole_harness(0, false, false);
+        let mut caps = vec!["defense_telemetry_v1"];
+        if supported {
+            caps.push("sinkhole_telemetry_v1");
+        }
+        let http = negotiate_test_capabilities(&d, root, &caps).await;
+        let server = UnixSocketServer::bind(&root.join("ipc"), false).unwrap();
+        let job = tokio::spawn(server.serve(d.clone(), std::future::pending()));
+        assert_eq!(
+            cli(root, ANCHOR, 1).await["status"],
+            "unsupported_by_coordinator"
+        );
+        job.abort();
+        let _ = job.await;
+        let session = fresh(&d, 1).await;
+        observe(&d, 1, &session, SinkholeBoundsV1::default()).await;
+        assert!(
+            contained(d.handle_request(uid(), escalate(1, &session)).await).checkpoint_confirmed
+        );
+        let drops = d.telemetry_counter();
+        drop(d);
+        timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&drops) != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let mut kinds = Vec::new();
+        for r in http.requests().iter().skip(1) {
+            assert_eq!(r.path, "/v1/coordination/defense-telemetry");
+            let batch: Value = serde_json::from_slice(r.body.as_ref().unwrap()).unwrap();
+            kinds.push(batch["findings"][0]["kind"].as_str().unwrap().to_owned());
+        }
+        assert!(kinds.iter().any(|kind| kind == "session_contained"), "{kinds:?}");
+        for kind in ["sinkhole_engaged", "sinkhole_closed"] {
+            assert_eq!(
+                kinds.iter().filter(|v| *v == kind).count(),
+                usize::from(supported)
+            );
+        }
+    }
+}

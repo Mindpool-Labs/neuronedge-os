@@ -49,6 +49,15 @@ pub enum DaemonError {
     /// An input, authorization, or trust check failed.
     #[error("request denied")]
     Denied,
+    /// The coordinator did not return a verdict before the IPC deadline.
+    #[error("receipt head anchor timed out")]
+    AnchorTimeout,
+    /// Another manual anchor is in progress.
+    #[error("receipt head anchor busy")]
+    AnchorBusy,
+    /// The coordinator could not complete the exchange.
+    #[error("receipt head anchor unavailable")]
+    AnchorUnavailable,
     /// The relay started transmission but could not verify completion.
     #[error("remote inference outcome unknown after send")]
     OutcomeUnknownAfterSend,
@@ -70,13 +79,20 @@ impl From<DaemonError> for DaemonResponse {
         DaemonResponse::Err {
             code: match e {
                 DaemonError::Operator(code) => code.wire(),
+                DaemonError::AnchorTimeout => "anchor_timeout",
+                DaemonError::AnchorBusy => "anchor_busy",
+                DaemonError::AnchorUnavailable => "anchor_unavailable",
                 DaemonError::ToolDisabled => "untrusted_tool_launch_disabled_in_phase0",
                 DaemonError::OutcomeUnknownAfterSend => "outcome_unknown_after_send",
                 _ => "request_denied",
             }
             .into(),
             message: match e {
-                DaemonError::ToolDisabled | DaemonError::OutcomeUnknownAfterSend => e.to_string(),
+                DaemonError::ToolDisabled
+                | DaemonError::OutcomeUnknownAfterSend
+                | DaemonError::AnchorTimeout
+                | DaemonError::AnchorBusy
+                | DaemonError::AnchorUnavailable => e.to_string(),
                 _ => Denied.to_string(),
             },
         }
@@ -111,6 +127,10 @@ impl fmt::Debug for EdgeWorkspace {
 /// Startup settings parsed by [NeuronEdgeOsDaemonConfig::load].
 #[derive(Debug)]
 pub struct NeuronEdgeOsDaemonConfig {
+    /// Sole tenant that permits publication of signed receipt heads.
+    pub export_head_anchor_opt_in_tenant: Option<TenantId>,
+    /// Seconds between attempts (60 to 86400, default 300).
+    pub export_head_anchor_interval_secs: Option<u64>,
     /// Enable defense findings for one tenant at trusted startup only.
     pub defense_telemetry_opt_in_tenant: Option<TenantId>,
     /// Optional pins for authorized tenant policy state.
@@ -270,6 +290,9 @@ pub struct DaemonState {
     observer: Arc<defense::Observer>,
     workspaces:
         tokio::sync::Mutex<BTreeMap<SessionKey, std::collections::BTreeSet<WorkspaceStorageId>>>,
+    manual_anchor_gate: Arc<tokio::sync::Semaphore>,
+    pub(crate) manual_anchor_deadline: std::time::Duration,
+    pub(crate) anchor_interval: std::time::Duration,
     telemetry: defense::DefenseTelemetryEmitter,
     store_path: std::path::PathBuf,
     bursts: Mutex<defense::Bursts>,
@@ -314,6 +337,7 @@ impl NeuronEdgeOsDaemon {
         config: NeuronEdgeOsDaemonConfig,
         configure: impl FnOnce(&Store, &mut task_runtime_runtime::runtime::Adapters, &mut RuntimeConfig),
     ) -> Result<Self, DaemonError> {
+        let anchor_interval = config::anchor_interval(config.export_head_anchor_interval_secs)?;
         let roles = config.settings.validate_roles()?;
         SecretRegistry::install_panic_wipe_hook();
         let policy = if cfg!(feature = "fips") {
@@ -605,6 +629,8 @@ impl NeuronEdgeOsDaemon {
             }
         }
         let runtime = Runtime::new(store, adapters, runtime_config, lock)?;
+        runtime
+            .enable_export_head_anchor_opt_in(config.export_head_anchor_opt_in_tenant.clone())?;
         runtime.set_defense_telemetry_opt_in(
             config
                 .defense_telemetry_opt_in_tenant
@@ -614,6 +640,10 @@ impl NeuronEdgeOsDaemon {
         let telemetry =
             defense::DefenseTelemetryEmitter::new(config.defense_telemetry_opt_in_tenant)?;
         host.bind_motion(runtime.clone(), reader.clone());
+        let manual_anchor_deadline = s
+            .coordinator
+            .as_ref()
+            .map_or(ANCHOR_DEADLINE, |c| anchor_deadline(c.timeout_ms));
         if let Some(c) = s.coordinator {
             runtime.attach_coordinator(Arc::new(Client::new(&c)?))?
         }
@@ -628,6 +658,9 @@ impl NeuronEdgeOsDaemon {
                 tripwire,
                 observer: observer.clone(),
                 workspaces: Default::default(),
+                manual_anchor_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+                manual_anchor_deadline,
+                anchor_interval,
                 telemetry,
                 store_path: path.clone(),
                 bursts: Default::default(),
@@ -872,7 +905,9 @@ impl NeuronEdgeOsDaemon {
             .await;
         let outcome = match &result {
             Ok(_) => "ok",
-            Err(DaemonError::OutcomeUnknownAfterSend) => "unknown_after_send",
+            Err(DaemonError::OutcomeUnknownAfterSend | DaemonError::AnchorTimeout) => {
+                "unknown_after_send"
+            }
             Err(_) => "denied",
         };
         tracing::info!(caller_uid, method, outcome, "IPC decision");
@@ -914,7 +949,8 @@ impl NeuronEdgeOsDaemon {
             WipeSession { tenant_id, .. } | RevokeLaneSession { tenant_id, .. } => {
                 (agent || admin) && scoped(tenant_id)
             }
-            EngageSinkhole { tenant_id, .. }
+            AnchorReceiptHead { tenant_id }
+            | EngageSinkhole { tenant_id, .. }
             | EscalateSinkhole { tenant_id, .. }
             | SinkholeStatus { tenant_id, .. }
             | ExportSinkholeCapture { tenant_id, .. }
@@ -1618,6 +1654,26 @@ impl NeuronEdgeOsDaemon {
                     binding_digest: a.binding_digest.to_string(),
                     approved_at: member.approved_at.to_string(),
                 }))
+            }
+            AnchorReceiptHead { tenant_id } => {
+                let _permit = self
+                    .manual_anchor_gate
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| DaemonError::AnchorBusy)?;
+                let outcome = tokio::time::timeout(
+                    self.manual_anchor_deadline,
+                    self.runtime.anchor_receipt_head(&tenant_id),
+                )
+                .await
+                .map_err(|_| DaemonError::AnchorTimeout)?
+                .map_err(|e| match e.reason_code {
+                    task_runtime_core::reason::ReasonCode::CoordinatorUnavailable => {
+                        DaemonError::AnchorUnavailable
+                    }
+                    _ => e.into(),
+                })?;
+                Ok(ResponsePayload::ReceiptHeadAnchored(outcome.into()))
             }
             ExportReceipts {
                 after_seq,
