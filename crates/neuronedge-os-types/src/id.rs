@@ -34,6 +34,7 @@ fn typed(s: &str, prefixes: &[&str]) -> bool {
         .is_some_and(|(p, h)| prefixes.contains(&p) && h.len() == 32 && lower_hex(h))
 }
 identifier!(TenantId, |s: &str| typed(s, &["org", "ten"]));
+identifier!(WorkspaceStorageId, |s: &str| typed(s, &["ws", "wks"]));
 identifier!(TaskId, |s: &str| typed(s, &["task"]));
 identifier!(OperationId, |s: &str| typed(s, &["op"]));
 identifier!(ActionId, |s: &str| typed(s, &["act"]));

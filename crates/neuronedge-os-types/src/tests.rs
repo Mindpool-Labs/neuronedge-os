@@ -211,6 +211,18 @@ fn defense_enum_wire_and_serde_round_trips() {
             assert!(<$ty>::parse("invalid").is_err());
         }};
     }
+    check!(TaintClass, [
+        UntrustedWeb => "untrusted_web",
+        UntrustedRepoContent => "untrusted_repo_content",
+        UntrustedExternalFeed => "untrusted_external_feed",
+        UntrustedToolOutput => "untrusted_tool_output",
+        CrossSessionArtifact => "cross_session_artifact",
+    ]);
+    assert!(serde_json::from_str::<TaintClass>(r#""UntrustedWeb""#).is_err());
+    assert_eq!(
+        TaintClass::default_unknown_source(),
+        TaintClass::UntrustedExternalFeed
+    );
     check!(ContainmentDisposition, [Draining => "draining", Contained => "contained"]);
     check!(DefenseEventKind, [
         SessionContained => "session_contained",
@@ -242,5 +254,250 @@ fn published_oags_prefixes_round_trip() -> Result<(), Error> {
     round_trip!(GrantId, "grt");
     round_trip!(BundleId, "bundle");
     round_trip!(DatabaseEpoch, "db");
+    Ok(())
+}
+
+#[test]
+fn workspace_storage_identifiers() -> Result<(), Error> {
+    for prefix in ["ws", "wks"] {
+        let wire = format!("{prefix}_{}", "ab".repeat(16));
+        assert_eq!(WorkspaceStorageId::parse(&wire)?.as_str(), wire);
+        for bad in [
+            wire.replace('a', "A"),
+            wire[..wire.len() - 1].into(),
+            format!("{wire}0"),
+            wire.replace(prefix, "wk"),
+            format!("{prefix}_../{}", "a".repeat(29)),
+            format!("{prefix}_{}", "gg".repeat(16)),
+        ] {
+            assert_eq!(WorkspaceStorageId::parse(&bad), Err(Error::Invalid));
+            assert!(serde_json::from_str::<WorkspaceStorageId>(&format!(r#""{bad}""#)).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn canonical_taint_sets() -> Result<(), Error> {
+    use TaintClass::*;
+    let classes = [UntrustedWeb, CrossSessionArtifact, UntrustedWeb];
+    let golden = br#"{"domain":"neuronedge-os.taint-set.v1","schema_version":1,"taint_classes":["cross_session_artifact","untrusted_web"]}"#;
+    assert_eq!(TaintSetDigest::canonical_bytes(&classes)?, golden);
+    assert_eq!(
+        TaintSetDigest::canonical_bytes(&[CrossSessionArtifact, UntrustedWeb])?,
+        golden
+    );
+    assert_eq!(
+        TaintSetDigest::canonical_bytes(&[])?,
+        br#"{"domain":"neuronedge-os.taint-set.v1","schema_version":1,"taint_classes":[]}"#
+    );
+    assert_eq!(
+        TaintSetDigest::compute(&classes, |bytes| {
+            assert_eq!(bytes, golden);
+            [7; 32]
+        })?,
+        TaintSetDigest::from_bytes([7; 32])
+    );
+    Ok(())
+}
+
+#[test]
+fn defense_digests_require_strict_oags() -> Result<(), Error> {
+    macro_rules! check {
+        ($ty:ty) => {{
+            let raw = Sha256Digest::from_bytes([0xab; 32]);
+            let digest = <$ty>::from_digest(raw);
+            let wire = format!("sha-256:{}", "ab".repeat(32));
+            assert_eq!(digest.as_digest(), &raw);
+            assert_eq!(digest.as_bytes(), &[0xab; 32]);
+            assert_eq!(digest.to_oags_string(), wire);
+            assert_eq!(<$ty>::parse_oags(&wire)?, digest);
+            assert_eq!(V::from(digest), V::String(wire.clone()));
+            let json = format!(r#""{wire}""#);
+            assert_eq!(serde_json::to_string(&digest).ok(), Some(json.clone()));
+            assert_eq!(serde_json::from_str::<$ty>(&json).ok(), Some(digest));
+            for bad in [
+                wire.replace("ab", "AB"),
+                raw.to_oips_string(),
+                wire[..wire.len() - 1].into(),
+                format!("{wire}0"),
+                format!("sha-256:+a{}", "ab".repeat(31)),
+                format!("sha-256:{}", "zz".repeat(32)),
+            ] {
+                assert_eq!(<$ty>::parse_oags(&bad), Err(Error::Invalid));
+                assert!(serde_json::from_str::<$ty>(&format!(r#""{bad}""#)).is_err());
+            }
+        }};
+    }
+    check!(TaintSetDigest);
+    check!(DefensePolicyDigest);
+    Ok(())
+}
+
+#[test]
+fn strict_policy_canonical_form() -> Result<(), Error> {
+    let policy = DefensePolicyV1::strict_default();
+    policy.validate()?;
+    let golden = br#"{"domain":"neuronedge-os.defense-policy.v1","friction_engine_enabled":true,"friction_freeze_threshold":25,"placeholder_tripwire_enabled":true,"placeholder_tripwire_inference_relay":true,"pre_approval_inspector_enabled":true,"schema_version":1,"taint_step_up_classes":["cross_session_artifact","untrusted_external_feed","untrusted_repo_content","untrusted_tool_output","untrusted_web"]}"#;
+    assert_eq!(policy.canonical_bytes()?, golden);
+    assert_eq!(
+        policy.digest(|bytes| {
+            assert_eq!(bytes, golden);
+            [8; 32]
+        })?,
+        DefensePolicyDigest::from_bytes([8; 32])
+    );
+    let json = serde_json::to_string(&policy).map_err(|_| Error::Invalid)?;
+    assert_eq!(
+        serde_json::from_str::<DefensePolicyV1>(&json).ok(),
+        Some(policy)
+    );
+    for extra in [
+        r#""unknown":true"#,
+        r#""schema_version":1"#,
+        r#""taint_step_up_classes":[]"#,
+    ] {
+        assert!(
+            serde_json::from_str::<DefensePolicyV1>(&format!("{{{extra},{}", &json[1..])).is_err()
+        );
+    }
+    let duplicate = json.replace(r#""untrusted_web""#, r#""untrusted_web","untrusted_web""#);
+    assert!(serde_json::from_str::<DefensePolicyV1>(&duplicate).is_err());
+    assert!(serde_json::from_str::<TaintClass>(r#"{"untrusted_web":null}"#).is_err());
+    assert!(serde_json::from_str::<DefensePolicyV1>(
+        r#"[1,true,true,["untrusted_web"],true,25,true]"#
+    )
+    .is_err());
+    Ok(())
+}
+
+#[test]
+fn invalid_policies_cannot_be_decoded_or_hashed() -> Result<(), Error> {
+    let base = DefensePolicyV1::strict_default();
+    for (policy, error) in [
+        (
+            DefensePolicyV1 {
+                schema_version: 2,
+                ..base.clone()
+            },
+            Error::Invalid,
+        ),
+        (
+            DefensePolicyV1 {
+                friction_freeze_threshold: 9,
+                ..base.clone()
+            },
+            Error::Limit,
+        ),
+        (
+            DefensePolicyV1 {
+                friction_freeze_threshold: 10_001,
+                ..base.clone()
+            },
+            Error::Limit,
+        ),
+        (
+            DefensePolicyV1 {
+                placeholder_tripwire_enabled: false,
+                ..base.clone()
+            },
+            Error::Invalid,
+        ),
+    ] {
+        assert_eq!(policy.validate(), Err(error));
+        assert_eq!(policy.canonical_bytes(), Err(error));
+        let mut called = false;
+        assert_eq!(
+            policy.digest(|_| {
+                called = true;
+                [0; 32]
+            }),
+            Err(error)
+        );
+        assert!(!called);
+        assert!(serde_json::to_string(&policy).is_err());
+        assert!(policy.is_relaxation_from(&base));
+        assert!(!policy.is_tightening_from(&base));
+        assert!(base.is_relaxation_from(&policy));
+        assert!(!base.is_tightening_from(&policy));
+    }
+    for bad_json in [
+        r#"{"schema_version":2,"placeholder_tripwire_enabled":true,"placeholder_tripwire_inference_relay":true,"taint_step_up_classes":["untrusted_web"],"friction_engine_enabled":true,"friction_freeze_threshold":25,"pre_approval_inspector_enabled":true}"#,
+        r#"{"schema_version":1,"placeholder_tripwire_enabled":true,"placeholder_tripwire_inference_relay":true,"taint_step_up_classes":["untrusted_web"],"friction_engine_enabled":true,"friction_freeze_threshold":9,"pre_approval_inspector_enabled":true}"#,
+        r#"{"schema_version":1,"placeholder_tripwire_enabled":true,"placeholder_tripwire_inference_relay":true,"taint_step_up_classes":["untrusted_web"],"friction_engine_enabled":true,"friction_freeze_threshold":10001,"pre_approval_inspector_enabled":true}"#,
+        r#"{"schema_version":1,"placeholder_tripwire_enabled":false,"placeholder_tripwire_inference_relay":true,"taint_step_up_classes":["untrusted_web"],"friction_engine_enabled":true,"friction_freeze_threshold":25,"pre_approval_inspector_enabled":true}"#,
+    ] {
+        assert!(serde_json::from_str::<DefensePolicyV1>(bad_json).is_err());
+    }
+    let corrupt_baseline = DefensePolicyV1 {
+        friction_freeze_threshold: u32::MAX,
+        ..base.clone()
+    };
+    let weakest_valid = DefensePolicyV1 {
+        friction_freeze_threshold: MAX_FRICTION_FREEZE_THRESHOLD,
+        ..base.clone()
+    };
+    assert!(weakest_valid.is_relaxation_from(&corrupt_baseline));
+    assert!(!weakest_valid.is_tightening_from(&corrupt_baseline));
+    let below_floor = DefensePolicyV1 {
+        friction_freeze_threshold: 0,
+        ..base.clone()
+    };
+    assert!(below_floor.is_relaxation_from(&base));
+    assert!(!below_floor.is_tightening_from(&base));
+    Ok(())
+}
+
+#[test]
+fn policy_changes_preserve_each_protection() -> Result<(), Error> {
+    fn weaker(current: &DefensePolicyV1, next: &DefensePolicyV1) {
+        assert!(next.is_relaxation_from(current));
+        assert!(!next.is_tightening_from(current));
+        assert!(!current.is_relaxation_from(next));
+        assert!(current.is_tightening_from(next));
+    }
+    let base = DefensePolicyV1::strict_default();
+    assert!(!base.is_relaxation_from(&base));
+    assert!(!base.is_tightening_from(&base));
+    let no_relay = DefensePolicyV1 {
+        placeholder_tripwire_inference_relay: false,
+        ..base.clone()
+    };
+    weaker(&base, &no_relay);
+    let no_tripwire = DefensePolicyV1 {
+        placeholder_tripwire_enabled: false,
+        ..no_relay.clone()
+    };
+    no_tripwire.validate()?;
+    weaker(&no_relay, &no_tripwire);
+    weaker(
+        &base,
+        &DefensePolicyV1 {
+            friction_engine_enabled: false,
+            ..base.clone()
+        },
+    );
+    weaker(
+        &base,
+        &DefensePolicyV1 {
+            pre_approval_inspector_enabled: false,
+            ..base.clone()
+        },
+    );
+    let mut threshold = base.clone();
+    threshold.friction_freeze_threshold = 10_000;
+    threshold.validate()?;
+    weaker(&base, &threshold);
+    threshold.friction_freeze_threshold = 10;
+    threshold.validate()?;
+    weaker(&threshold, &base);
+    for class in TaintClass::ALL {
+        let mut next = base.clone();
+        assert!(next.taint_step_up_classes.remove(&class));
+        weaker(&base, &next);
+        next.friction_freeze_threshold = 10;
+        assert!(next.is_relaxation_from(&base));
+        assert!(!next.is_tightening_from(&base));
+    }
     Ok(())
 }

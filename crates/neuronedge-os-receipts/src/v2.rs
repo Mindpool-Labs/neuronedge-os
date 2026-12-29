@@ -18,6 +18,11 @@ pub enum ReceiptSubject {
         /// Task identifier.
         task_id: TaskId,
     },
+    /// A tenant for tenant-scoped defense policy events.
+    Tenant {
+        /// Tenant identifier.
+        tenant_id: TenantId,
+    },
 }
 
 /// Action transition or defense observation.
@@ -142,6 +147,10 @@ impl ReceiptEntryV2 {
                 ("type", "session".into()),
                 ("session_id", session_id.as_str().into()),
                 ("task_id", task_id.as_str().into()),
+            ]),
+            ReceiptSubject::Tenant { tenant_id } if action_kind.is_none() => object([
+                ("type", "tenant".into()),
+                ("tenant_id", tenant_id.as_str().into()),
             ]),
             _ => return Err(ReceiptError::Invalid),
         };
