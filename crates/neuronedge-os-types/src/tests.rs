@@ -1269,10 +1269,14 @@ fn finding_kind_constraints() -> Result<(), Error> {
         value.kind = kind;
         for id in AtlasTtpId::ALL {
             value.atlas_ttp_id = Some(id);
-            assert_eq!(value.validate(), Err(Error::Invalid), "{kind:?} {id:?}");
+            value.validate()?;
         }
         value.atlas_ttp_id = None;
-        assert_eq!(value.validate(), Err(Error::Invalid));
+        value.containment_disposition = None;
+        assert_eq!(
+            DefenseFindingV1::from_json_bytes_bounded(&value.canonical_bytes()?)?,
+            value
+        );
     }
     value.kind = TaintEscalated;
     value.atlas_ttp_id = Some(AmlT0051001);

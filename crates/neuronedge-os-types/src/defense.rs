@@ -864,8 +864,9 @@ impl DefenseFindingV1 {
             DefenseEventKind::FrictionFreeze => {
                 matches!(self.atlas_ttp_id, Some(AmlT0084 | AmlT0054))
             }
-            DefenseEventKind::DefensePolicyChanged => true,
-            DefenseEventKind::SinkholeEngaged | DefenseEventKind::SinkholeClosed => false,
+            DefenseEventKind::DefensePolicyChanged
+            | DefenseEventKind::SinkholeEngaged
+            | DefenseEventKind::SinkholeClosed => true,
         }
     }
 
