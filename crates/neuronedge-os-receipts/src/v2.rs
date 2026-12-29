@@ -134,6 +134,17 @@ impl ReceiptEntryV2 {
         if self.schema_version != 2 || self.seq == 0 || !key_valid(&self.signer_key_id) {
             return Err(ReceiptError::Invalid);
         }
+        if matches!(
+            self.kind,
+            ReceiptKindV2::DefenseEvent {
+                kind: DefenseEventKind::FleetRevocationApplied
+                    | DefenseEventKind::RevocationEquivocation,
+                ..
+            }
+        ) && !matches!(self.subject, ReceiptSubject::Tenant { .. })
+        {
+            return Err(ReceiptError::Invalid);
+        }
         let action_kind = self.kind.action_kind();
         let subject = match &self.subject {
             ReceiptSubject::Action { action_id } => object([

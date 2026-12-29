@@ -2197,3 +2197,56 @@ fn export_head_v1_cross_language_golden_vectors() -> Test {
         .map_err(|_| ReceiptError::Signature)?;
     Ok(())
 }
+
+#[test]
+fn tenant_revocation_receipts_bind_kind_and_tenant() -> Test {
+    let entries = chain()?;
+    let mut event = defense_entry(&entries[0])?;
+    event.subject = ReceiptSubject::Tenant {
+        tenant_id: TenantId::parse("ten_0123456789abcdef0123456789abcdef")?,
+    };
+    for kind in [
+        DefenseEventKind::FleetRevocationApplied,
+        DefenseEventKind::RevocationEquivocation,
+    ] {
+        event.kind = ReceiptKindV2::DefenseEvent {
+            kind,
+            severity: DefenseSeverity::Critical,
+            ttp_id: None,
+            metadata_digest: ZERO,
+        };
+        let mut signed = event.clone().sign(&Hash, &Key(1))?;
+        signed.verify(KEYS.writer.public_key, &Hash, &Key(0))?;
+        let mut changed = signed.clone();
+        for subject in [
+            as_v2(&entries[0]).subject,
+            defense_entry(&entries[0])?.subject,
+        ] {
+            changed.subject = subject;
+            assert_eq!(changed.compute_hash(&Hash), Err(ReceiptError::Invalid));
+            assert_eq!(
+                changed.verify(KEYS.writer.public_key, &Hash, &Key(0)),
+                Err(ReceiptError::Invalid)
+            );
+        }
+        changed.subject = signed.subject.clone();
+        let ReceiptKindV2::DefenseEvent { kind, .. } = &mut changed.kind else {
+            return Err(ReceiptError::Invalid);
+        };
+        *kind = if *kind == DefenseEventKind::FleetRevocationApplied {
+            DefenseEventKind::RevocationEquivocation
+        } else {
+            DefenseEventKind::FleetRevocationApplied
+        };
+        assert!(changed
+            .verify(KEYS.writer.public_key, &Hash, &Key(0))
+            .is_err());
+        signed.subject = ReceiptSubject::Tenant {
+            tenant_id: TenantId::parse("ten_1123456789abcdef0123456789abcdef")?,
+        };
+        assert!(signed
+            .verify(KEYS.writer.public_key, &Hash, &Key(0))
+            .is_err());
+    }
+    Ok(())
+}

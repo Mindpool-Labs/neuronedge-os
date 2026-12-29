@@ -236,6 +236,8 @@ fn defense_enum_wire_and_serde_round_trips() {
         DefensePolicyChanged => "defense_policy_changed",
         SinkholeEngaged => "sinkhole_engaged",
         SinkholeClosed => "sinkhole_closed",
+        FleetRevocationApplied => "fleet_revocation_applied",
+        RevocationEquivocation => "revocation_equivocation",
     ]);
     check!(DefenseSeverity, [Info => "info", Low => "low", Medium => "medium", High => "high", Critical => "critical"]);
     check!(OperatorErrorCode, [
@@ -243,6 +245,9 @@ fn defense_enum_wire_and_serde_round_trips() {
         StaleInspection => "stale_inspection",
         CheckpointUnavailable => "checkpoint_unavailable",
         UnsupportedCapability => "unsupported_capability",
+        RevocationFutureClockSkew => "revocation_future_clock_skew",
+        RevocationExpired => "revocation_expired",
+        AdvisoryUnavailable => "advisory_unavailable",
     ]);
 }
 
@@ -1244,6 +1249,10 @@ fn finding_kind_constraints() -> Result<(), Error> {
     use AtlasTtpId::*;
     use DefenseEventKind::*;
     let mut value = finding()?;
+    for kind in [FleetRevocationApplied, RevocationEquivocation] {
+        value.kind = kind;
+        assert_eq!(value.validate(), Err(Error::Invalid));
+    }
     value.kind = SessionContained;
     assert_eq!(value.validate(), Err(Error::Invalid));
     value.containment_disposition = Some(ContainmentDisposition::Contained);
@@ -1461,5 +1470,241 @@ fn capture_frame_canonical_limits_and_strict_decode() -> Result<(), Error> {
     assert_eq!(frame.canonical_bytes()?.len(), MAX_SINKHOLE_FRAME_BYTES);
     frame.canonical_action_bytes_utf8 = Some(exact + "b");
     assert_eq!(frame.validate(), Err(Error::Limit));
+    Ok(())
+}
+
+fn directive_json() -> serde_json::Value {
+    serde_json::json!({
+        "schema_version":1,"directive_id":"rdir_00112233445566778899aabbccddeeff",
+        "tenant_id":"ten_0123456789abcdef0123456789abcdef","revocation_epoch":7,
+        "scope":{"kind":"tenant_all_active_sessions"},"target_installation_id":null,
+        "issued_at_ms":1735500000000u64,"expires_at_ms":1735503600000u64,
+        "reason_code":"emergency_fleet_halt","authority_key_id":"rev_ciso_01",
+        "signature_hex":"00".repeat(64)
+    })
+}
+
+#[test]
+fn revocation_payload_vector() -> Result<(), Error> {
+    let d: RevocationDirectiveV1 =
+        serde_json::from_value(directive_json()).map_err(|_| Error::Invalid)?;
+    assert_eq!(
+        serde_json::to_value(&d).map_err(|_| Error::Invalid)?,
+        directive_json()
+    );
+    let hex: String = d
+        .signing_payload()?
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(hex,concat!(
+        "6e6575726f6e656467652d6f732e7265766f636174696f6e2d6469726563746976652e76310000000001",
+        "00000025726469725f3030313132323333343435353636373738383939616162626363646465656666",
+        "0000002474656e5f3031323334353637383961626364656630313233343536373839616263646566",
+        "000000000000000703000000019413dc6b00000001941413598000000014656d657267656e63795f666c6565745f68616c740000000b7265765f6369736f5f3031"));
+    Ok(())
+}
+
+#[test]
+fn directive_rejects_ambiguous_or_invalid_fields() {
+    use serde_json::{from_value, json};
+    let mut missing = directive_json();
+    missing
+        .as_object_mut()
+        .map(|m| m.remove("target_installation_id"));
+    assert!(from_value::<RevocationDirectiveV1>(missing).is_err());
+    let duplicate = directive_json().to_string().replace(
+        "\"target_installation_id\":null",
+        "\"target_installation_id\":null,\"target_installation_id\":null",
+    );
+    assert!(serde_json::from_str::<RevocationDirectiveV1>(&duplicate).is_err());
+    for scope in [
+        r#"["tenant_all_active_sessions"]"#,
+        r#"["task","task_00000000000000000000000000000001"]"#,
+        r#"{"kind":"tenant_all_active_sessions","kind":"tenant_all_active_sessions"}"#,
+        r#"{"kind":"task","task_id":"task_00000000000000000000000000000001","task_id":"task_00000000000000000000000000000001"}"#,
+    ] {
+        assert!(serde_json::from_str::<RevocationScopeV1>(scope).is_err());
+    }
+    let issued = 1735500000000u64;
+    for (name, bad) in [
+        (
+            "scope",
+            json!({"kind":"tenant_all_active_sessions","task_id":"task_00000000000000000000000000000001"}),
+        ),
+        ("extra", json!(null)),
+        ("schema_version", json!(2)),
+        ("directive_id", json!(format!("rdir_{}", "A".repeat(32)))),
+        ("target_installation_id", json!("")),
+        ("target_installation_id", json!("x".repeat(129))),
+        ("authority_key_id", json!("key/1")),
+        ("authority_key_id", json!("x".repeat(65))),
+        ("signature_hex", json!("A".repeat(128))),
+        ("signature_hex", json!("0".repeat(127))),
+        ("issued_at_ms", json!(0)),
+        ("expires_at_ms", json!(issued - 1)),
+        ("expires_at_ms", json!(issued + MIN_REVOCATION_TTL_MS - 1)),
+        ("expires_at_ms", json!(issued + MAX_REVOCATION_TTL_MS + 1)),
+        ("revocation_epoch", json!(0)),
+        ("revocation_epoch", json!(7.0)),
+        ("revocation_epoch", json!("7")),
+        ("revocation_epoch", json!(MAX_SAFE_JS_INT + 1)),
+    ] {
+        let mut value = directive_json();
+        value[name] = bad;
+        assert!(
+            from_value::<RevocationDirectiveV1>(value).is_err(),
+            "{name}"
+        );
+    }
+    for ttl in [MIN_REVOCATION_TTL_MS, MAX_REVOCATION_TTL_MS] {
+        let mut value = directive_json();
+        value["expires_at_ms"] = json!(issued + ttl);
+        value["revocation_epoch"] = json!(MAX_SAFE_JS_INT);
+        value["target_installation_id"] = json!("A.b_c:-9");
+        assert!(from_value::<RevocationDirectiveV1>(value).is_ok());
+    }
+}
+
+#[test]
+fn advisory_validates_signal_banner_and_unique_concerns() -> Result<(), serde_json::Error> {
+    use AdvisoryRiskSignal::*;
+    let codes = AdvisoryConcernCode::ALL;
+    let build = |id: &str, taint: String| {
+        ApprovalAdvisorySummaryV1::new(
+            id.into(),
+            InspectionDigestV1::from_bytes([1; 32]),
+            taint,
+            Sha256Digest::from_bytes([3; 32]),
+            NoAdditionalEscalation,
+            vec![InspectionWarning::HighEntropyPayload],
+            vec![],
+        )
+    };
+    let taint = Sha256Digest::from_bytes([2; 32]).to_oags_string();
+    assert_eq!(build("bad\n", taint.clone()), Err(Error::Invalid));
+    assert_eq!(build("approval", "bad".into()), Err(Error::Invalid));
+    let mut summary =
+        build("approval", taint).map_err(<serde_json::Error as serde::de::Error>::custom)?;
+    assert_eq!(summary.schema_version, 1);
+    assert_eq!(
+        summary.prompt_injection_warning_banner,
+        ADVISORY_SUMMARY_BANNER
+    );
+    let baseline = serde_json::to_string(&summary)?;
+    for (signal, list, valid) in [
+        (NoAdditionalEscalation, vec![], true),
+        (NoAdditionalEscalation, vec![codes[0]], false),
+        (Escalate, vec![], false),
+        (Escalate, vec![codes[0], codes[0]], false),
+        (Escalate, codes.to_vec(), false),
+        (Escalate, codes[..5].to_vec(), true),
+    ] {
+        summary.advisory_risk_signal = signal;
+        summary.advisory_concern_codes = list;
+        assert_eq!(summary.validate().is_ok(), valid);
+        let wire = baseline
+            .replace(
+                &serde_json::to_string(&NoAdditionalEscalation)?,
+                &serde_json::to_string(&signal)?,
+            )
+            .replace(
+                "[]",
+                &serde_json::to_string(&summary.advisory_concern_codes)?,
+            );
+        let decoded = serde_json::from_str::<ApprovalAdvisorySummaryV1>(&wire);
+        assert_eq!(serde_json::to_string(&summary).is_ok(), valid);
+        if valid {
+            assert_eq!(decoded?, summary);
+        } else {
+            assert!(decoded.is_err());
+        }
+    }
+    for wire in [
+        baseline.replace(r#""schema_version":1"#, r#""schema_version":0"#),
+        baseline.replace(ADVISORY_SUMMARY_BANNER, "safe"),
+        baseline.replacen('{', r#"{"extra":null,"#, 1),
+        baseline.replace(r#""approval""#, r#""bad\u001bid""#),
+        baseline.replace(r#""approval""#, r#""""#),
+        baseline.replace(r#""approval""#, r#""a/b""#),
+        baseline.replace(r#""approval""#, r#""é""#),
+        baseline.replace(r#""approval""#, &format!(r#""{}""#, "a".repeat(129))),
+        baseline.replace(&summary.bound_taint_set_digest, "sha-256:00"),
+    ] {
+        assert!(
+            serde_json::from_str::<ApprovalAdvisorySummaryV1>(&wire).is_err(),
+            "{wire}"
+        );
+    }
+    summary.approval_id = "a".repeat(128);
+    serde_json::to_string(&summary)?;
+    summary.approval_id.push('\n');
+    assert!(serde_json::to_string(&summary).is_err());
+    summary.approval_id = "A.b_c:-9".into();
+    summary.bound_taint_set_digest = "bad".into();
+    assert!(serde_json::to_string(&summary).is_err());
+    Ok(())
+}
+
+#[test]
+fn scoped_directive_binds_task_session_and_installation() -> Result<(), Error> {
+    let mut directive: RevocationDirectiveV1 =
+        serde_json::from_value(directive_json()).map_err(|_| Error::Invalid)?;
+    let tenant_payload = directive.signing_payload()?;
+    let task_id = TaskId::parse("task_00000000000000000000000000000001")?;
+    let session_id = SessionId::parse("sess_00000000000000000000000000000002")?;
+    directive.target_installation_id = Some("edge-1".into());
+    let scope_offset = REVOCATION_DIRECTIVE_DOMAIN.len() + 4 + 4 + 37 + 4 + 36 + 8;
+    for (tag, scope) in [
+        (
+            1,
+            RevocationScopeV1::Session {
+                task_id: task_id.clone(),
+                session_id: session_id.clone(),
+            },
+        ),
+        (
+            2,
+            RevocationScopeV1::Task {
+                task_id: task_id.clone(),
+            },
+        ),
+    ] {
+        directive.scope = scope;
+        let mut expected = tenant_payload[..scope_offset].to_vec();
+        expected.extend_from_slice(&[tag, 0, 0, 0, 37]);
+        expected.extend_from_slice(task_id.as_str().as_bytes());
+        if tag == 1 {
+            expected.extend_from_slice(&[0, 0, 0, 37]);
+            expected.extend_from_slice(session_id.as_str().as_bytes());
+        }
+        expected.extend_from_slice(b"\x01\x00\x00\x00\x06edge-1");
+        expected.extend_from_slice(&tenant_payload[scope_offset + 2..]);
+        assert_eq!(directive.signing_payload()?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn scoped_directives_match_typescript_digests() -> Result<(), Error> {
+    let mut directive: RevocationDirectiveV1 =
+        serde_json::from_value(directive_json()).map_err(|_| Error::Invalid)?;
+    let task_id = TaskId::parse("task_00000000000000000000000000000001")?;
+    directive.scope = RevocationScopeV1::Session {
+        task_id: task_id.clone(),
+        session_id: SessionId::parse("sess_00000000000000000000000000000002")?,
+    };
+    directive.target_installation_id = Some("inst_edge_01".into());
+    assert_eq!(
+        directive.directive_digest(&test_sha256)?.to_oags_string(),
+        "sha-256:33f8141bf59ec1dc3de70156375ae55cec7360de8c9f58d6ba90f3f5663553db"
+    );
+    directive.scope = RevocationScopeV1::Task { task_id };
+    directive.revocation_epoch = 9_007_199_254_740_991;
+    directive.target_installation_id = None;
+    assert_eq!(
+        directive.directive_digest(&test_sha256)?.to_oags_string(),
+        "sha-256:78cec0341c326ae20ddf16179bf9af58be02c71478e836bafa77422a56ec0b4a"
+    );
     Ok(())
 }

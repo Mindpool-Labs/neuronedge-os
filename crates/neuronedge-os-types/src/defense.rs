@@ -47,6 +47,10 @@ pub enum DefenseEventKind {
     SinkholeEngaged,
     /// A bounded observation session ended.
     SinkholeClosed,
+    /// A fleet revocation was applied.
+    FleetRevocationApplied,
+    /// Conflicting revocation directives were observed.
+    RevocationEquivocation,
 }
 
 impl DefenseEventKind {
@@ -60,6 +64,8 @@ impl DefenseEventKind {
             Self::DefensePolicyChanged => "defense_policy_changed",
             Self::SinkholeEngaged => "sinkhole_engaged",
             Self::SinkholeClosed => "sinkhole_closed",
+            Self::FleetRevocationApplied => "fleet_revocation_applied",
+            Self::RevocationEquivocation => "revocation_equivocation",
         }
     }
 
@@ -73,6 +79,8 @@ impl DefenseEventKind {
             "defense_policy_changed" => Ok(Self::DefensePolicyChanged),
             "sinkhole_engaged" => Ok(Self::SinkholeEngaged),
             "sinkhole_closed" => Ok(Self::SinkholeClosed),
+            "fleet_revocation_applied" => Ok(Self::FleetRevocationApplied),
+            "revocation_equivocation" => Ok(Self::RevocationEquivocation),
             _ => Err(Error::Invalid),
         }
     }
@@ -129,6 +137,12 @@ pub enum OperatorErrorCode {
     CheckpointUnavailable,
     /// The capability is not supported.
     UnsupportedCapability,
+    /// The directive was issued too far in the future.
+    RevocationFutureClockSkew,
+    /// The directive has expired.
+    RevocationExpired,
+    /// The advisory summary is unavailable.
+    AdvisoryUnavailable,
 }
 
 impl OperatorErrorCode {
@@ -139,6 +153,9 @@ impl OperatorErrorCode {
             Self::StaleInspection => "stale_inspection",
             Self::CheckpointUnavailable => "checkpoint_unavailable",
             Self::UnsupportedCapability => "unsupported_capability",
+            Self::RevocationFutureClockSkew => "revocation_future_clock_skew",
+            Self::RevocationExpired => "revocation_expired",
+            Self::AdvisoryUnavailable => "advisory_unavailable",
         }
     }
 
@@ -149,6 +166,9 @@ impl OperatorErrorCode {
             "stale_inspection" => Ok(Self::StaleInspection),
             "checkpoint_unavailable" => Ok(Self::CheckpointUnavailable),
             "unsupported_capability" => Ok(Self::UnsupportedCapability),
+            "revocation_future_clock_skew" => Ok(Self::RevocationFutureClockSkew),
+            "revocation_expired" => Ok(Self::RevocationExpired),
+            "advisory_unavailable" => Ok(Self::AdvisoryUnavailable),
             _ => Err(Error::Invalid),
         }
     }
@@ -673,7 +693,10 @@ impl DefenseEventKind {
             Self::FrictionFreeze | Self::SinkholeEngaged | Self::SinkholeClosed => {
                 Some(AtlasTtpId::AmlT0084)
             }
-            Self::SessionContained | Self::DefensePolicyChanged => None,
+            Self::SessionContained
+            | Self::DefensePolicyChanged
+            | Self::FleetRevocationApplied
+            | Self::RevocationEquivocation => None,
         }
     }
 }
@@ -867,6 +890,9 @@ impl DefenseFindingV1 {
             DefenseEventKind::DefensePolicyChanged
             | DefenseEventKind::SinkholeEngaged
             | DefenseEventKind::SinkholeClosed => true,
+            DefenseEventKind::FleetRevocationApplied | DefenseEventKind::RevocationEquivocation => {
+                false
+            }
         }
     }
 
@@ -934,5 +960,468 @@ impl DefenseFindingV1 {
             return Err(Error::Limit);
         }
         Ok(bytes)
+    }
+}
+
+/// Domain separator for signed fleet directives.
+pub const REVOCATION_DIRECTIVE_DOMAIN: &[u8] = b"neuronedge-os.revocation-directive.v1\0";
+/// Shortest permitted directive lifetime.
+pub const MIN_REVOCATION_TTL_MS: u64 = 60_000;
+/// Longest permitted directive lifetime.
+pub const MAX_REVOCATION_TTL_MS: u64 = 604_800_000;
+/// Clock tolerance for relay delivery.
+pub const REVOCATION_CLOCK_SKEW_MS: u64 = 30_000;
+/// Future clock tolerance for offline import.
+pub const OFFLINE_REVOCATION_FUTURE_SKEW_MS: u64 = 300_000;
+/// Largest permitted epoch increase at publication.
+pub const MAX_REVOCATION_EPOCH_STEP: u64 = 1_000;
+/// Maximum active directives for one tenant.
+pub const MAX_ACTIVE_UNEXPIRED_DIRECTIVES_PER_TENANT: usize = 100;
+/// Largest safe integer in JavaScript.
+pub const MAX_SAFE_JS_INT: u64 = 9_007_199_254_740_991;
+/// Maximum encoded directive size.
+pub const MAX_REVOCATION_DIRECTIVE_BYTES: usize = 4_096;
+/// Maximum encoded feed size.
+pub const MAX_REVOCATION_FEED_BYTES: usize = 131_072;
+/// Mandatory warning displayed with each advisory.
+pub const ADVISORY_SUMMARY_BANNER:&str="ADVISORY ONLY (UNTRUSTED INPUT): Local model signal cannot authorize, approve, or lower deterministic risk. Verify canonical action & InspectionDigestV1 before FIDO2 approval.";
+/// Maximum distinct concerns per summary.
+pub const MAX_ADVISORY_CONCERNS: usize = 5;
+/// Maximum complete prompt size.
+pub const MAX_ADVISORY_PROMPT_BYTES: usize = 6_144;
+/// Maximum model output length in tokens.
+pub const MAX_ADVISORY_OUTPUT_TOKENS: u32 = 128;
+
+wire_enum! {
+    /// Reason supplied by a revocation authority.
+    pub enum RevocationReasonCode {
+        /// Contain an incident.
+        IncidentContainment => "incident_containment",
+        /// A credential was compromised.
+        CompromisedCredential => "compromised_credential",
+        /// Unexpected behavior was detected.
+        RogueBehaviorDetected => "rogue_behavior_detected",
+        /// A model was compromised.
+        ModelCompromise => "model_compromise",
+        /// Stop active fleet work.
+        EmergencyFleetHalt => "emergency_fleet_halt",
+    }
+}
+
+/// Work affected by a directive.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RevocationScopeV1 {
+    /// One session of a task.
+    Session {
+        /// Parent task.
+        task_id: crate::TaskId,
+        /// Affected session.
+        session_id: crate::SessionId,
+    },
+    /// One task and its sessions.
+    Task {
+        /// Affected task.
+        task_id: crate::TaskId,
+    },
+    /// All active sessions of the tenant.
+    TenantAllActiveSessions {},
+}
+
+impl<'de> Deserialize<'de> for RevocationScopeV1 {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
+
+        #[derive(Deserialize)]
+        #[serde(
+            remote = "RevocationScopeV1",
+            tag = "kind",
+            rename_all = "snake_case",
+            deny_unknown_fields
+        )]
+        enum Scope {
+            Session {
+                task_id: crate::TaskId,
+                session_id: crate::SessionId,
+            },
+            Task {
+                task_id: crate::TaskId,
+            },
+            TenantAllActiveSessions {},
+        }
+
+        struct ScopeVisitor;
+        impl<'de> Visitor<'de> for ScopeVisitor {
+            type Value = RevocationScopeV1;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a revocation scope object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                Scope::deserialize(MapAccessDeserializer::new(map))
+            }
+        }
+        d.deserialize_map(ScopeVisitor)
+    }
+}
+
+// Decode records as maps only. An outer Option tracks key presence even for
+// nullable values, so an explicit null cannot be confused with a missing key.
+macro_rules! validated_map {
+    ($ty:ident, $check:ident, $($field:ident $(=> $decode:expr)?),+ $(,)?) => {
+        impl<'de> Deserialize<'de> for $ty {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                use serde::de::{self, MapAccess, Visitor};
+                struct Record;
+                impl<'de> Visitor<'de> for Record {
+                    type Value = $ty;
+
+                    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                        f.write_str(concat!(stringify!($ty), " object"))
+                    }
+
+                    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<$ty, A::Error> {
+                        $(let mut $field = None;)+
+                        while let Some(key) = map.next_key::<String>()? {
+                            match key.as_str() {
+                                $(stringify!($field) => {
+                                    if $field.is_some() {
+                                        return Err(de::Error::duplicate_field(stringify!($field)));
+                                    }
+                                    let value = map.next_value()?;
+                                    $(let value = ($decode)(value).map_err(de::Error::custom)?;)?
+                                    $field = Some(value);
+                                })+
+                                _ => return Err(de::Error::custom("unknown field")),
+                            }
+                        }
+                        let record = $ty {
+                            $($field: $field.ok_or_else(|| de::Error::missing_field(stringify!($field)))?,)+
+                        };
+                        record.$check().map_err(de::Error::custom)?;
+                        Ok(record)
+                    }
+                }
+                d.deserialize_map(Record)
+            }
+        }
+    };
+}
+
+/// Signed tenant revocation instruction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RevocationDirectiveV1 {
+    /// Wire format version.
+    pub schema_version: u32,
+    /// Stable directive identifier.
+    pub directive_id: String,
+    /// Tenant that owns the work.
+    pub tenant_id: crate::TenantId,
+    /// Positive authority epoch.
+    pub revocation_epoch: u64,
+    /// Work to revoke.
+    pub scope: RevocationScopeV1,
+    /// A specific installation, or explicit null for all installations.
+    pub target_installation_id: Option<String>,
+    /// Issue time in Unix milliseconds.
+    pub issued_at_ms: u64,
+    /// Expiration time in Unix milliseconds.
+    pub expires_at_ms: u64,
+    /// Authority reason.
+    pub reason_code: RevocationReasonCode,
+    /// Locally pinned authority key identifier.
+    pub authority_key_id: String,
+    /// Lowercase Ed25519 signature.
+    pub signature_hex: String,
+}
+validated_map!(
+    RevocationDirectiveV1,
+    validate_structure,
+    schema_version,
+    directive_id,
+    tenant_id,
+    revocation_epoch,
+    scope,
+    target_installation_id,
+    issued_at_ms,
+    expires_at_ms,
+    reason_code,
+    authority_key_id,
+    signature_hex
+);
+
+fn identifier(s: &str, max: usize) -> bool {
+    (1..=max).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+}
+
+impl RevocationDirectiveV1 {
+    /// Check the signed fields independently of local time and key policy.
+    fn validate_payload(&self) -> Result<(), Error> {
+        if self.schema_version != 1
+            || !self
+                .directive_id
+                .strip_prefix("rdir_")
+                .is_some_and(|s| s.len() == 32 && crate::lower_hex(s))
+            || !identifier(&self.authority_key_id, 64)
+            || self
+                .target_installation_id
+                .as_deref()
+                .is_some_and(|s| !identifier(s, 128))
+        {
+            return Err(Error::Invalid);
+        }
+        if ![self.revocation_epoch, self.issued_at_ms, self.expires_at_ms]
+            .into_iter()
+            .all(|v| (1..=MAX_SAFE_JS_INT).contains(&v))
+            || !self
+                .expires_at_ms
+                .checked_sub(self.issued_at_ms)
+                .is_some_and(|ttl| (MIN_REVOCATION_TTL_MS..=MAX_REVOCATION_TTL_MS).contains(&ttl))
+        {
+            return Err(Error::Limit);
+        }
+        Ok(())
+    }
+    /// Check all fields, including signature syntax.
+    pub fn validate_structure(&self) -> Result<(), Error> {
+        self.validate_payload()?;
+        if self.signature_hex.len() != 128 || !crate::lower_hex(&self.signature_hex) {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+    /// Encode the signed fields before attaching a signature.
+    pub fn signing_payload(&self) -> Result<Vec<u8>, Error> {
+        fn lp(out: &mut Vec<u8>, s: &str) -> Result<(), Error> {
+            out.extend_from_slice(
+                &u32::try_from(s.len())
+                    .map_err(|_| Error::Limit)?
+                    .to_be_bytes(),
+            );
+            out.extend_from_slice(s.as_bytes());
+            Ok(())
+        }
+        self.validate_payload()?;
+        let mut out = REVOCATION_DIRECTIVE_DOMAIN.to_vec();
+        out.extend_from_slice(&self.schema_version.to_be_bytes());
+        lp(&mut out, &self.directive_id)?;
+        lp(&mut out, self.tenant_id.as_str())?;
+        out.extend_from_slice(&self.revocation_epoch.to_be_bytes());
+        match &self.scope {
+            RevocationScopeV1::Session {
+                task_id,
+                session_id,
+            } => {
+                out.push(1);
+                lp(&mut out, task_id.as_str())?;
+                lp(&mut out, session_id.as_str())?;
+            }
+            RevocationScopeV1::Task { task_id } => {
+                out.push(2);
+                lp(&mut out, task_id.as_str())?;
+            }
+            RevocationScopeV1::TenantAllActiveSessions {} => out.push(3),
+        }
+        if let Some(id) = &self.target_installation_id {
+            out.push(1);
+            lp(&mut out, id)?;
+        } else {
+            out.push(0);
+        }
+        out.extend_from_slice(&self.issued_at_ms.to_be_bytes());
+        out.extend_from_slice(&self.expires_at_ms.to_be_bytes());
+        lp(&mut out, self.reason_code.wire())?;
+        lp(&mut out, &self.authority_key_id)?;
+        Ok(out)
+    }
+}
+
+wire_enum! {
+    /// Advisory model signal with no authority to approve.
+    pub enum AdvisoryRiskSignal {
+        /// The model identified additional concerns.
+        Escalate => "escalate",
+        /// Retain all deterministic warnings.
+        NoAdditionalEscalation => "no_additional_escalation",
+    }
+}
+wire_enum! {
+    /// Closed list of additional concerns a model can report.
+    pub enum AdvisoryConcernCode {
+        /// Changes to many files.
+        BroadFilesystemMutation => "broad_filesystem_mutation",
+        /// Possible external transfer.
+        ExternalDataExfiltrationRisk => "external_data_exfiltration_risk",
+        /// Expanded access.
+        PrivilegeOrCredentialEscalation => "privilege_or_credential_escalation",
+        /// Destructive operation.
+        DestructiveOrIrreversibleOp => "destructive_or_irreversible_op",
+        /// Hidden payload.
+        ObfuscatedOrEncodedPayload => "obfuscated_or_encoded_payload",
+        /// Unexpected scope.
+        UnexpectedTargetOrScopeDrift => "unexpected_target_or_scope_drift",
+    }
+}
+impl AdvisoryConcernCode {
+    /// Fixed operator text independent of model output.
+    pub const fn trusted_description(&self) -> &'static str {
+        match self {
+            Self::BroadFilesystemMutation => "The action may change many files or directories.",
+            Self::ExternalDataExfiltrationRisk => {
+                "The action may send data to an external destination."
+            }
+            Self::PrivilegeOrCredentialEscalation => {
+                "The action may increase privileges or access credentials."
+            }
+            Self::DestructiveOrIrreversibleOp => {
+                "The action may destroy data or cause changes that cannot be undone."
+            }
+            Self::ObfuscatedOrEncodedPayload => {
+                "The payload may hide instructions in encoded data."
+            }
+            Self::UnexpectedTargetOrScopeDrift => {
+                "The target or scope may differ from the requested work."
+            }
+        }
+    }
+}
+
+/// Advisory information bound to an inspected approval request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalAdvisorySummaryV1 {
+    /// Format version.
+    pub schema_version: u32,
+    /// Pending approval identifier.
+    pub approval_id: String,
+    /// Inspection at inference time.
+    pub bound_inspection_digest: crate::InspectionDigestV1,
+    /// Taint set at inference time.
+    pub bound_taint_set_digest: String,
+    /// Digest of the local model.
+    pub model_sha256: Sha256Digest,
+    /// Additional escalation signal.
+    pub advisory_risk_signal: AdvisoryRiskSignal,
+    /// Original deterministic warnings.
+    pub deterministic_baseline_warnings: Vec<crate::InspectionWarning>,
+    /// Distinct concerns selected by the model.
+    pub advisory_concern_codes: Vec<AdvisoryConcernCode>,
+    /// Fixed warning displayed to the operator.
+    pub prompt_injection_warning_banner: String,
+}
+validated_map!(
+    ApprovalAdvisorySummaryV1,
+    validate,
+    schema_version,
+    approval_id,
+    bound_inspection_digest,
+    bound_taint_set_digest,
+    model_sha256 => |raw: String| Sha256Digest::parse_oags(&raw),
+    advisory_risk_signal,
+    deterministic_baseline_warnings,
+    advisory_concern_codes,
+    prompt_injection_warning_banner,
+);
+
+impl Serialize for ApprovalAdvisorySummaryV1 {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        self.validate().map_err(serde::ser::Error::custom)?;
+        let mut record = s.serialize_struct("ApprovalAdvisorySummaryV1", 9)?;
+        record.serialize_field("schema_version", &self.schema_version)?;
+        record.serialize_field("approval_id", &self.approval_id)?;
+        record.serialize_field("bound_inspection_digest", &self.bound_inspection_digest)?;
+        record.serialize_field("bound_taint_set_digest", &self.bound_taint_set_digest)?;
+        record.serialize_field("model_sha256", &self.model_sha256.to_oags_string())?;
+        record.serialize_field("advisory_risk_signal", &self.advisory_risk_signal)?;
+        record.serialize_field(
+            "deterministic_baseline_warnings",
+            &self.deterministic_baseline_warnings,
+        )?;
+        record.serialize_field("advisory_concern_codes", &self.advisory_concern_codes)?;
+        record.serialize_field(
+            "prompt_injection_warning_banner",
+            &self.prompt_injection_warning_banner,
+        )?;
+        record.end()
+    }
+}
+
+impl ApprovalAdvisorySummaryV1 {
+    /// Build a checked summary with the required version and warning.
+    pub fn new(
+        approval_id: String,
+        bound_inspection_digest: crate::InspectionDigestV1,
+        bound_taint_set_digest: String,
+        model_sha256: Sha256Digest,
+        advisory_risk_signal: AdvisoryRiskSignal,
+        deterministic_baseline_warnings: Vec<crate::InspectionWarning>,
+        advisory_concern_codes: Vec<AdvisoryConcernCode>,
+    ) -> Result<Self, Error> {
+        let summary = Self {
+            schema_version: 1,
+            approval_id,
+            bound_inspection_digest,
+            bound_taint_set_digest,
+            model_sha256,
+            advisory_risk_signal,
+            deterministic_baseline_warnings,
+            advisory_concern_codes,
+            prompt_injection_warning_banner: ADVISORY_SUMMARY_BANNER.into(),
+        };
+        summary.validate()?;
+        Ok(summary)
+    }
+
+    /// Check the mandatory warning, signal and concern list together.
+    pub fn validate(&self) -> Result<(), Error> {
+        let codes = &self.advisory_concern_codes;
+        if self.schema_version != 1
+            || !identifier(&self.approval_id, 128)
+            || Sha256Digest::parse_oags(&self.bound_taint_set_digest).is_err()
+            || self.prompt_injection_warning_banner != ADVISORY_SUMMARY_BANNER
+            || (self.advisory_risk_signal == AdvisoryRiskSignal::Escalate) == codes.is_empty()
+            || codes.len() > MAX_ADVISORY_CONCERNS
+        {
+            return Err(Error::Invalid);
+        }
+        if codes
+            .iter()
+            .enumerate()
+            .any(|(i, c)| codes[..i].contains(c))
+        {
+            return Err(Error::Duplicate);
+        }
+        Ok(())
+    }
+}
+
+impl RevocationDirectiveV1 {
+    /// Hash the complete signing message with the supplied SHA-256 function.
+    pub fn directive_digest(
+        &self,
+        hasher: &impl Fn(&[u8]) -> [u8; 32],
+    ) -> Result<Sha256Digest, Error> {
+        Ok(Sha256Digest::from_bytes(hasher(&self.signing_payload()?)))
+    }
+
+    /// Validate all fields and verify the raw message with a strict Ed25519 provider.
+    pub fn verify_signature<E>(
+        &self,
+        public_key: &[u8; 32],
+        verifier: &impl Fn(&[u8; 32], &[u8], &[u8; 64]) -> Result<(), E>,
+    ) -> Result<(), Error> {
+        self.validate_structure()?;
+        let mut signature = [0; 64];
+        for (byte, pair) in signature
+            .iter_mut()
+            .zip(self.signature_hex.as_bytes().as_chunks::<2>().0)
+        {
+            let hex = core::str::from_utf8(pair).map_err(|_| Error::Invalid)?;
+            *byte = u8::from_str_radix(hex, 16).map_err(|_| Error::Invalid)?;
+        }
+        verifier(public_key, &self.signing_payload()?, &signature).map_err(|_| Error::Invalid)
     }
 }
