@@ -1,6 +1,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
+#![warn(missing_debug_implementations)]
 #![doc = "NeuronEdge OS types core."]
 extern crate alloc;
 /// id.
@@ -30,6 +31,9 @@ pub use capability::*;
 /// Defense events and operator state types.
 pub mod defense;
 pub use defense::*;
+/// Deterministic pre-approval inspection.
+pub mod inspection;
+pub use inspection::*;
 /// Validation failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {

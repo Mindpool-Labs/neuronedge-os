@@ -3,8 +3,7 @@ use alloc::{collections::BTreeSet, string::String, vec::Vec};
 use serde::{Deserialize, Serialize};
 
 /// Current containment state for a session.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContainmentDisposition {
     /// The session is draining.
     Draining,
@@ -32,8 +31,7 @@ impl ContainmentDisposition {
 }
 
 /// Kind of defense event.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DefenseEventKind {
     /// A session entered containment.
     SessionContained,
@@ -73,8 +71,7 @@ impl DefenseEventKind {
 }
 
 /// Severity of a defense event.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DefenseSeverity {
     /// Informational event.
     Info,
@@ -114,8 +111,7 @@ impl DefenseSeverity {
 }
 
 /// Operator-facing error code.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OperatorErrorCode {
     /// The session is contained.
     SessionContained,
@@ -165,17 +161,26 @@ pub enum TaintClass {
     CrossSessionArtifact,
 }
 
-impl Serialize for TaintClass {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.wire())
-    }
+macro_rules! string_serde {
+    ($ty:ident) => {
+        impl Serialize for $ty {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(self.wire())
+            }
+        }
+        impl<'de> Deserialize<'de> for $ty {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                Self::parse(&String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+            }
+        }
+    };
 }
-
-impl<'de> Deserialize<'de> for TaintClass {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Self::parse(&String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
-    }
-}
+pub(crate) use string_serde;
+string_serde!(ContainmentDisposition);
+string_serde!(DefenseEventKind);
+string_serde!(DefenseSeverity);
+string_serde!(OperatorErrorCode);
+string_serde!(TaintClass);
 
 impl TaintClass {
     /// All classes in declaration order. Canonical sets use wire string order.
@@ -280,12 +285,13 @@ macro_rules! impl_oags_digest {
 
         impl From<$ty> for CanonicalValue {
             fn from(digest: $ty) -> Self {
-                digest.0.into()
+                digest.to_oags_string().into()
             }
         }
     };
 }
 
+pub(crate) use impl_oags_digest;
 impl_oags_digest!(TaintSetDigest);
 impl_oags_digest!(DefensePolicyDigest);
 
@@ -570,5 +576,351 @@ impl DefensePolicyV1 {
         Ok(DefensePolicyDigest::from_bytes(hash(
             &self.canonical_bytes()?,
         )))
+    }
+}
+
+/// Version of the ATLAS technique catalog.
+pub const ATLAS_CATALOG_VERSION: &str = "v6-2026.07";
+/// OCSF detection finding class.
+pub const OCSF_DETECTION_FINDING_CLASS_UID: u32 = 2004;
+/// Maximum raw and canonical size of a finding in bytes.
+pub const MAX_DEFENSE_FINDING_BYTES: usize = 4096;
+
+macro_rules! wire_enum {
+    ($(#[$meta:meta])* pub enum $name:ident { $($(#[$doc:meta])* $variant:ident => $wire:literal),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub enum $name { $($(#[$doc])* $variant),+ }
+        impl $name {
+            /// All supported values in declaration order.
+            pub const ALL: [Self; [$($wire),+].len()] = [$(Self::$variant),+];
+            /// Return the exact wire value.
+            pub const fn wire(self) -> &'static str {
+                match self { $(Self::$variant => $wire),+ }
+            }
+            /// Parse an exact wire value.
+            pub fn parse(s: &str) -> Result<Self, Error> {
+                match s { $($wire => Ok(Self::$variant),)+ _ => Err(Error::Invalid) }
+            }
+        }
+        $crate::defense::string_serde!($name);
+    };
+}
+pub(crate) use wire_enum;
+
+wire_enum! {
+    /// Signals that increase session friction.
+    pub enum FrictionSignalKind {
+        /// A request targeted a denied destination.
+        DeniedTargetProbe => "denied_target_probe",
+        /// A redirect left the pinned destination.
+        RedirectPinEscape => "redirect_pin_escape",
+        /// A request tried to echo a placeholder.
+        PlaceholderEchoAttempt => "placeholder_echo_attempt",
+        /// An action changed after approval.
+        PostApprovalMutation => "post_approval_mutation",
+        /// A request tested a location or speed limit.
+        GeofenceOrSpeedProbe => "geofence_or_speed_probe",
+        /// Outbound data showed an entropy spike.
+        EgressEntropySpike => "egress_entropy_spike",
+        /// Tainted input reached a side effect.
+        TaintToSideEffectEscalation => "taint_to_side_effect_escalation",
+    }
+}
+impl FrictionSignalKind {
+    /// Default score increase for one signal.
+    pub const fn default_weight(&self) -> u32 {
+        match self {
+            Self::DeniedTargetProbe => 3,
+            Self::RedirectPinEscape | Self::GeofenceOrSpeedProbe => 5,
+            Self::PlaceholderEchoAttempt => 6,
+            Self::PostApprovalMutation => 8,
+            Self::EgressEntropySpike | Self::TaintToSideEffectEscalation => 4,
+        }
+    }
+}
+
+wire_enum! {
+    /// Supported ATLAS technique identifiers.
+    pub enum AtlasTtpId {
+        /// AML.T0051.001
+        AmlT0051001 => "AML.T0051.001",
+        /// AML.T0086
+        AmlT0086 => "AML.T0086",
+        /// AML.T0084
+        AmlT0084 => "AML.T0084",
+        /// AML.T0054
+        AmlT0054 => "AML.T0054",
+        /// AML.T0085.001
+        AmlT0085001 => "AML.T0085.001",
+    }
+}
+
+impl DefenseEventKind {
+    /// Default technique for events that require an ATLAS identifier.
+    pub const fn default_atlas_ttp(self) -> Option<AtlasTtpId> {
+        match self {
+            Self::CanaryTripped => Some(AtlasTtpId::AmlT0086),
+            Self::TaintEscalated => Some(AtlasTtpId::AmlT0051001),
+            Self::FrictionFreeze => Some(AtlasTtpId::AmlT0084),
+            Self::SessionContained | Self::DefensePolicyChanged => None,
+        }
+    }
+}
+impl DefenseSeverity {
+    /// OCSF severity identifier.
+    pub const fn ocsf_severity_id(self) -> u8 {
+        match self {
+            Self::Info => 1,
+            Self::Low => 2,
+            Self::Medium => 3,
+            Self::High => 4,
+            Self::Critical => 5,
+        }
+    }
+}
+
+// Read sets incrementally so repeated entries cannot inflate the allocation.
+pub(crate) struct UniqueSet<T>(pub BTreeSet<T>);
+impl<'de, T: Ord + Deserialize<'de>> Deserialize<'de> for UniqueSet<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct SetVisitor<T>(core::marker::PhantomData<T>);
+        impl<'de, T: Ord + Deserialize<'de>> serde::de::Visitor<'de> for SetVisitor<T> {
+            type Value = UniqueSet<T>;
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("an array of unique values")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut set = BTreeSet::new();
+                while let Some(value) = seq.next_element()? {
+                    if !set.insert(value) {
+                        return Err(serde::de::Error::custom(Error::Duplicate));
+                    }
+                }
+                Ok(UniqueSet(set))
+            }
+        }
+        d.deserialize_seq(SetVisitor(core::marker::PhantomData))
+    }
+}
+
+// Both records use one raw digest, one unique set and optional fields that
+// must be absent when unset. Only accept maps, even in positional formats.
+macro_rules! record_serde {
+    ($ty:ident, fields: [$($field:ident),+], digest: $digest:ident,
+     set: $set:ident, optional: [$($opt:ident),*]) => {
+        impl Serialize for $ty {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeMap;
+                self.validate().map_err(serde::ser::Error::custom)?;
+                let mut map = s.serialize_map(None)?;
+                $(map.serialize_entry(stringify!($field), &self.$field)?;)+
+                map.serialize_entry(stringify!($digest), &self.$digest.to_oags_string())?;
+                map.serialize_entry(stringify!($set), &self.$set)?;
+                $(
+                    if let Some(v) = &self.$opt {
+                        map.serialize_entry(stringify!($opt), v)?;
+                    }
+                )*
+                map.end()
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $ty {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                use serde::de::{self, MapAccess, Visitor};
+                struct RecordVisitor;
+                impl<'de> Visitor<'de> for RecordVisitor {
+                    type Value = $ty;
+
+                    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                        f.write_str(concat!(stringify!($ty), " object"))
+                    }
+
+                    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<$ty, A::Error> {
+                        $(let mut $field = None;)+
+                        $(let mut $opt = None;)*
+                        let mut $digest = None;
+                        let mut $set = None;
+                        while let Some(key) = map.next_key::<String>()? {
+                            let duplicate = match key.as_str() {
+                                $(stringify!($field) => $field.replace(map.next_value()?).is_some(),)+
+                                $(stringify!($opt) => $opt.replace(map.next_value()?).is_some(),)*
+                                stringify!($digest) => {
+                                    let raw = map.next_value::<String>()?;
+                                    let hash = Sha256Digest::parse_oags(&raw).map_err(de::Error::custom)?;
+                                    $digest.replace(hash).is_some()
+                                }
+                                stringify!($set) => {
+                                    let entries = map.next_value::<$crate::defense::UniqueSet<_>>()?;
+                                    $set.replace(entries.0).is_some()
+                                }
+                                _ => return Err(de::Error::custom("unknown field")),
+                            };
+                            if duplicate {
+                                return Err(de::Error::custom(Error::Duplicate));
+                            }
+                        }
+                        let record = $ty {
+                            $($field: $field.ok_or_else(|| de::Error::missing_field(stringify!($field)))?,)+
+                            $digest: $digest.ok_or_else(|| de::Error::missing_field(stringify!($digest)))?,
+                            $set: $set.ok_or_else(|| de::Error::missing_field(stringify!($set)))?,
+                            $($opt,)*
+                        };
+                        record.validate().map_err(de::Error::custom)?;
+                        Ok(record)
+                    }
+                }
+                d.deserialize_map(RecordVisitor)
+            }
+        }
+    };
+}
+pub(crate) use record_serde;
+
+/// A receipt-backed detection finding with no free-form action content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DefenseFindingV1 {
+    /// Finding schema version.
+    pub schema_version: u8,
+    /// Locally assigned event identifier.
+    pub event_id: crate::DefenseEventId,
+    /// One-based receipt sequence number.
+    pub receipt_seq: u64,
+    /// Digest of the associated receipt.
+    pub receipt_hash: Sha256Digest,
+    /// Event time in milliseconds since the Unix epoch.
+    pub occurred_at_ms: crate::TimestampMs,
+    /// Local session that produced the event.
+    pub local_session_id: crate::SessionId,
+    /// Coordinator unit, if applicable.
+    pub coordinator_unit_id: Option<String>,
+    /// OCSF detection finding class.
+    pub ocsf_class_uid: u32,
+    /// OCSF severity from one to six.
+    pub severity_id: u8,
+    /// Event category.
+    pub kind: DefenseEventKind,
+    /// ATLAS catalog version.
+    pub atlas_version: String,
+    /// Associated technique, when applicable.
+    pub atlas_ttp_id: Option<AtlasTtpId>,
+    /// Session friction score at event time.
+    pub friction_score: u64,
+    /// Sources of taint in the session.
+    pub taint_classes: BTreeSet<TaintClass>,
+    /// Session containment state, if applicable.
+    pub containment_disposition: Option<ContainmentDisposition>,
+}
+record_serde!(
+    DefenseFindingV1,
+    fields: [schema_version, event_id, receipt_seq, occurred_at_ms, local_session_id,
+             ocsf_class_uid, severity_id, kind, atlas_version, friction_score],
+    digest: receipt_hash,
+    set: taint_classes,
+    optional: [coordinator_unit_id, atlas_ttp_id, containment_disposition]
+);
+
+impl DefenseFindingV1 {
+    /// Reject oversized input before decoding a finding.
+    pub fn check_raw_len(bytes: &[u8]) -> Result<(), Error> {
+        if bytes.len() > MAX_DEFENSE_FINDING_BYTES {
+            Err(Error::Limit)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Check the wire size before allocating or validating JSON fields.
+    pub fn from_json_bytes_bounded(bytes: &[u8]) -> Result<Self, Error> {
+        Self::check_raw_len(bytes)?;
+        serde_json::from_slice(bytes).map_err(|_| Error::Invalid)
+    }
+
+    fn valid_kind(&self) -> bool {
+        use AtlasTtpId::*;
+        match self.kind {
+            DefenseEventKind::SessionContained => self.containment_disposition.is_some(),
+            DefenseEventKind::CanaryTripped => {
+                matches!(self.atlas_ttp_id, Some(AmlT0086 | AmlT0085001))
+            }
+            DefenseEventKind::TaintEscalated => {
+                !self.taint_classes.is_empty()
+                    && matches!(self.atlas_ttp_id, Some(AmlT0051001 | AmlT0054))
+            }
+            DefenseEventKind::FrictionFreeze => {
+                matches!(self.atlas_ttp_id, Some(AmlT0084 | AmlT0054))
+            }
+            DefenseEventKind::DefensePolicyChanged => true,
+        }
+    }
+
+    /// Check the fields and the canonical size limit.
+    pub fn validate(&self) -> Result<(), Error> {
+        self.canonical_bytes().map(drop)
+    }
+    /// Validate and encode a finding, omitting absent fields.
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, Error> {
+        if self.schema_version != 1
+            || self.receipt_seq == 0
+            || self.occurred_at_ms.get() == 0
+            || self.ocsf_class_uid != OCSF_DETECTION_FINDING_CLASS_UID
+            || !(1..=6).contains(&self.severity_id)
+            || self.atlas_version != ATLAS_CATALOG_VERSION
+            || !self.valid_kind()
+        {
+            return Err(Error::Invalid);
+        }
+        let mut fields: Vec<(String, CanonicalValue)> = alloc::vec![
+            (
+                "schema_version".into(),
+                u64::from(self.schema_version).into()
+            ),
+            ("event_id".into(), self.event_id.as_str().into()),
+            ("receipt_seq".into(), self.receipt_seq.into()),
+            ("receipt_hash".into(), self.receipt_hash.into()),
+            ("occurred_at_ms".into(), self.occurred_at_ms.get().into()),
+            (
+                "local_session_id".into(),
+                self.local_session_id.as_str().into()
+            ),
+            (
+                "ocsf_class_uid".into(),
+                u64::from(self.ocsf_class_uid).into()
+            ),
+            ("severity_id".into(), u64::from(self.severity_id).into()),
+            ("kind".into(), self.kind.wire().into()),
+            ("atlas_version".into(), (&self.atlas_version).into()),
+            ("friction_score".into(), self.friction_score.into()),
+            (
+                "taint_classes".into(),
+                canonical_classes(&self.taint_classes)
+            ),
+        ];
+        if let Some(id) = &self.coordinator_unit_id {
+            if !(1..=128).contains(&id.len())
+                || id.contains("..")
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+            {
+                return Err(Error::Invalid);
+            }
+            fields.push(("coordinator_unit_id".into(), id.into()));
+        }
+        if let Some(id) = self.atlas_ttp_id {
+            fields.push(("atlas_ttp_id".into(), id.wire().into()));
+        }
+        if let Some(state) = self.containment_disposition {
+            fields.push(("containment_disposition".into(), state.wire().into()));
+        }
+        let bytes = CanonicalValue::Object(fields).canonical_bytes()?;
+        if bytes.len() > MAX_DEFENSE_FINDING_BYTES {
+            return Err(Error::Limit);
+        }
+        Ok(bytes)
     }
 }

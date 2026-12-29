@@ -39,6 +39,7 @@ identifier!(TaskId, |s: &str| typed(s, &["task"]));
 identifier!(OperationId, |s: &str| typed(s, &["op"]));
 identifier!(ActionId, |s: &str| typed(s, &["act"]));
 identifier!(SessionId, |s: &str| typed(s, &["sess"]));
+identifier!(DefenseEventId, |s: &str| typed(s, &["dfe"]));
 identifier!(GrantId, |s: &str| typed(s, &["grant", "grt"]));
 identifier!(PolicyId, |s: &str| typed(s, &["pol"]));
 identifier!(ApprovalId, |s: &str| typed(s, &["apr"]));
