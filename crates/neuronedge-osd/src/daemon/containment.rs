@@ -5,6 +5,60 @@ use neuronedge_os_types::{
 };
 use task_runtime_core::motion::StopReason;
 
+// The receipt ledger is append-only. Index only terminal events and read
+// new rows by the sequence primary key on subsequent confirmation attempts.
+#[derive(Default)]
+pub(super) struct EventIndex {
+    through: i64,
+    terminal: BTreeMap<(String, String), u64>,
+}
+impl EventIndex {
+    fn lookup(
+        &mut self,
+        path: &std::path::Path,
+        s: &SessionId,
+        kind: DefenseEventKind,
+    ) -> Result<Option<u64>, DaemonError> {
+        let key = (s.as_str().to_owned(), kind.wire().to_owned());
+        if let Some(seq) = self.terminal.get(&key) {
+            return Ok(Some(*seq));
+        }
+        let db =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|_| Denied)?;
+        let mut q = db
+            .prepare("SELECT seq, entry FROM neuronedge_os_receipts WHERE seq > ? ORDER BY seq")
+            .map_err(|_| Denied)?;
+        let mut rows = q.query([self.through]).map_err(|_| Denied)?;
+        while let Some(row) = rows.next().map_err(|_| Denied)? {
+            let seq = row.get::<_, i64>(0).map_err(|_| Denied)?;
+            let bytes: Vec<u8> = row.get(1).map_err(|_| Denied)?;
+            let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| Denied)?;
+            if let (Some(id), Some(event)) = (
+                v["subject"]["session"]["session_id"].as_str(),
+                v["kind"]["defense_event"]["kind"].as_str(),
+            ) {
+                if event == DefenseEventKind::SessionContained.wire()
+                    || event == DefenseEventKind::SinkholeClosed.wire()
+                {
+                    self.terminal.insert(
+                        (id.to_owned(), event.to_owned()),
+                        u64::try_from(seq).map_err(|_| Denied)?,
+                    );
+                }
+            }
+            self.through = seq;
+        }
+        Ok(self.terminal.get(&key).copied())
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum RecoveryError {
+    Local(DaemonError),
+    Pending(Vec<task_runtime_store::SessionTombstoneRecord>),
+}
+
 fn status(name: &str, configured: bool, success: bool) -> SubsystemContainmentStatus {
     SubsystemContainmentStatus {
         subsystem: name.into(),
@@ -115,6 +169,14 @@ impl NeuronEdgeOsDaemon {
         reason: &str,
         actor: &str,
     ) -> bool {
+        match self
+            .existing_event(s, DefenseEventKind::SessionContained)
+            .await
+        {
+            Ok(true) => return true,
+            Err(_) => return false,
+            Ok(false) => {}
+        }
         let digest = |bytes: &[u8]| {
             Sha256Digest::from_bytes(neuronedge_os_crypto_fips::FipsHasher.sha256(bytes))
         };
@@ -141,7 +203,28 @@ impl NeuronEdgeOsDaemon {
             _ => false,
         }
     }
-    pub(crate) async fn recover_sessions(&self) -> Result<(), DaemonError> {
+    pub(crate) async fn recover_sessions(&self) -> Result<(), RecoveryError> {
+        let rows = self
+            .recover_local_sessions()
+            .await
+            .map_err(RecoveryError::Local)?;
+        let mut pending = Vec::new();
+        for row in rows {
+            if self.complete_tombstone(&row).await.is_err() {
+                pending.push(row);
+            }
+        }
+        if pending.is_empty() {
+            Ok(())
+        } else {
+            Err(RecoveryError::Pending(pending))
+        }
+    }
+
+    // Fence and drain every session before attempting any external confirmation.
+    async fn recover_local_sessions(
+        &self,
+    ) -> Result<Vec<task_runtime_store::SessionTombstoneRecord>, DaemonError> {
         let rows = self
             .runtime
             .quarantine_unresolved_prior_boot_sessions(self.runtime.boot_session_epoch())
@@ -149,24 +232,75 @@ impl NeuronEdgeOsDaemon {
         for r in &rows {
             self.stop(&r.tenant_id, &r.task_id, &r.session_id)?;
         }
-        for r in rows {
+        for r in &rows {
             if r.disposition == ContainmentDisposition::Draining {
                 let results = self
                     .drain_pair(&r.tenant_id, &r.session_id, &alias(&r.task_id)?)
                     .await;
-                if results.iter().any(|r| !r.success)
-                    || !self
-                        .confirm_defense(&r.task_id, &r.session_id, &r.reason, &r.contained_by)
-                        .await
-                {
+                if results.iter().any(|r| !r.success) {
                     return Err(Denied);
                 }
                 self.runtime
-                    .mark_session_tombstone_contained(&r.tenant_id, &r.session_id)
+                    .drain_task_revocations(&Id::parse(r.task_id.as_str()).map_err(|_| Denied)?)
                     .await?;
             }
         }
+        Ok(rows)
+    }
+    pub(super) async fn complete_tombstone(
+        &self,
+        r: &task_runtime_store::SessionTombstoneRecord,
+    ) -> Result<(), DaemonError> {
+        if let Some(row) = self.runtime.get_session_sinkhole(&r.session_id).await? {
+            self.close_capture(row).await?;
+        }
+        if r.disposition == ContainmentDisposition::Contained {
+            return Ok(());
+        }
+        if !self
+            .confirm_defense(&r.task_id, &r.session_id, &r.reason, &r.contained_by)
+            .await
+        {
+            return Err(Denied);
+        }
+        self.runtime
+            .mark_session_tombstone_contained(&r.tenant_id, &r.session_id)
+            .await?;
         Ok(())
+    }
+    pub(super) fn retry_tombstone(&self, r: task_runtime_store::SessionTombstoneRecord) {
+        let observer = Arc::downgrade(&self.observer);
+        self.observer.executor.spawn(async move {
+            let mut delay = 1;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                delay = (delay * 2).min(30);
+                let Some(d) = observer.upgrade().and_then(|o| o.daemon()) else {
+                    break;
+                };
+                let _guard = d.sinkholes.finish(&r.session_id).lock().await;
+                if d.complete_tombstone(&r).await.is_ok() {
+                    break;
+                }
+            }
+        });
+    }
+    pub(super) async fn existing_event(
+        &self,
+        s: &SessionId,
+        kind: DefenseEventKind,
+    ) -> Result<bool, DaemonError> {
+        let seq =
+            self.sinkholes
+                .events
+                .lock()
+                .map_err(|_| Denied)?
+                .lookup(&self.store_path, s, kind)?;
+        if let Some(seq) = seq {
+            self.runtime.confirm_existing_defense_event(seq).await?;
+            return Ok(true);
+        }
+        Ok(false)
     }
     pub(super) async fn contain(
         &self,
@@ -203,6 +337,12 @@ impl NeuronEdgeOsDaemon {
         let derived = self
             .host
             .with_motion_owner(task.as_str(), t.as_str(), || self.stop(t, task, s))?;
+        // stop publishes the revocation first. A racing engagement either saw
+        // it or already installed its phase under the router lock.
+        if let Some(outcome) = self.contain_observation(t, task, s, &reason, p.uid).await {
+            return outcome;
+        }
+        let _guard = self.sinkholes.finish(s).lock().await;
         let fence = self.broker.containment_fence();
         let actor = format!("uid:{}", p.uid);
         let durable = async {

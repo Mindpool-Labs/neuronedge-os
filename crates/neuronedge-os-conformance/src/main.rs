@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-use neuronedge_osd::{NeuronEdgeOsDaemon, NeuronEdgeOsDaemonConfig, UnixSocketServer};
+use neuronedge_osd::{NeuronEdgeOsDaemon, NeuronEdgeOsDaemonConfig, SocketPlane, UnixSocketServer};
 use std::{
     io::{self, Read, Write},
     path::Path,
@@ -34,16 +34,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .enable_all()
             .build()?;
         executor.block_on(async {
-            let server = UnixSocketServer::bind(&std::env::current_dir()?.join("ipc"), false)?;
+            let root = std::env::current_dir()?;
+            let operator = UnixSocketServer::bind(&root.join("ipc"), false)?;
+            let agent =
+                UnixSocketServer::bind_plane(&root.join("agent"), SocketPlane::Agent, false)?;
             let mut stdout = io::stdout().lock();
             stdout.write_all(b"ready\n")?;
             stdout.flush()?;
-            server
-                .serve(daemon, async {
-                    // The parent closes the pipe after its last response, even on failure.
-                    let _ = tokio::task::spawn_blocking(|| io::stdin().read(&mut [0])).await;
+            let (stop, mut rx) = tokio::sync::watch::channel(false);
+            let mut other = rx.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = io::stdin().read(&mut [0]);
+                stop.send_replace(true);
+            });
+            tokio::try_join!(
+                operator.serve(daemon.clone(), async {
+                    let _ = rx.changed().await;
+                }),
+                agent.serve(daemon, async {
+                    let _ = other.changed().await;
                 })
-                .await
+            )?;
+            Ok::<_, io::Error>(())
         })?;
         return Ok(());
     }

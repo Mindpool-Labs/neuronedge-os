@@ -572,6 +572,8 @@ fn status_payload() -> StatusPayload {
         ledger_id: id("ldg"),
         database_epoch: id("ep"),
         latest_checkpoint_seq: Some(17),
+        receipt_writer_key_id: "writer".into(),
+        receipt_writer_public_key_hex: "ab".repeat(32),
         checkpoint_key_id: "external".into(),
         untrusted_tool_launch_disabled: true,
     }

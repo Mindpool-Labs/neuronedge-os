@@ -34,6 +34,18 @@ fn main() -> Result<(), DaemonError> {
     #[cfg(target_os = "linux")]
     process::set_dumpable_behavior(process::DumpableBehavior::NotDumpable)
         .map_err(std::io::Error::from)?;
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--template-launcher")) {
+        use neuronedge_os_crypto_traits::Hasher;
+        let path = PathBuf::from(std::env::args_os().nth(2).ok_or(DaemonError::Denied)?);
+        let pin = neuronedge_os_types::Sha256Digest::parse_oags(
+            &std::env::args().nth(3).ok_or(DaemonError::Denied)?,
+        )
+        .map_err(|_| DaemonError::Denied)?;
+        return Ok(neuronedge_os_sandbox::launcher::serve(&path, |bytes| {
+            neuronedge_os_crypto_fips::FipsHasher.sha256(bytes) == *pin.as_bytes()
+        })?);
+    }
     let args = Args::parse();
     let _wipe = Wipe;
     let daemon = Arc::new(NeuronEdgeOsDaemon::start(NeuronEdgeOsDaemonConfig::load(

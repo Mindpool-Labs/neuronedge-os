@@ -321,6 +321,11 @@ enum Command {
 
 #[derive(Subcommand)]
 enum DefenseCommand {
+    /// Manage a bounded observation.
+    Sinkhole {
+        #[command(subcommand)]
+        command: SinkholeCommand,
+    },
     /// Show tenant defense policy and optional task taint state.
     Status {
         #[command(flatten)]
@@ -337,6 +342,62 @@ enum DefenseCommand {
     },
 }
 
+#[derive(Subcommand)]
+enum SinkholeCommand {
+    /// Start bounded observation or contain immediately.
+    Engage {
+        #[command(flatten)]
+        daemon: Daemon,
+        #[command(flatten)]
+        target: ObservationTarget,
+        #[arg(long)]
+        ttl_ms: Option<u64>,
+        #[arg(long)]
+        max_requests: Option<u32>,
+        #[arg(long)]
+        max_capture_bytes: Option<u32>,
+        #[arg(long)]
+        no_fallback_hard_kill: bool,
+    },
+    /// Show active and closed observations.
+    Status {
+        #[command(flatten)]
+        daemon: Daemon,
+        #[arg(long)]
+        tenant_id: String,
+        #[arg(long)]
+        session_id: Option<String>,
+    },
+    /// Permanently contain the session.
+    Escalate {
+        #[command(flatten)]
+        daemon: Daemon,
+        #[command(flatten)]
+        target: ObservationTarget,
+    },
+    /// Verify a sealed capture and save it to a new file.
+    ExportCapture {
+        #[command(flatten)]
+        daemon: Daemon,
+        #[arg(long)]
+        tenant_id: String,
+        #[arg(long)]
+        session_id: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+#[derive(Args)]
+struct ObservationTarget {
+    #[arg(long)]
+    tenant_id: String,
+    #[arg(long)]
+    task_id: String,
+    #[arg(long)]
+    session_id: String,
+    #[arg(long,value_parser=non_blank)]
+    reason: String,
+}
 #[derive(Subcommand)]
 enum DefensePolicyCommand {
     /// Request a hardware challenge to relax a tenant policy.
@@ -572,6 +633,16 @@ impl Command {
                     | CapabilityCommand::Disable { daemon, .. },
             } => daemon.format.json,
             Self::Defense {
+                command:
+                    DefenseCommand::Sinkhole {
+                        command:
+                            SinkholeCommand::Engage { daemon, .. }
+                            | SinkholeCommand::Status { daemon, .. }
+                            | SinkholeCommand::Escalate { daemon, .. }
+                            | SinkholeCommand::ExportCapture { daemon, .. },
+                    },
+            }
+            | Self::Defense {
                 command: DefenseCommand::Status { daemon, .. },
             }
             | Self::Defense {

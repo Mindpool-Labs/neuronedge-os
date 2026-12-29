@@ -158,7 +158,8 @@ enum Work {
     Event(Box<Event>),
     Drain(oneshot::Sender<bool>),
 }
-pub(super) struct Observer {
+pub(crate) struct Observer {
+    pub(crate) executor: tokio::runtime::Handle,
     pub(super) pending: Arc<PendingTaint>,
     target: OnceLock<Target>,
     tx: mpsc::UnboundedSender<Work>,
@@ -175,6 +176,7 @@ impl Observer {
         let executor = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
+        let handle = executor.handle().clone();
         let (tx, mut rx) = mpsc::unbounded_channel();
         std::thread::Builder::new()
             .name("defense-events".into())
@@ -240,6 +242,7 @@ impl Observer {
                 })
             })?;
         Ok(Self {
+            executor: handle,
             tx,
             pending: Default::default(),
             target: OnceLock::new(),
@@ -259,7 +262,7 @@ impl Observer {
             })
             .map_err(|_| Denied)
     }
-    fn daemon(&self) -> Option<NeuronEdgeOsDaemon> {
+    pub(crate) fn daemon(&self) -> Option<NeuronEdgeOsDaemon> {
         let target = self.target.get()?;
         Some(NeuronEdgeOsDaemon {
             shared: target.state.upgrade()?,
@@ -280,6 +283,11 @@ impl Observer {
         let task = task
             .cloned()
             .or_else(|| daemon.sessions.try_lock().ok()?.dispatch_task(t, s));
+        if own {
+            if let Some(k) = &task {
+                daemon.sinkholes.stop_task(t, k);
+            }
+        }
         let event = Event {
             indexed: !own && self.pending.begin(task.as_ref()),
             daemon,
@@ -383,7 +391,12 @@ impl Event {
                     .authenticated_session(t, &task);
                 let session = real.as_ref().unwrap_or(s);
                 let derived = d.stop(t, &task, session)?;
-                d.drain_pair(t, session, &derived).await;
+                if d.finish_defense(t, &task, "placeholder_tripwire_triggered", "tripwire")
+                    .await
+                    .is_none()
+                {
+                    d.drain_pair(t, session, &derived).await;
+                }
                 return Err(Denied);
             }
             Err(e) => return Err(e.into()),
@@ -409,6 +422,12 @@ impl Event {
         }
         let derived = d.stop(t, &task, s)?;
         let reason = "placeholder_tripwire_triggered";
+        if let Some(outcome) = d.finish_defense(t, &task, reason, "tripwire").await {
+            outcome?;
+            return d
+                .record_event(&task, s, DefenseEventKind::CanaryTripped, hash)
+                .await;
+        }
         let persist = async {
             if authenticated.is_some() {
                 d.runtime
@@ -469,6 +488,17 @@ impl From<DefensePolicyState> for ResponsePayload {
     }
 }
 impl NeuronEdgeOsDaemon {
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn deliver_canary(
+        &self,
+        t: &TenantId,
+        k: &TaskId,
+        s: &SessionId,
+        hit: &TripwireMatch,
+    ) {
+        self.observer.on_own_live_match(t, Some(k), s, hit);
+    }
     /// Wait for all previously reported matches and report any persistence failure.
     pub async fn drain_tripwire_events(&self) -> Result<(), DaemonError> {
         let (tx, rx) = oneshot::channel();
@@ -485,7 +515,7 @@ impl NeuronEdgeOsDaemon {
             Err(Denied)
         }
     }
-    async fn record_event(
+    pub(super) async fn record_event(
         &self,
         task: &TaskId,
         s: &SessionId,
@@ -508,7 +538,13 @@ impl NeuronEdgeOsDaemon {
             )
             .await?;
         self.telemetry.offer(self, &entry);
-        if kind == DefenseEventKind::CanaryTripped && proof.is_none() {
+        if matches!(
+            kind,
+            DefenseEventKind::CanaryTripped
+                | DefenseEventKind::SinkholeEngaged
+                | DefenseEventKind::SinkholeClosed
+        ) && proof.is_none()
+        {
             return Err(Denied);
         }
         Ok(())

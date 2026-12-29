@@ -16,7 +16,8 @@ use neuronedge_os_sandbox::{
 };
 use neuronedge_os_types::{OperatorErrorCode, SessionId, TaskId, TenantId};
 mod containment;
-mod defense;
+pub(crate) mod defense;
+mod sinkhole;
 pub(crate) use defense::PendingTaint;
 use neuronedge_os_egress::PlaceholderTripwire;
 use neuronedge_os_types::{DefensePolicyV1, WorkspaceStorageId};
@@ -258,6 +259,13 @@ impl std::ops::Deref for NeuronEdgeOsDaemon {
 /// Authority state shared with deferred containment work.
 #[doc(hidden)]
 pub struct DaemonState {
+    sinkholes: sinkhole::SinkholeRouter,
+    #[cfg(target_os = "linux")]
+    launcher: Option<(
+        sandbox::launcher::Launcher,
+        std::path::PathBuf,
+        neuronedge_os_types::Sha256Digest,
+    )>,
     tripwire: Arc<PlaceholderTripwire>,
     observer: Arc<defense::Observer>,
     workspaces:
@@ -317,15 +325,41 @@ impl NeuronEdgeOsDaemon {
         };
         let fips = startup_self_test(policy).map_err(|_| DaemonError::SelfTest)?;
         #[cfg(target_os = "linux")]
-        let config = {
+        let (config, launcher) = {
             let mut config = config;
+            let launcher = config
+                .settings
+                .packs
+                .iter()
+                .find(|p| p.pack_id == "cap-defense-honeypot")
+                .map(|p| -> Result<_, DaemonError> {
+                    let pin = neuronedge_os_types::Sha256Digest::parse_oags(&p.binary_sha256)
+                        .map_err(|_| Denied)?;
+                    let daemon = std::path::PathBuf::from("/proc/self/exe");
+                    #[cfg(test)]
+                    let daemon = if crate::STANDALONE_FIXTURE {
+                        std::path::PathBuf::from(std::env::var_os("TEST_PACK_DIR").ok_or(Denied)?)
+                            .join("neuronedge-osd")
+                    } else {
+                        daemon
+                    };
+                    let l = sandbox::launcher::Launcher::start(
+                        &daemon,
+                        &p.artifact,
+                        &p.binary_sha256,
+                        &config.confinement_policy.allowed_supplementary_gids,
+                    )?;
+                    config.confinement_policy.allowed_fds.insert(l.fd());
+                    Ok((l, p.artifact.clone(), pin))
+                })
+                .transpose()?;
             if let Some(lane) = &mut config.lane_a {
                 let fd = Arc::make_mut(lane)
                     .prepare_launcher()
                     .map_err(|_| DaemonError::Confinement)?;
                 config.confinement_policy.allowed_fds.insert(fd);
             }
-            config
+            (config, launcher)
         };
         let confine = || {
             sandbox::apply_daemon_confinement(&config.confinement_policy)
@@ -352,6 +386,7 @@ impl NeuronEdgeOsDaemon {
             (router, None) => router,
         };
         s.state_dir = config::state_directory(&s.state_dir)?;
+        let sinkholes = sinkhole::SinkholeRouter::new(&s)?;
         let parent = config::protected_directory(s.checkpoint_path.parent().ok_or(Denied)?)?;
         if parent.starts_with(&s.state_dir) {
             return Err(Denied);
@@ -451,6 +486,9 @@ impl NeuronEdgeOsDaemon {
         }
         let observer = Arc::new(defense::Observer::new()?);
         host.pending = observer.pending.clone();
+        host.observer
+            .set(Arc::downgrade(&observer))
+            .map_err(|_| Denied)?;
         let pending = s.state_dir.join("restore-pending.json");
         let mut runtime_config = RuntimeConfig {
             pinned_sim_actuators: config.pinned_sim_actuators,
@@ -584,6 +622,9 @@ impl NeuronEdgeOsDaemon {
             lane_b: config.lane_b,
             inference_router,
             shared: Arc::new(DaemonState {
+                sinkholes,
+                #[cfg(target_os = "linux")]
+                launcher,
                 tripwire,
                 observer: observer.clone(),
                 workspaces: Default::default(),
@@ -635,7 +676,15 @@ impl NeuronEdgeOsDaemon {
                             .set_identity(identity);
                         daemon.verify_policies(&config.defense_policies).await?;
                         observer.bind(&daemon)?;
-                        daemon.recover_sessions().await?;
+                        match daemon.recover_sessions().await {
+                            Ok(()) => {}
+                            Err(containment::RecoveryError::Local(e)) => return Err(e),
+                            Err(containment::RecoveryError::Pending(rows)) => {
+                                for row in rows {
+                                    daemon.retry_tombstone(row);
+                                }
+                            }
+                        }
                         daemon.enforce_friction(None)?;
                         daemon.release_prior_workspaces(&path).await?;
                         daemon.runtime.recover().await?;
@@ -865,7 +914,11 @@ impl NeuronEdgeOsDaemon {
             WipeSession { tenant_id, .. } | RevokeLaneSession { tenant_id, .. } => {
                 (agent || admin) && scoped(tenant_id)
             }
-            ContainSession { tenant_id, .. } => admin && scoped(tenant_id),
+            EngageSinkhole { tenant_id, .. }
+            | EscalateSinkhole { tenant_id, .. }
+            | SinkholeStatus { tenant_id, .. }
+            | ExportSinkholeCapture { tenant_id, .. }
+            | ContainSession { tenant_id, .. } => !agent && admin && scoped(tenant_id),
             CapabilityChallenge { .. } | CapabilityDisable { .. } | CapabilityEnable { .. } => {
                 admin
             }
@@ -887,6 +940,15 @@ impl NeuronEdgeOsDaemon {
             return Err(Denied);
         }
         let boot = self.runtime.boot_session_epoch();
+        if agent {
+            if let Some(route) = self.sinkholes.route(p.uid, &req, boot)? {
+                let daemon = self.observer.daemon().ok_or(Denied)?;
+                // A disconnected caller cannot cancel an accepted reservation or leave a stale pipe reply.
+                return tokio::spawn(async move { daemon.intercept(route, req).await })
+                    .await
+                    .map_err(|_| Denied)?;
+            }
+        }
         // Pin the caller before validation. A successful clean close cannot
         // race a validated request that has not yet acquired its slot.
         let admission = match &req {
@@ -939,6 +1001,43 @@ impl NeuronEdgeOsDaemon {
         };
         let id = |s: &str| Id::parse(s).map_err(|_| Denied);
         match req {
+            EngageSinkhole {
+                tenant_id,
+                task_id,
+                session_id,
+                reason,
+                bounds,
+                fallback_hard_kill,
+            } => {
+                self.engage(
+                    &p,
+                    (tenant_id, task_id, session_id),
+                    reason,
+                    bounds.unwrap_or_default(),
+                    fallback_hard_kill != Some(false),
+                )
+                .await
+            }
+            SinkholeStatus {
+                tenant_id,
+                session_id,
+            } => self.sinkhole_status(tenant_id, session_id).await,
+            ExportSinkholeCapture {
+                tenant_id,
+                session_id,
+            } => self.export_capture(tenant_id, session_id).await,
+            EscalateSinkhole {
+                tenant_id,
+                task_id,
+                session_id,
+                reason,
+            } => {
+                if !self.sinkholes.matches(&tenant_id, &task_id, &session_id) {
+                    return Err(Denied);
+                }
+                self.contain(&p, tenant_id, task_id, session_id, reason)
+                    .await
+            }
             DefenseStatus { tenant_id, task_id } => self.defense_status(tenant_id, task_id),
             DefensePolicyTighten { tenant_id, policy } => {
                 let applied = self
@@ -1388,6 +1487,8 @@ impl NeuronEdgeOsDaemon {
                 let (ledger_id, database_epoch) = self.runtime.hardware_identity()?;
                 let r = self.verified_report()?;
                 Ok(ResponsePayload::Status(StatusPayload {
+                    receipt_writer_key_id: self.writer.0.clone(),
+                    receipt_writer_public_key_hex: hex::encode(self.writer.1),
                     lane_a_available: self.lane_a.as_ref().is_some_and(|l| l.available()),
                     lane_b_available: self
                         .lane_b
@@ -1576,6 +1677,9 @@ impl NeuronEdgeOsDaemon {
         drain: impl std::future::Future<Output = Result<(), DaemonError>>,
     ) -> Result<ResponsePayload, DaemonError> {
         let summary = self.host.disable_as(id, uid);
+        if id == "cap-defense-honeypot" {
+            self.wait_disabled().await;
+        }
         // The host clears enablement before auditing. Never short-circuit the drain.
         if matches!(id, "cap-browser" | "cap_browser") {
             drain.await?;

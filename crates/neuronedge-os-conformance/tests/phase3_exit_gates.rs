@@ -3,6 +3,8 @@
 #![deny(missing_docs)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/agent.rs"]
+mod agent;
 use neuronedge_os_crypto_fips::{FipsEd25519Signer, FipsHasher};
 use neuronedge_os_crypto_traits::{Ed25519Signer, Hasher};
 use neuronedge_os_infer::{writer::tiny_llama, GgmlType, LlamaModel, SealedWeights};
@@ -48,7 +50,7 @@ fn config(root: &Path, worker: &Path, key: &FipsEd25519Signer) {
     "wasm_lane":{"worker":worker,"worker_sha256":sha256(&fs::read(worker).unwrap()).to_oags_string(),"compiler_roots":{"compiler":hex::encode(key.public_key())},
     "wasm_module_root":root,"allow_dev_confinement":true,"max_concurrent_executions":1,"max_host_calls":4,"max_host_call_bytes":128,
     "limits":{"fuel":1_000_000_000_000u64,"memory_bytes":65536,"output_bytes":4096,"wall_ms":15000}},
-    "state_dir":root.join("state"),"checkpoint_path":root.join("anchor"),"sources_dir":root,
+    "operator_gid":agent::operator_gid(),"state_dir":root.join("state"),"checkpoint_path":root.join("anchor"),"sources_dir":root,
     "writer_seed":root.join("writer"),"checkpoint_seed":root.join("checkpoint"),
     "writer_key_id":"writer","checkpoint_key_id":"checkpoint",
     "expected_uid":uid(),"expected_gid":rustix::process::getegid().as_raw(),"read_write_paths":[root],
@@ -132,13 +134,13 @@ impl Drop for Daemon {
         assert!(status.success());
     }
 }
-fn start(dir: &Path, worker: PathBuf, key: &FipsEd25519Signer) -> Daemon {
+fn start(dir: &Path, worker: PathBuf, key: &FipsEd25519Signer, role: &str) -> Daemon {
     use std::{io::BufRead, process::Stdio};
     config(dir, &worker, key);
     private(
         &dir.join("role-map.toml"),
         format!(
-            "[[entries]]\nuid={}\nroles=[\"runtime_administrator\"]\nperson_subject=\"local:operator-4\"\norg_ids=[\"{}\"]\n",
+            "[[entries]]\nuid={}\nroles=[\"{role}\"]\nperson_subject=\"local:operator-4\"\norg_ids=[\"{}\"]\n",
             uid(),
             tenant(1).as_str()
         )
@@ -158,7 +160,13 @@ fn start(dir: &Path, worker: PathBuf, key: &FipsEd25519Signer) -> Daemon {
     assert_eq!(line, "ready\n");
     Daemon(child)
 }
-fn compile(dir: &Path, key: &FipsEd25519Signer, wat: &str, fuel: u64) -> DaemonRequest {
+fn compile(
+    session_id: &SessionId,
+    dir: &Path,
+    key: &FipsEd25519Signer,
+    wat: &str,
+    fuel: u64,
+) -> DaemonRequest {
     let src = dir.join("module.wat");
     let path = dir.join("module.cwasm");
     fs::write(&src, wat).unwrap();
@@ -190,7 +198,7 @@ fn compile(dir: &Path, key: &FipsEd25519Signer, wat: &str, fuel: u64) -> DaemonR
     manifest.ed25519_sig_hex = hex::encode(key.sign(&manifest.signing_bytes().unwrap()).unwrap());
     DaemonRequest::RunWasmTool {
         tenant_id: tenant(1),
-        session_id: session(),
+        session_id: session_id.clone(),
         manifest: json!(manifest),
         cwasm_path: path.to_str().unwrap().into(),
         input_b64: "aGk=".into(),
@@ -263,34 +271,37 @@ async fn gate1_signed_worker_and_tenant_revocation() {
     let tmp = tempfile::tempdir().unwrap();
     let canonical = tmp.path().canonicalize().unwrap();
     let dir = canonical.as_path();
-    let socket = dir.join("ipc");
+    let socket = dir.join("agent");
     let (key, _) = FipsEd25519Signer::generate("compiler").unwrap();
-    let _daemon = start(dir, worker, &key);
-    let good = compile(
-        dir,
-        &key,
-        r#"(module (import "neuronedge_os_host" "write_output" (func $out (param i32 i32)(result i32))) (memory (export "memory") 1)(data (i32.const 0) "hi")(func (export "run")(drop(call $out(i32.const 0)(i32.const 2)))))"#,
-        100000,
-    );
+    let _daemon = start(dir, worker, &key, "harness_bridge");
+    agent::seed_tasks(dir, &tenant(1), 141);
+    let session_id = agent::open(dir, tenant(1), 1);
+    const GOOD_MODULE: &str = r#"(module (import "neuronedge_os_host" "write_output" (func $out (param i32 i32)(result i32))) (memory (export "memory") 1)(data (i32.const 0) "hi")(func (export "run")(drop(call $out(i32.const 0)(i32.const 2)))))"#;
+    let good = compile(&session_id, dir, &key, GOOD_MODULE, 100000);
     let revoke = |n| DaemonRequest::RevokeLaneSession {
         tenant_id: tenant(n),
-        session_id: session(),
+        session_id: session_id.clone(),
     };
     denied(request(&socket, revoke(2)).await);
-    let roles = dir.join("role-map.toml");
-    let admin = fs::read(&roles).unwrap();
-    private(
-        &roles,
-        format!(
-            "[[entries]]\nuid={}\nroles=[\"approver\"]\norg_ids=[\"{}\"]\n",
-            uid(),
-            tenant(1).as_str()
-        )
-        .as_bytes(),
-    );
-    denied(request(&socket, revoke(1)).await);
-    denied(request(&socket, good.clone()).await);
-    private(&roles, &admin);
+    {
+        assert!(
+            matches!(request(&socket,good.clone()).await,DaemonResponse::Ok{payload:ResponsePayload::WasmToolResult(r)} if r.exit_code==0)
+        );
+        let roles = dir.join("role-map.toml");
+        let harness = fs::read(&roles).unwrap();
+        private(
+            &roles,
+            format!(
+                "[[entries]]\nuid={}\nroles=[\"approver\"]\norg_ids=[\"{}\"]\n",
+                uid(),
+                tenant(1).as_str()
+            )
+            .as_bytes(),
+        );
+        denied(request(&socket, revoke(1)).await);
+        denied(request(&socket, good.clone()).await);
+        private(&roles, &harness);
+    }
     let res = request(&socket, good.clone()).await;
     assert!(!format!("{res:?}").contains("aGk="));
     let DaemonResponse::Ok {
@@ -310,7 +321,7 @@ async fn gate1_signed_worker_and_tenant_revocation() {
         let DaemonRequest::RunWasmTool { session_id, .. } = &mut tool else {
             unreachable!()
         };
-        *session_id = SessionId::parse(&format!("sess_{i:032x}")).unwrap();
+        *session_id = agent::open(dir, tenant(1), i);
         assert!(
             matches!(request(&socket, tool).await, DaemonResponse::Ok {
             payload: ResponsePayload::WasmToolResult(result)
@@ -346,9 +357,9 @@ async fn gate1_signed_worker_and_tenant_revocation() {
         r#"(module (import "wasi_snapshot_preview1" "path_open" (func $open)) (func (export "run") call $open))"#,
         CALL,
     ] {
-        denied(request(&socket, compile(dir, &key, wat, 100000)).await);
+        denied(request(&socket, compile(&session_id, dir, &key, wat, 100000)).await);
     }
-    let spin = compile(dir, &key, SPIN, 1_000_000_000_000);
+    let spin = compile(&session_id, dir, &key, SPIN, 1_000_000_000_000);
     // With only one execution slot, a second long-running request can
     // start only after the disconnected client's child has been reaped.
     let mut abandoned = UnixStream::connect(&socket).await.unwrap();
@@ -380,7 +391,12 @@ async fn gate1_signed_worker_and_tenant_revocation() {
 async fn gate6_native_launch_remains_disabled() {
     let dir = tempfile::tempdir().unwrap();
     let (key, _) = FipsEd25519Signer::generate("compiler").unwrap();
-    let _daemon = start(&dir.path().canonicalize().unwrap(), runtime_worker(), &key);
+    let _daemon = start(
+        &dir.path().canonicalize().unwrap(),
+        runtime_worker(),
+        &key,
+        "runtime_administrator",
+    );
     let socket = dir.path().join("ipc");
     assert!(matches!(
         request(&socket, DaemonRequest::Status {}).await,

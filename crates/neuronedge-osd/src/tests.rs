@@ -235,6 +235,8 @@ async fn socket_posture_launch_and_frame_limit() {
         unreachable!()
     };
     assert_eq!(s.caller_uid, uid());
+    assert_eq!(s.receipt_writer_key_id, d.writer.0);
+    assert_eq!(s.receipt_writer_public_key_hex, hex::encode(d.writer.1));
     assert_eq!(s.daemon_uid, uid());
     assert_eq!(s.fips_label, d.fips_status().label());
     assert_eq!(s.fips_active, cfg!(feature = "fips"));

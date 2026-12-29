@@ -7,6 +7,9 @@ use neuronedge_os_types::{
     BootSessionEpoch, ContainmentDisposition, DataClass, DefensePolicyV1, EndpointId, SessionId,
     TaintClass, TaskId, TenantId,
 };
+use neuronedge_os_types::{
+    ContainmentMode, SinkholeBoundsV1, SinkholeCaptureBundleV1, SinkholeCloseReason,
+};
 use serde::{Deserialize, Serialize};
 use task_runtime_runtime::HardwareKeySubmission;
 
@@ -50,6 +53,50 @@ impl std::fmt::Debug for RedactedText {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DaemonRequest {
+    /// EngageSinkhole operator request.
+    EngageSinkhole {
+        /// Tenant id.
+        tenant_id: TenantId,
+        /// Task id.
+        task_id: TaskId,
+        /// Session id.
+        session_id: SessionId,
+        /// Reason.
+        reason: String,
+        /// Bounds.
+        #[serde(default, deserialize_with = "requested_bounds")]
+        bounds: Option<SinkholeBoundsV1>,
+        /// Fallback hard kill.
+        #[serde(default)]
+        fallback_hard_kill: Option<bool>,
+    },
+    /// SinkholeStatus operator request.
+    SinkholeStatus {
+        /// Tenant id.
+        tenant_id: TenantId,
+        /// Session id.
+        #[serde(default)]
+        session_id: Option<SessionId>,
+    },
+    /// EscalateSinkhole operator request.
+    EscalateSinkhole {
+        /// Tenant id.
+        tenant_id: TenantId,
+        /// Task id.
+        task_id: TaskId,
+        /// Session id.
+        session_id: SessionId,
+        /// Reason.
+        reason: String,
+    },
+    /// ExportSinkholeCapture operator request.
+    ExportSinkholeCapture {
+        /// Tenant id.
+        tenant_id: TenantId,
+        /// Session id.
+        session_id: SessionId,
+    },
+
     /// Operator request for DefenseStatus.
     DefenseStatus {
         /// Tenant id.
@@ -290,6 +337,10 @@ impl DaemonRequest {
         match self {
             Self::OpenSession { .. } => "OpenSession",
             Self::CloseSession { .. } => "CloseSession",
+            Self::EngageSinkhole { .. } => "EngageSinkhole",
+            Self::SinkholeStatus { .. } => "SinkholeStatus",
+            Self::EscalateSinkhole { .. } => "EscalateSinkhole",
+            Self::ExportSinkholeCapture { .. } => "ExportSinkholeCapture",
             Self::ContainSession { .. } => "ContainSession",
             Self::ApprovalList { .. } => "ApprovalList",
             Self::DefenseStatus { .. } => "DefenseStatus",
@@ -348,6 +399,15 @@ pub enum DaemonResponse {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum ResponsePayload {
+    /// Observation or fallback outcome.
+    SinkholeEngaged(SinkholeEngagedPayload),
+    /// Tenant observations.
+    SinkholeStatus {
+        /// Active and closed observations.
+        sessions: Vec<SinkholeStatusPayload>,
+    },
+    /// Verified closed capture.
+    SinkholeCaptureExport(SinkholeCaptureBundleV1),
     /// Operator response for DefenseStatus.
     DefenseStatus(DefenseStatusPayload),
     /// Operator response for DefensePolicyApplied.
@@ -481,6 +541,10 @@ impl std::fmt::Debug for WasmToolResultPayload {
 /// Runtime posture reported by `neuronedge-osd` and `neuronedge-os-cli status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusPayload {
+    /// Ledger signing identity.
+    pub receipt_writer_key_id: String,
+    /// Hex encoded Ed25519 verification key.
+    pub receipt_writer_public_key_hex: String,
     /// Signed Wasm worker configured.
     #[serde(default)]
     pub lane_a_available: bool,
@@ -1009,4 +1073,71 @@ pub enum SerializedSubject {
         /// Tenant id.
         tenant_id: TenantId,
     },
+}
+
+/// Operator observation record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SinkholeEngagedPayload {
+    /// Tenant id.
+    pub tenant_id: TenantId,
+    /// Task id.
+    pub task_id: TaskId,
+    /// Session id.
+    pub session_id: SessionId,
+    /// Mode.
+    pub mode: ContainmentMode,
+    /// Escalated to hard kill.
+    pub escalated_to_hard_kill: bool,
+    /// Durable fallback outcome, if attempted.
+    pub disposition: Option<ContainmentDisposition>,
+    /// All revocations and checkpoint confirmation succeeded.
+    pub containment_complete: bool,
+    /// Session still active.
+    pub session_still_active: bool,
+}
+
+/// Operator observation record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SinkholeStatusPayload {
+    /// Tenant id.
+    pub tenant_id: TenantId,
+    /// Task id.
+    pub task_id: TaskId,
+    /// Session id.
+    pub session_id: SessionId,
+    /// Engaged at ms.
+    pub engaged_at_ms: i64,
+    /// Expires at ms.
+    pub expires_at_ms: i64,
+    /// Close reason.
+    #[serde(default)]
+    pub close_reason: Option<SinkholeCloseReason>,
+    /// Capture manifest digest.
+    #[serde(default)]
+    pub capture_manifest_digest: Option<String>,
+}
+
+// Preserve out-of-range requests until after peer authorization, where the
+// operator's fallback choice applies. Stored bounds still use strict decoding.
+fn requested_bounds<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<SinkholeBoundsV1>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Requested {
+        schema_version: u32,
+        max_ttl_ms: u64,
+        max_requests: u32,
+        max_capture_bytes: u32,
+    }
+    Ok(
+        Option::<Requested>::deserialize(d)?.map(|b| SinkholeBoundsV1 {
+            schema_version: b.schema_version,
+            max_ttl_ms: b.max_ttl_ms,
+            max_requests: b.max_requests,
+            max_capture_bytes: b.max_capture_bytes,
+        }),
+    )
 }

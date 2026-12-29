@@ -17,6 +17,40 @@ pub(super) fn apply(p: &ConfinementPolicy) -> Result<ConfinementReport, SandboxE
     require_single_thread()?;
     evaluate_linux(p, &Host)
 }
+
+pub(super) fn apply_minimal(p: &ConfinementPolicy) -> Result<ConfinementReport, SandboxError> {
+    require_single_thread()?;
+    for stat in [
+        rustix::fs::fstat(std::io::stdin()),
+        rustix::fs::fstat(std::io::stdout()),
+    ] {
+        if rustix::fs::FileType::from_raw_mode(stat.map_err(|_| FdAuditFailed)?.st_mode)
+            != rustix::fs::FileType::Fifo
+        {
+            return Err(FdAuditFailed);
+        }
+    }
+    evaluate_linux(p, &MinimalHost)
+}
+
+struct MinimalHost;
+impl LinuxConfinementProbe for MinimalHost {
+    fn check_identity(&self, p: &ConfinementPolicy) -> Result<(), SandboxError> {
+        Host.check_identity(p)
+    }
+    fn status(&self) -> Result<String, SandboxError> {
+        Host.status()
+    }
+    fn list_open_fds(&self) -> Result<Vec<u32>, SandboxError> {
+        Host.list_open_fds()
+    }
+    fn enforce_landlock(&self, p: &ConfinementPolicy) -> Result<bool, SandboxError> {
+        Host.enforce_landlock(p)
+    }
+    fn enforce_seccomp(&self) -> Result<(), SandboxError> {
+        seccompiler::apply_filter_all_threads(&minimal_program()?).map_err(|_| SeccompFailed)
+    }
+}
 impl LinuxConfinementProbe for Host {
     fn check_identity(&self, p: &ConfinementPolicy) -> Result<(), SandboxError> {
         let u = nix::unistd::getresuid().map_err(|_| UidGidMismatch)?;
@@ -203,6 +237,114 @@ fn program() -> Result<BpfProgram, SandboxError> {
     Ok(guarded)
 }
 
+fn minimal_program() -> Result<BpfProgram, SandboxError> {
+    use libc::*;
+    #[cfg(target_arch = "x86_64")]
+    use seccompiler::sock_filter;
+    let allowed = [
+        SYS_read,
+        SYS_write,
+        SYS_close,
+        SYS_brk,
+        SYS_mmap,
+        SYS_munmap,
+        SYS_mprotect,
+        SYS_rt_sigreturn,
+        SYS_futex,
+        SYS_exit,
+        SYS_exit_group,
+    ];
+    let rules = allowed.into_iter().map(|nr| (nr, vec![])).collect();
+    let filter = SeccompFilter::new(
+        rules,
+        SeccompAction::KillProcess,
+        SeccompAction::Allow,
+        TARGET_ARCH,
+    )
+    .map_err(|_| SeccompFailed)?;
+    let program: BpfProgram = filter.try_into().map_err(|_| SeccompFailed)?;
+    let mut guarded = Vec::new();
+    #[cfg(target_arch = "x86_64")]
+    guarded.extend([
+        sock_filter {
+            code: (BPF_LD | BPF_W | BPF_ABS) as u16,
+            jt: 0,
+            jf: 0,
+            k: 0,
+        },
+        sock_filter {
+            code: (BPF_JMP | BPF_JGE | BPF_K) as u16,
+            jt: 0,
+            jf: 1,
+            k: 512,
+        },
+        sock_filter {
+            code: (BPF_RET | BPF_K) as u16,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_KILL_PROCESS,
+        },
+    ]);
+    guarded.extend(program);
+    Ok(guarded)
+}
+
+#[test]
+fn minimal_filter_allowlist_and_architecture_guard() -> Result<(), SandboxError> {
+    let code = minimal_program()?;
+    let run = |nr, arch| {
+        let mut a = 0;
+        let mut pc = 0;
+        while let Some(i) = code.get(pc) {
+            pc += 1;
+            match i.code {
+                0x20 => {
+                    a = match i.k {
+                        0 => nr,
+                        4 => arch,
+                        16 => 0,
+                        _ => return None,
+                    }
+                }
+                0x54 => a &= i.k,
+                0x35 => pc += if a >= i.k { i.jt } else { i.jf } as usize,
+                0x15 => pc += if a == i.k { i.jt } else { i.jf } as usize,
+                0x05 => pc += i.k as usize,
+                0x06 => return Some(i.k),
+                _ => return None,
+            }
+        }
+        None
+    };
+    #[cfg(target_arch = "x86_64")]
+    let (arch, allowed, denied): (u32, &[u32], &[u32]) = (
+        0xc000003e,
+        &[0, 1, 3, 12, 9, 11, 10, 15, 202, 60, 231],
+        &[41, 257, 59, 56, 435, 425, 101],
+    );
+    #[cfg(target_arch = "aarch64")]
+    let (arch, allowed, denied): (u32, &[u32], &[u32]) = (
+        0xc00000b7,
+        &[63, 64, 57, 214, 222, 215, 226, 139, 98, 93, 94],
+        &[198, 56, 221, 220, 435, 425, 117],
+    );
+    for &nr in allowed {
+        assert_eq!(run(nr, arch), Some(libc::SECCOMP_RET_ALLOW), "{nr}");
+    }
+    for &nr in denied {
+        assert_eq!(run(nr, arch), Some(libc::SECCOMP_RET_KILL_PROCESS), "{nr}");
+    }
+    #[cfg(target_arch = "x86_64")]
+    for (nr, abi) in [(0x40000208, arch), (512, arch), (0, 0x40000003)] {
+        assert_eq!(run(nr, abi), Some(libc::SECCOMP_RET_KILL_PROCESS));
+    }
+    #[cfg(target_arch = "aarch64")]
+    for (nr, abi) in [(63, 0x40000028), (0, 0xc000003e)] {
+        assert_eq!(run(nr, abi), Some(libc::SECCOMP_RET_KILL_PROCESS));
+    }
+    Ok(())
+}
+
 #[test]
 fn filter_architecture_guard() -> Result<(), SandboxError> {
     let code = program()?;
@@ -290,4 +432,9 @@ fn filter_architecture_guard() -> Result<(), SandboxError> {
         assert_eq!(run(nr, abi, 0), Some(libc::SECCOMP_RET_KILL_PROCESS));
     }
     Ok(())
+}
+
+/// Restrict this single-threaded process to an empty filesystem allowlist.
+pub fn enforce_empty_landlock() -> Result<bool, SandboxError> {
+    Host.enforce_landlock(&ConfinementPolicy::default())
 }

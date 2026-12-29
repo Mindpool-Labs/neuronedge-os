@@ -1612,6 +1612,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "neuronedge-os-honeypot"
+version = "0.1.0"
+dependencies = [
+ "neuronedge-os-sandbox",
+ "rustix",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "neuronedge-os-infer"
 version = "0.1.0"
 dependencies = [
@@ -1794,6 +1804,7 @@ dependencies = [
  "neuronedge-os-receipts",
  "neuronedge-os-sandbox",
  "neuronedge-os-types",
+ "nix",
  "rcgen",
  "rusqlite",
  "rustix",
@@ -2593,7 +2604,7 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 [[package]]
 name = "task-runtime-adapters"
 version = "0.0.0"
-source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=3fe7fbe41d50560ad63ae9a684d2c8ae2162ae8d#3fe7fbe41d50560ad63ae9a684d2c8ae2162ae8d"
+source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=30804d7bda98b2e03f3d00af304f904f17e77c94#30804d7bda98b2e03f3d00af304f904f17e77c94"
 dependencies = [
  "async-trait",
  "hex",
@@ -2619,7 +2630,7 @@ dependencies = [
 [[package]]
 name = "task-runtime-core"
 version = "0.0.0"
-source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=3fe7fbe41d50560ad63ae9a684d2c8ae2162ae8d#3fe7fbe41d50560ad63ae9a684d2c8ae2162ae8d"
+source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=30804d7bda98b2e03f3d00af304f904f17e77c94#30804d7bda98b2e03f3d00af304f904f17e77c94"
 dependencies = [
  "aws-lc-rs",
  "crypto-bigint",
@@ -2639,7 +2650,7 @@ dependencies = [
 [[package]]
 name = "task-runtime-runtime"
 version = "0.0.0"
-source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=3fe7fbe41d50560ad63ae9a684d2c8ae2162ae8d#3fe7fbe41d50560ad63ae9a684d2c8ae2162ae8d"
+source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=30804d7bda98b2e03f3d00af304f904f17e77c94#30804d7bda98b2e03f3d00af304f904f17e77c94"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -2668,7 +2679,7 @@ dependencies = [
 [[package]]
 name = "task-runtime-store"
 version = "0.0.0"
-source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=3fe7fbe41d50560ad63ae9a684d2c8ae2162ae8d#3fe7fbe41d50560ad63ae9a684d2c8ae2162ae8d"
+source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=30804d7bda98b2e03f3d00af304f904f17e77c94#30804d7bda98b2e03f3d00af304f904f17e77c94"
 dependencies = [
  "hex",
  "neuronedge-os-crypto-fips",

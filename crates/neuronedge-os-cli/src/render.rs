@@ -206,6 +206,11 @@ pub(crate) fn status(s: &StatusPayload) -> String {
             "Latest checkpoint sequence",
             or_none(s.latest_checkpoint_seq.as_ref()),
         ),
+        ("Receipt writer key ID", s.receipt_writer_key_id.clone()),
+        (
+            "Receipt writer public key",
+            s.receipt_writer_public_key_hex.clone(),
+        ),
         ("Checkpoint key ID", s.checkpoint_key_id.clone()),
         (
             "Untrusted tool launch disabled",
@@ -308,6 +313,33 @@ pub(crate) fn bench(b: &crate::Benchmark) -> String {
 pub(crate) fn operator(payload: &neuronedge_osd::ipc::ResponsePayload) -> String {
     use neuronedge_osd::ipc::ResponsePayload::*;
     match payload {
+        SinkholeEngaged(p) => lines(&[
+            ("Session", p.session_id.as_str().into()),
+            (
+                "Mode",
+                if p.session_still_active {
+                    "active".into()
+                } else {
+                    p.mode.wire().into()
+                },
+            ),
+            ("Escalated", yes(p.escalated_to_hard_kill)),
+            (
+                "Containment",
+                p.disposition.map_or("not attempted", |v| v.wire()).into(),
+            ),
+        ]),
+        SinkholeStatus { sessions } => sessions
+            .iter()
+            .map(|p| {
+                format!(
+                    "{}  {}  {}\n",
+                    p.session_id.as_str(),
+                    p.task_id.as_str(),
+                    p.close_reason.map_or("observing", |r| r.wire())
+                )
+            })
+            .collect(),
         SessionContained(c) => {
             let mut out = lines(&[
                 ("Disposition", c.disposition.wire().into()),

@@ -252,6 +252,7 @@ async fn connection(
                     && !matches!(
                         req,
                         DaemonRequest::ContainSession { .. }
+                            | DaemonRequest::EscalateSinkhole { .. }
                             | DaemonRequest::CapabilityDisable { .. }
                     )
                 {
@@ -300,6 +301,7 @@ fn encode_for(
             response,
             DaemonResponse::Ok {
                 payload: ResponsePayload::ApprovalInspect(_)
+                    | ResponsePayload::SinkholeCaptureExport(_)
             }
         ) {
         MAX_INSPECTION_REPLY_BYTES

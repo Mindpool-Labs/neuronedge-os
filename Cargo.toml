@@ -7,6 +7,7 @@
 resolver = "2"
 exclude = ["crates/neuronedge-os-pvh"]
 members = [
+    "crates/neuronedge-os-honeypot",
     "crates/neuronedge-os-types",
     "crates/neuronedge-os-crypto-traits",
     "crates/neuronedge-os-policy",
@@ -56,10 +57,10 @@ neuronedge-os-actuation-ros = { path = "crates/neuronedge-os-actuation-ros" }
 neuronedge-osd = { path = "crates/neuronedge-osd" }
 
 # Pinned public Apache-2.0 Task Runtime crates.
-task-runtime-core = { git = "https://github.com/Mindpool-Labs/task-runtime", rev = "3fe7fbe41d50560ad63ae9a684d2c8ae2162ae8d" }
-task-runtime-store = { git = "https://github.com/Mindpool-Labs/task-runtime", rev = "3fe7fbe41d50560ad63ae9a684d2c8ae2162ae8d" }
-task-runtime-adapters = { git = "https://github.com/Mindpool-Labs/task-runtime", rev = "3fe7fbe41d50560ad63ae9a684d2c8ae2162ae8d" }
-task-runtime-runtime = { git = "https://github.com/Mindpool-Labs/task-runtime", rev = "3fe7fbe41d50560ad63ae9a684d2c8ae2162ae8d" }
+task-runtime-core = { git = "https://github.com/Mindpool-Labs/task-runtime", rev = "30804d7bda98b2e03f3d00af304f904f17e77c94" }
+task-runtime-store = { git = "https://github.com/Mindpool-Labs/task-runtime", rev = "30804d7bda98b2e03f3d00af304f904f17e77c94" }
+task-runtime-adapters = { git = "https://github.com/Mindpool-Labs/task-runtime", rev = "30804d7bda98b2e03f3d00af304f904f17e77c94" }
+task-runtime-runtime = { git = "https://github.com/Mindpool-Labs/task-runtime", rev = "30804d7bda98b2e03f3d00af304f904f17e77c94" }
 
 mindpool-fips = { git = "https://github.com/Mindpool-Labs/mindpool-fips", rev = "38cc91cf9b1d7cea80623c89a916c97e1b8ca9a8", features = ["tls"] }
 async-trait = "0.1.92"

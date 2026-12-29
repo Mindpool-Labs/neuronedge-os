@@ -14,6 +14,12 @@ lib = (daemon / "src/lib.rs").read_text()
 for name in ("loopback_egress", "permit_tls", "lane_workflow", "browser_workflow"):
     if name in lib or not (daemon / f"src/{name}.rs").read_text().startswith("#![cfg(test)]"):
         raise SystemExit(f"Test harness exposed in production: {name}")
+for path in [pathlib.Path("Cargo.toml"), *pathlib.Path("crates").glob("*/Cargo.toml")]:
+    package = tomllib.loads(path.read_text())
+    for section in [package, package.get("workspace", {}), *package.get("target", {}).values()]:
+        for key in ("dependencies", "build-dependencies"):
+            if "test-sinkhole-harness" in str(section.get(key, {})):
+                raise SystemExit(f"Test-only sinkhole feature in {path} {key}")
 manifest = tomllib.loads((daemon / "Cargo.toml").read_text())
 for section in [manifest, *manifest.get("target", {}).values()]:
     if re.search(r"test-loopback|test-driver", str(section.get("dependencies", {}))):
@@ -43,6 +49,7 @@ ISOLATED_UNSAFE_BINS=(
 ISOLATED_UNSAFE_HOSTED_BINS=("crates/neuronedge-os-wasm-worker/src/main.rs")
 
 SAFE_HOSTED_CRATES=(
+  "crates/neuronedge-os-honeypot"
   "crates/neuronedge-os-actuation-ros"
   "crates/neuronedge-os-lane-wasm"
   "crates/neuronedge-os-lane-posix"
@@ -115,8 +122,10 @@ for crate in "${SAFE_HOSTED_CRATES[@]}"; do
     echo "ERROR: Missing hosted crate source directory: $crate/src" >&2
     exit 1
   fi
-  if ! grep -q '#!\[forbid(unsafe_code)\]' "$crate/src/lib.rs"; then
-    echo "ERROR: $crate/src/lib.rs must declare #![forbid(unsafe_code)]" >&2
+  entry="$crate/src/lib.rs"
+  if [[ "$crate" == "crates/neuronedge-os-honeypot" ]]; then entry="$crate/src/main.rs"; fi
+  if ! grep -Fxq '#![forbid(unsafe_code)]' "$entry"; then
+    echo "ERROR: $entry must declare #![forbid(unsafe_code)]" >&2
     exit 1
   fi
   if grep -rn 'unsafe\s*{' "$crate/src"; then

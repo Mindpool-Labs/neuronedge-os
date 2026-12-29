@@ -161,6 +161,13 @@ pub(crate) struct Settings {
     pub local_model: Option<ModelSettings>,
     pub wasm_lane: Option<WasmSettings>,
     pub state_dir: PathBuf,
+    pub forensic_dir: Option<PathBuf>,
+    #[serde(default = "tenant_limit")]
+    pub max_per_tenant_sinkholes: u16,
+    #[serde(default = "global_limit")]
+    pub max_concurrent_sinkholes: u16,
+    #[serde(default = "storage_limit")]
+    pub max_total_forensic_bytes: u64,
     pub checkpoint_path: PathBuf,
     pub writer_seed: PathBuf,
     pub checkpoint_seed: PathBuf,
@@ -190,15 +197,15 @@ pub(crate) struct Settings {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Pack {
-    pack_id: String,
+    pub(crate) pack_id: String,
     version: String,
     abi_major: u16,
     abi_minor: u16,
     risk_class: String,
-    binary_sha256: String,
+    pub(crate) binary_sha256: String,
     signer_key_id: String,
     signature_hex: String,
-    artifact: PathBuf,
+    pub(crate) artifact: PathBuf,
     entitled: bool,
     console_enabled: bool,
     local_allowed: bool,
@@ -229,9 +236,9 @@ impl Pack {
         if !fs::symlink_metadata(&self.artifact)?.is_file() {
             return Err(Denied);
         }
-        host.register_reader(
+        host.register_with_path(
             manifest,
-            fs::File::open(self.artifact)?,
+            self.artifact,
             self.entitled,
             self.console_enabled,
             self.local_allowed,
@@ -318,11 +325,28 @@ impl NeuronEdgeOsDaemonConfig {
         Self::from_settings(serde_json::from_slice(bytes).map_err(|_| Denied)?)
     }
     fn from_settings(mut settings: Settings) -> Result<Self, DaemonError> {
+        if !(1..=2).contains(&settings.max_per_tenant_sinkholes)
+            || !(1..=4).contains(&settings.max_concurrent_sinkholes)
+            || !(1_048_576..=67_108_864).contains(&settings.max_total_forensic_bytes)
+        {
+            return Err(Denied);
+        }
         let confinement_policy = ConfinementPolicy {
             expected_uid: settings.expected_uid,
             expected_gid: settings.expected_gid,
             allowed_supplementary_gids: settings.supplementary_gids.clone(),
-            read_only_paths: settings.read_only_paths.clone(),
+            read_only_paths: {
+                #[cfg(target_os = "linux")]
+                {
+                    let mut paths = settings.read_only_paths.clone();
+                    if settings.operator_gid.is_some() {
+                        paths.extend([PathBuf::from("/etc/passwd"), PathBuf::from("/etc/group")]);
+                    }
+                    paths
+                }
+                #[cfg(not(target_os = "linux"))]
+                settings.read_only_paths.clone()
+            },
             read_write_paths: settings.read_write_paths.clone(),
             credential_mode: if settings.live_credentials {
                 CredentialMode::Live
@@ -783,23 +807,36 @@ impl LocalRoles {
             {
                 return Err(Denied);
             }
-            // Query the system account database including the primary group.
-            let groups = std::process::Command::new("/usr/bin/id")
-                .env_clear()
-                .arg("-G")
-                .arg(uid.to_string())
-                .output()
-                .map_err(|_| Denied)?;
-            let ids = std::str::from_utf8(&groups.stdout)
+            use nix::unistd::{Uid, User};
+            let account = User::from_uid(Uid::from_raw(uid))
                 .map_err(|_| Denied)?
-                .split_whitespace()
-                .map(str::parse::<u32>)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| Denied)?;
-            if !groups.status.success() || ids.is_empty() || ids.contains(&gid) {
+                .ok_or(Denied)?;
+            #[cfg(target_os = "linux")]
+            let member = {
+                let name = std::ffi::CString::new(account.name).map_err(|_| Denied)?;
+                nix::unistd::getgrouplist(&name, account.gid)
+                    .map_err(|_| Denied)?
+                    .iter()
+                    .any(|group| group.as_raw() == gid)
+            };
+            #[cfg(not(target_os = "linux"))]
+            let member = nix::unistd::Group::from_gid(nix::unistd::Gid::from_raw(gid))
+                .map_err(|_| Denied)?
+                .is_some_and(|group| group.mem.contains(&account.name));
+            if account.gid.as_raw() == gid || member {
                 return Err(Denied);
             }
         }
         Ok(())
     }
+}
+
+fn tenant_limit() -> u16 {
+    1
+}
+fn global_limit() -> u16 {
+    2
+}
+fn storage_limit() -> u64 {
+    16_777_216
 }

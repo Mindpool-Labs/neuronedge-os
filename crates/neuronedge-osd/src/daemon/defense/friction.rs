@@ -246,19 +246,20 @@ impl Observer {
     }
 }
 impl NeuronEdgeOsDaemon {
-    fn freeze_task(
+    pub(crate) fn freeze_task(
         &self,
         t: &TenantId,
         task: &TaskId,
         metadata: Sha256Digest,
     ) -> Result<(), DaemonError> {
         let fence = self.broker.containment_fence();
+        let observation = self.sinkholes.stop_task(t, task);
         let mut session = {
             let sessions = self.sessions.lock().map_err(|_| Denied)?;
-            if fence.is_fenced(t, Some(task), None) {
+            if observation.is_none() && fence.is_fenced(t, Some(task), None) {
                 return Ok(());
             }
-            let s = sessions.authenticated_session(t, task);
+            let s = observation.or_else(|| sessions.authenticated_session(t, task));
             fence
                 .fence_pair(t.clone(), Some(task.clone()), s.clone())
                 .map_err(|_| Denied)?;
@@ -266,6 +267,9 @@ impl NeuronEdgeOsDaemon {
         };
         let alias = containment::alias(task)?;
         self.stop(t, task, session.as_ref().unwrap_or(&alias))?;
+        if let Some(s) = self.sinkholes.stop_task(t, task) {
+            session = Some(s);
+        }
         // The callback can hold the runtime handoff lock. Commit the store fence
         // here and finish grant revocation after the callback releases that lock.
         let now = i64::try_from(
@@ -384,12 +388,22 @@ impl Freeze {
         let alias = containment::alias(task)?;
         let session = self.session.as_ref();
         let s = session.unwrap_or(&alias);
-        let (drained, committed) = tokio::join!(
-            d.drain_pair(t, s, &alias),
-            d.runtime
-                .quarantine_task_for_defense(t, task, "friction_freeze", "daemon")
-        );
-        committed?;
+        let terminal = d.finish_defense(t, task, "friction_freeze", "daemon").await;
+        let routed = terminal.is_some();
+        let drained = if let Some(result) = terminal {
+            let ResponsePayload::SessionContained(c) = result? else {
+                return Err(Denied);
+            };
+            c.subsystems
+        } else {
+            let (drained, committed) = tokio::join!(
+                d.drain_pair(t, s, &alias),
+                d.runtime
+                    .quarantine_task_for_defense(t, task, "friction_freeze", "daemon")
+            );
+            committed?;
+            drained
+        };
         let subject = if session.is_some() {
             ReceiptSubject::Session {
                 session_id: s.clone(),
@@ -438,7 +452,7 @@ impl Freeze {
         })
         .await
         .map_err(|_| Denied)?;
-        if session.is_some() {
+        if session.is_some() && !routed {
             d.runtime.mark_session_tombstone_contained(t, s).await?;
         }
         Ok(())

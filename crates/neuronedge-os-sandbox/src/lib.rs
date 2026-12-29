@@ -9,6 +9,11 @@ use SandboxError::*;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod linux;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub use linux::enforce_empty_landlock;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod macos;
 
@@ -336,6 +341,42 @@ pub fn apply_daemon_confinement(
     Err(UnsupportedPlatform)
 }
 
+/// Report whether the strict Linux honeypot confinement backend is available.
+pub const fn supports_strict_honeypot_confinement() -> bool {
+    cfg!(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))
+}
+
+/// Apply strict confinement for a honeypot with no filesystem path grants.
+///
+/// The process must be single-threaded at startup. Linux installs Landlock and
+/// a syscall allowlist. Other platforms return [`SandboxError::UnsupportedPlatform`].
+pub fn apply_minimal_pipe_confinement(
+    policy: &ConfinementPolicy,
+) -> Result<ConfinementReport, SandboxError> {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        if !policy.read_only_paths.is_empty() || !policy.read_write_paths.is_empty() {
+            return Err(LandlockFailed);
+        }
+        validate_credential_mode(current_platform_posture(), policy.credential_mode)?;
+        linux::apply_minimal(policy)
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    {
+        let _ = policy;
+        Err(UnsupportedPlatform)
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn scan_fds() -> Result<Vec<u32>, SandboxError> {
     use rustix::fs::{open, Dir, Mode, OFlags};
@@ -398,3 +439,34 @@ fn check_preview_uid(uid: u32, euid: u32) -> Result<(), SandboxError> {
 }
 #[cfg(test)]
 mod tests;
+
+/// Open an executable from the installation without following its final link.
+pub fn open_pack(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{open, Mode, OFlags};
+    use std::os::unix::fs::MetadataExt;
+    let file = std::fs::File::from(open(
+        path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?);
+    let m = file.metadata()?;
+    if !path.is_absolute()
+        || !m.is_file()
+        || m.len() > 256 * 1024 * 1024
+        || m.mode() & 0o6022 != 0
+        || m.mode() & 0o111 == 0
+        || ![0, rustix::process::geteuid().as_raw()].contains(&m.uid())
+    {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(file)
+}
+/// Linux process creation for the fixed, signed template selector.
+#[cfg(target_os = "linux")]
+pub mod launcher;
+
+/// Terminate a confined child using only exit_group after protocol flush.
+#[cfg(target_os = "linux")]
+pub fn exit_confined(status: i32) -> ! {
+    rustix::runtime_5edd8d90a46b646a::exit_group(status)
+}

@@ -91,6 +91,7 @@ fn policy(path: &Path) -> Result<DefensePolicyV1, CliError> {
 
 pub(super) fn defense(cmd: DefenseCommand, json: bool) -> Result<(String, u8), CliError> {
     let response = match cmd {
+        DefenseCommand::Sinkhole { command } => return sinkhole(command, json),
         DefenseCommand::Status {
             daemon,
             tenant_id,
@@ -465,4 +466,167 @@ pub(super) fn export(cmd: ReceiptCommand, json: bool) -> Result<String, CliError
             )
         },
     )
+}
+
+fn sinkhole(command: SinkholeCommand, json: bool) -> Result<(String, u8), CliError> {
+    use neuronedge_os_types::{SessionId, SinkholeBoundsV1};
+    use SinkholeCommand::*;
+    let tenant = |s: &str| TenantId::parse(s).map_err(|_| CliError::Inference);
+    let session = |s: &str| SessionId::parse(s).map_err(|_| CliError::Inference);
+    let ids = |t: &ObservationTarget| {
+        Ok::<_, CliError>((
+            tenant(&t.tenant_id)?,
+            TaskId::parse(&t.task_id).map_err(|_| CliError::Inference)?,
+            session(&t.session_id)?,
+        ))
+    };
+    let (response, success) = match command {
+        Engage {
+            daemon,
+            target,
+            ttl_ms,
+            max_requests,
+            max_capture_bytes,
+            no_fallback_hard_kill,
+        } => {
+            let (tenant_id, task_id, session_id) = ids(&target)?;
+            let mut b = SinkholeBoundsV1::default();
+            if let Some(n) = ttl_ms {
+                b.max_ttl_ms = n
+            }
+            if let Some(n) = max_requests {
+                b.max_requests = n
+            }
+            if let Some(n) = max_capture_bytes {
+                b.max_capture_bytes = n
+            }
+            b.validate().map_err(|_| CliError::Inference)?;
+            let r = call_daemon(
+                &daemon,
+                &DaemonRequest::EngageSinkhole {
+                    tenant_id: tenant_id.clone(),
+                    task_id: task_id.clone(),
+                    session_id: session_id.clone(),
+                    reason: target.reason,
+                    bounds: Some(b),
+                    fallback_hard_kill: no_fallback_hard_kill.then_some(false),
+                },
+            )?;
+            let ResponsePayload::SinkholeEngaged(ref p) = r else {
+                return Err(ResponseMismatch);
+            };
+            if p.tenant_id != tenant_id || p.task_id != task_id || p.session_id != session_id {
+                return Err(ResponseMismatch);
+            }
+            let ok = !p.session_still_active
+                && (!p.escalated_to_hard_kill
+                    || (p.containment_complete
+                        && p.disposition == Some(ContainmentDisposition::Contained)));
+            (r, ok)
+        }
+        Escalate { daemon, target } => {
+            let (tenant_id, task_id, session_id) = ids(&target)?;
+            let r = call_daemon(
+                &daemon,
+                &DaemonRequest::EscalateSinkhole {
+                    tenant_id: tenant_id.clone(),
+                    task_id: task_id.clone(),
+                    session_id: session_id.clone(),
+                    reason: target.reason,
+                },
+            )?;
+            let ResponsePayload::SessionContained(ref p) = r else {
+                return Err(ResponseMismatch);
+            };
+            if p.tenant_id != tenant_id || p.task_id != task_id || p.session_id != session_id {
+                return Err(ResponseMismatch);
+            }
+            let ok = p.tombstone_committed
+                && p.checkpoint_confirmed
+                && p.disposition == ContainmentDisposition::Contained;
+            (r, ok)
+        }
+        Status {
+            daemon,
+            tenant_id,
+            session_id,
+        } => {
+            let tenant_id = tenant(&tenant_id)?;
+            let session_id = session_id.as_deref().map(session).transpose()?;
+            let r = call_daemon(
+                &daemon,
+                &DaemonRequest::SinkholeStatus {
+                    tenant_id: tenant_id.clone(),
+                    session_id: session_id.clone(),
+                },
+            )?;
+            if !matches!(&r,ResponsePayload::SinkholeStatus{sessions} if sessions.iter().all(|p|p.tenant_id==tenant_id&&session_id.as_ref().is_none_or(|s|s==&p.session_id)))
+            {
+                return Err(ResponseMismatch);
+            }
+            (r, true)
+        }
+        ExportCapture {
+            daemon,
+            tenant_id,
+            session_id,
+            out,
+        } => {
+            let tenant_id = tenant(&tenant_id)?;
+            let session_id = session(&session_id)?;
+            let ResponsePayload::SinkholeCaptureExport(bundle) = call_daemon(
+                &daemon,
+                &DaemonRequest::ExportSinkholeCapture {
+                    tenant_id: tenant_id.clone(),
+                    session_id: session_id.clone(),
+                },
+            )?
+            else {
+                return Err(ResponseMismatch);
+            };
+            if bundle.manifest.tenant_id != tenant_id || bundle.manifest.session_id != session_id {
+                return Err(ResponseMismatch);
+            }
+            let digest = bundle
+                .verify(|b| neuronedge_os_crypto_fips::FipsHasher.sha256(b))
+                .map_err(|_| ResponseMismatch)?
+                .to_oags_string();
+            let bytes = serde_json::to_vec(&bundle).map_err(|_| CliError::Encode)?;
+            save_new(&out, &bytes)?;
+            return Ok((
+                emit(
+                    json,
+                    &serde_json::json!({"out":out,"manifest_digest":digest}),
+                    |v| {
+                        format!(
+                            "Manifest digest  {}\n",
+                            v["manifest_digest"].as_str().unwrap_or_default()
+                        )
+                    },
+                )?,
+                0,
+            ));
+        }
+    };
+    Ok((
+        emit(json, &response, render::operator)?,
+        if success { 0 } else { EXIT_FAILURE },
+    ))
+}
+fn save_new(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
+    let temp = path.with_file_name(format!(".capture-{}", random_hex()?));
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)?;
+    // Exclusive creation rejects symlinks. Publish only the complete inode.
+    let result = f
+        .write_all(bytes)
+        .and_then(|_| f.sync_all())
+        .and_then(|_| fs::hard_link(&temp, path));
+    let cleanup = fs::remove_file(&temp);
+    result?;
+    cleanup?;
+    Ok(())
 }

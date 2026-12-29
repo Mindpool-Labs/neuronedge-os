@@ -3,6 +3,8 @@
 #![deny(missing_docs)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/agent.rs"]
+mod agent;
 use neuronedge_os_crypto_fips::{FipsEd25519Signer, FipsEd25519Verifier, FipsHasher};
 use neuronedge_os_crypto_traits::{Ed25519Signer, Ed25519Verifier, Hasher};
 use neuronedge_os_infer::{
@@ -178,7 +180,12 @@ fn gate3_cpu_ttft_and_decode_benchmarks() {
     }
 }
 fn ipc(root: &Path, r: DaemonRequest) -> DaemonResponse {
-    let mut socket = UnixStream::connect(root.join("ipc")).unwrap();
+    let mut socket = UnixStream::connect(root.join(if matches!(&r, DaemonRequest::Infer { .. }) {
+        "agent"
+    } else {
+        "ipc"
+    }))
+    .unwrap();
     socket
         .set_read_timeout(Some(std::time::Duration::from_secs(10)))
         .unwrap();
@@ -203,7 +210,7 @@ fn start(root: &Path) -> std::process::Child {
     let w = weights(GgmlType::Q4_0);
     write("model.gguf", w.bytes());
     let mut settings = json!({
-    "state_dir":root.join("state"),"checkpoint_path":root.join("anchor"),"sources_dir":root,
+    "operator_gid":agent::operator_gid(),"state_dir":root.join("state"),"checkpoint_path":root.join("anchor"),"sources_dir":root,
     "writer_seed":root.join("writer"),"checkpoint_seed":root.join("checkpoint"),
     "writer_key_id":"writer","checkpoint_key_id":"checkpoint",
     "expected_uid":uid,"expected_gid":meta.gid(),"read_write_paths":[root],
@@ -228,7 +235,7 @@ fn start(root: &Path) -> std::process::Child {
     write(
         "role-map.toml",
         format!(
-            "[[entries]]\nuid={uid}\nroles=[\"runtime_administrator\"]\nperson_subject=\"local:operator-4\"\norg_ids=[\"{}\"]\n",
+            "[[entries]]\nuid={uid}\nroles=[\"harness_bridge\"]\nperson_subject=\"local:operator-4\"\norg_ids=[\"{}\"]\n",
             tenant(1).as_str()
         )
         .as_bytes(),
@@ -331,6 +338,12 @@ fn gate2_kv_cache_zeroization_and_session_isolation() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let mut child = start(root);
+    let roles = root.join("role-map.toml");
+    let admin = fs::read_to_string(&roles)
+        .unwrap()
+        .replace("harness_bridge", "runtime_administrator");
+    agent::seed_tasks(root, &t, 1);
+    let s = agent::open(root, t.clone(), 1);
     let send = |r| ipc(root, r);
     let infer = |tenant_id| DaemonRequest::Infer {
         tenant_id,
@@ -344,6 +357,7 @@ fn gate2_kv_cache_zeroization_and_session_isolation() {
     assert!(
         matches!(send(infer(t.clone())),DaemonResponse::Ok{payload:ResponsePayload::Infer(r)} if r.output_text==first.output_text)
     );
+    fs::write(&roles, admin).unwrap();
     assert!(
         matches!(send(DaemonRequest::ModelStatus {}),DaemonResponse::Ok{payload:ResponsePayload::ModelStatus(m)} if m.loaded&&m.pinned&&m.active_sessions==1)
     );

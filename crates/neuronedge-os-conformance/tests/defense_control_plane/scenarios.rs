@@ -752,7 +752,7 @@ async fn crash_and_restore() {
 async fn cli(root: &Path, args: &[&str], exit: i32) -> Value {
     let mut cmd = std::process::Command::new(std::env::var_os("NEURONEDGE_OS_TEST_CLI").unwrap());
     cmd.current_dir(root).args(args).arg("--json");
-    if args[0] != "verify-receipt" {
+    if !matches!(args[0],"verify-receipt"|"replay") {
         cmd.args([
             "--socket",
             "ipc",
@@ -1369,3 +1369,6 @@ policy.policy_digest=policy.digest().unwrap();private(&path,&serde_json::to_vec(
 
 #[path = "taint.rs"]
 mod taint;
+
+#[cfg(sinkhole_scenarios)]
+mod sinkhole;

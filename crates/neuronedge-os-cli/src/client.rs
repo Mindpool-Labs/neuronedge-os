@@ -179,7 +179,10 @@ pub async fn send_request_async(
         .await
         .map_err(|_| ClientError::Timeout("write"))??;
     drop(frame);
-    let limit = if matches!(request, DaemonRequest::ApprovalInspect { .. }) {
+    let limit = if matches!(
+        request,
+        DaemonRequest::ApprovalInspect { .. } | DaemonRequest::ExportSinkholeCapture { .. }
+    ) {
         neuronedge_osd::ipc::MAX_INSPECTION_REPLY_BYTES
     } else {
         MAX_IPC_FRAME_BYTES

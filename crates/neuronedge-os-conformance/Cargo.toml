@@ -41,6 +41,7 @@ tokio-rustls.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+neuronedge-osd = { workspace = true, features = ["test-sinkhole-harness"] }
 rusqlite = "0.41"
 neuronedge-os-actuation-ros.workspace = true
 neuronedge-os-lane-wasm.workspace = true

@@ -1,4 +1,4 @@
-//! Signed ABI v1 manifests. Phase 0 records enablement but starts no process.
+//! Signed ABI v1 manifests. Hardware approval gates side effects.
 use crate::{ipc::*, DaemonError};
 use neuronedge_os_crypto_fips::{FipsEd25519Verifier, FipsHardwareKeyVerifier, FipsHasher};
 use neuronedge_os_crypto_traits::{
@@ -47,6 +47,7 @@ pub fn capability_enable_hardware_challenge(
 
 #[derive(Debug, Default)]
 struct State {
+    honeypot: Option<(PathBuf, Sha256Digest)>,
     activation: Option<Arc<()>>,
     packs: BTreeMap<String, (VerifiedCapabilityPack, CapabilityPackSummary)>,
     counts: BTreeMap<String, u32>,
@@ -55,6 +56,7 @@ struct State {
 /// Trust roots and hardware enrollment are fixed for the lifetime of the host.
 #[derive(Debug)]
 pub struct CapabilityHost {
+    pub(crate) observer: std::sync::OnceLock<std::sync::Weak<crate::daemon::defense::Observer>>,
     roots: BTreeMap<String, [u8; 32]>,
     keys: BTreeMap<String, EnrolledHardwareKey>,
     verifier: FipsHardwareKeyVerifier,
@@ -240,6 +242,7 @@ impl CapabilityHost {
             serde_json::from_slice(&bytes).map_err(|_| Denied)?
         };
         Ok(Self {
+            observer: Default::default(),
             roots,
             keys: strict.enrolled_keys.clone(),
             verifier: FipsHardwareKeyVerifier::new(&strict.expected_origin).map_err(|_| Denied)?,
@@ -268,13 +271,49 @@ impl CapabilityHost {
     ) -> Result<(), DaemonError> {
         self.register_reader(m, artifact, entitled, console_enabled, local_allowed)
     }
+    /// Verify the signed artifact and retain its location for a fresh check at launch.
+    pub fn register_with_path(
+        &self,
+        m: CapabilityPackManifest,
+        path: PathBuf,
+        entitled: bool,
+        console_enabled: bool,
+        local_allowed: bool,
+    ) -> Result<(), DaemonError> {
+        let f = if m.pack_id().as_str() == "cap-defense-honeypot" {
+            neuronedge_os_sandbox::open_pack(&path)?
+        } else {
+            fs::File::open(&path)?
+        };
+        self.register_source(m, f, entitled, console_enabled, local_allowed, Some(path))
+    }
+    pub(crate) fn honeypot(&self) -> Option<(PathBuf, Sha256Digest)> {
+        let state = self.state.lock().ok()?;
+        let (_, s) = state.packs.get("cap-defense-honeypot")?;
+        if s.enabled && s.entitled && s.console_enabled && s.local_allowed {
+            state.honeypot.clone()
+        } else {
+            None
+        }
+    }
     pub(crate) fn register_reader(
+        &self,
+        m: CapabilityPackManifest,
+        artifact: impl Read,
+        entitled: bool,
+        console_enabled: bool,
+        local_allowed: bool,
+    ) -> Result<(), DaemonError> {
+        self.register_source(m, artifact, entitled, console_enabled, local_allowed, None)
+    }
+    fn register_source(
         &self,
         m: CapabilityPackManifest,
         artifact: impl std::io::Read,
         entitled: bool,
         console_enabled: bool,
         local_allowed: bool,
+        path: Option<PathBuf>,
     ) -> Result<(), DaemonError> {
         use neuronedge_os_crypto_traits::StreamingHasher;
         let signer = m.signer_key_id().to_owned();
@@ -287,8 +326,10 @@ impl CapabilityHost {
         let pack =
             verify_capability_pack(m, &signer, root, &FipsEd25519Verifier).map_err(|_| Denied)?;
         let m = pack.manifest();
-        if matches!(m.pack_id().as_str(), "cap-browser" | "cap-actuation-ros")
-            && m.risk_class() != CapabilityRiskClass::SideEffecting
+        if matches!(
+            m.pack_id().as_str(),
+            "cap-browser" | "cap-actuation-ros" | "cap-defense-honeypot"
+        ) && m.risk_class() != CapabilityRiskClass::SideEffecting
         {
             return Err(Denied);
         }
@@ -326,6 +367,16 @@ impl CapabilityHost {
         let mut state = self.state.lock().map_err(|_| Denied)?;
         if summary.pack_id == "cap-actuation-ros" && state.activation.is_some() {
             return Err(Denied);
+        }
+        if summary.pack_id == "cap-defense-honeypot" {
+            if state
+                .packs
+                .get(&summary.pack_id)
+                .is_some_and(|(_, s)| s.enabled)
+            {
+                return Err(Denied);
+            }
+            state.honeypot = path.map(|path| (path, m.binary_sha256()));
         }
         state.challenges.remove(&summary.pack_id);
         state.packs.insert(summary.pack_id.clone(), (pack, summary));
@@ -453,8 +504,20 @@ impl CapabilityHost {
                     .stop_all_motion_envelopes(task_runtime_core::motion::StopReason::PackDisabled);
             }
         }
+        let summary = summary.clone();
+        drop(state);
+        if id == "cap-defense-honeypot" {
+            if let Some(d) = self
+                .observer
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .and_then(|o| o.daemon())
+            {
+                d.disable_sinkholes();
+            }
+        }
         self.audit("capability_disable", uid, id, None, "disabled")?;
-        Ok(summary.clone())
+        Ok(summary)
     }
     /// Serialize verification, durable counter advancement and activation.
     pub fn enable(

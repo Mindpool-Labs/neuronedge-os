@@ -3,6 +3,8 @@
 #![deny(missing_docs)]
 #![doc = "NeuronEdge OS policy core."]
 extern crate alloc;
+/// Inspect canonical action bytes with the same inspector used during replay.
+pub use neuronedge_os_types::inspect_action;
 /// action record.
 pub mod action_record;
 pub use action_record::*;
