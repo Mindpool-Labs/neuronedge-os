@@ -271,6 +271,7 @@ fn entry(e: &SerializedReceiptEntry) -> Result<LedgerReceiptEntry, Malformed> {
                 session_id,
                 task_id,
             },
+            SerializedSubject::Tenant { tenant_id } => ReceiptSubject::Tenant { tenant_id },
         };
         let kind = match (&e.defense, e.kind.as_str()) {
             (Some(d), "defense_event") => ReceiptKindV2::DefenseEvent {

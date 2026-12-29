@@ -110,6 +110,7 @@ struct Tls13ConnectorClient {
 /// Policy and trust anchors are fixed at construction.
 #[derive(Debug)]
 pub struct EgressBroker {
+    checks: crate::tripwire::Checks,
     registry: ConnectorRegistry,
     vault: Arc<SecretVault>,
     client: Tls13ConnectorClient,
@@ -120,6 +121,22 @@ pub struct EgressBroker {
     pub(crate) close_write_half: bool,
 }
 impl EgressBroker {
+    /// Share a session detector with credential issuance.
+    pub fn with_tripwire(mut self, tripwire: Arc<crate::PlaceholderTripwire>) -> Self {
+        self.checks.detector = Some(tripwire);
+        self
+    }
+    /// Use tenant-specific dispatch controls.
+    pub fn with_defense_policy(mut self, policy: Arc<dyn crate::DefensePolicyLookup>) -> Self {
+        self.checks.policy = policy;
+        self
+    }
+    /// Receive metadata about blocked requests.
+    pub fn with_tripwire_observer(mut self, observer: Arc<dyn crate::TripwireObserver>) -> Self {
+        self.checks.observer = observer;
+        self
+    }
+
     /// Configure a broker at process startup.
     pub fn new(
         registry: ConnectorRegistry,
@@ -151,6 +168,7 @@ impl EgressBroker {
     ) -> Self {
         SecretRegistry::install_panic_wipe_hook();
         Self {
+            checks: crate::tripwire::Checks::new(vault.tripwire().cloned()),
             registry,
             vault,
             fence,
@@ -200,9 +218,6 @@ impl EgressBroker {
         {
             return Err(RequestDenied);
         }
-        let clock = &self.vault.clock;
-        let now = clock.now_ms()?;
-        let record_digest = r.digest(&FipsHasher).map_err(|_| RequestDenied)?;
         let c = self
             .registry
             .0
@@ -213,6 +228,45 @@ impl EgressBroker {
             .get(&req.operation_name)
             .ok_or(RequestDenied)?;
         http::validate(&req, op)?;
+        let clock = &self.vault.clock;
+        let now = clock.now_ms()?;
+        let mut fields = vec![req.route.as_bytes(), req.body.as_slice()];
+        for (name, value) in &req.headers {
+            fields.extend([name.as_bytes(), value.as_bytes()]);
+        }
+        self.vault.sweep(now);
+        {
+            let secrets = self
+                .vault
+                .outbound_secrets(&r.tenant_id, &r.session_id, now)?;
+            let targets = secrets.iter().map(|v| v.as_slice()).collect::<Vec<_>>();
+            let outbound_error = |error| match error {
+                SecretEchoDetected => PlaceholderTripwireTriggered,
+                other => other,
+            };
+            if self
+                .checks
+                .policy
+                .policy_for_tenant(&r.tenant_id)
+                .placeholder_tripwire_enabled
+            {
+                self.checks
+                    .inspect(
+                        &self.fence,
+                        &r.tenant_id,
+                        &r.session_id,
+                        task_id,
+                        &req.connector_id,
+                        (&fields, &targets),
+                    )
+                    .map_err(outbound_error)?;
+            } else {
+                for field in fields {
+                    SecretScrubber::check(field, &targets).map_err(outbound_error)?;
+                }
+            }
+        }
+        let record_digest = r.digest(&FipsHasher).map_err(|_| RequestDenied)?;
         if permit.action_id() != &r.action_id
             || r.destination.as_str() != format!("{}/{}", c.canonical_host, c.port)
             || r.method != req.method.wire()
@@ -376,16 +430,8 @@ impl EgressBroker {
                     secrets.push(s)
                 }
             }
-            // Always acquire multiple secret locks in the same order.
-            secrets.sort_by_key(Arc::as_ptr);
-            let guards = secrets
-                .iter()
-                .map(|s| s.lock().map_err(|_| CredentialDenied))
-                .collect::<Result<Vec<_>, _>>()?;
-            if guards.iter().any(|s| s.is_empty()) {
-                return Err(CredentialDenied);
-            }
-            let slices = guards.iter().map(|s| s.as_slice()).collect::<Vec<_>>();
+            let snapshot = SecretVault::snapshot(&secrets)?;
+            let slices = snapshot.iter().map(|s| s.as_slice()).collect::<Vec<_>>();
             SecretScrubber::check(&response.head, &slices)?;
             let fields = if response.no_content {
                 Default::default()

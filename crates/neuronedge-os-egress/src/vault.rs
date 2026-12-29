@@ -2,13 +2,15 @@
 use crate::{
     BrokerClock, CredentialSlot,
     EgressError::{self, CredentialDenied},
-    SystemClock,
+    PlaceholderTripwire, SystemClock,
 };
 use neuronedge_os_crypto_traits::{Csprng, SecretBytes};
 use neuronedge_os_policy::CredentialScope;
-use neuronedge_os_types::{GrantId, SecretRef, SessionId, TenantId, TimestampMs};
+use neuronedge_os_types::{
+    GrantId, SecretRef, SessionId, TenantId, TimestampMs, WorkspaceStorageId,
+};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, Once, OnceLock, Weak,
@@ -171,9 +173,30 @@ pub struct CallScope {
     /// Rotation version.
     pub credential_version: u64,
 }
+// Keep the vault's copy in erasable storage. Pad both sides of lookup
+// to the maximum wire length accepted by SecretRef.
+struct StoredHandle(Zeroizing<[u8; 142]>);
+impl StoredHandle {
+    fn new(value: &SecretRef) -> Self {
+        let mut padded = Zeroizing::new([0; 142]);
+        let bytes = value.as_str().as_bytes();
+        padded[..bytes.len()].copy_from_slice(bytes);
+        Self(padded)
+    }
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0[..])
+            .unwrap_or_default()
+            .trim_end_matches('\0')
+    }
+}
+impl std::fmt::Debug for StoredHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StoredHandle([REDACTED])")
+    }
+}
 #[derive(Debug)]
 struct Binding {
-    key: SecretRef,
+    key: StoredHandle,
     meta: SecretBindingMeta,
     bytes: Shared,
     consumed: bool,
@@ -184,12 +207,24 @@ pub struct ZeroizedLease(pub(crate) Shared);
 #[derive(Debug, Default)]
 struct State {
     entries: Vec<Binding>,
+    // Keep teardown ownership only while a decoy outlives its credential.
+    decoy_sessions: BTreeSet<Session>,
     failures: BTreeMap<Session, u8>,
 }
 impl State {
-    fn sweep(&mut self, now: TimestampMs) {
+    fn sweep(&mut self, now: TimestampMs, tripwire: Option<&PlaceholderTripwire>) {
+        if let Some(tw) = tripwire {
+            self.decoy_sessions.retain(|(t, s)| tw.has_decoy(t, s));
+        }
         self.entries.retain(|b| {
             if b.meta.expires_at_ms <= now || (b.consumed && Arc::strong_count(&b.bytes) == 1) {
+                if let Some(tw) = tripwire {
+                    tw.retire_placeholder(&b.meta.tenant_id, &b.meta.session_id, b.key.as_str());
+                    if tw.has_decoy(&b.meta.tenant_id, &b.meta.session_id) {
+                        self.decoy_sessions
+                            .insert((b.meta.tenant_id.clone(), b.meta.session_id.clone()));
+                    }
+                }
                 b.bytes.wipe();
                 false
             } else {
@@ -209,6 +244,7 @@ pub struct SecretVault {
     pub(crate) clock: Arc<dyn BrokerClock>,
     state: Mutex<State>,
     lookups: AtomicUsize,
+    tripwire: Option<Arc<PlaceholderTripwire>>,
 }
 impl Default for SecretVault {
     fn default() -> Self {
@@ -216,10 +252,65 @@ impl Default for SecretVault {
             clock: Arc::new(SystemClock),
             state: Mutex::default(),
             lookups: AtomicUsize::default(),
+            tripwire: Some(Arc::default()),
         }
     }
 }
 impl SecretVault {
+    /// Register every issued reference with this detector.
+    pub fn with_tripwire(tripwire: Arc<PlaceholderTripwire>) -> Self {
+        let mut vault = Self::default();
+        vault.tripwire = Some(tripwire);
+        vault
+    }
+    /// Return the detector shared with dispatchers.
+    pub fn tripwire(&self) -> Option<&Arc<PlaceholderTripwire>> {
+        self.tripwire.as_ref()
+    }
+    /// Erase expired or consumed entries and retire their references.
+    pub fn sweep(&self, now: TimestampMs) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sweep(now, self.tripwire.as_deref());
+    }
+    pub(crate) fn outbound_secrets(
+        &self,
+        t: &TenantId,
+        s: &SessionId,
+        now: TimestampMs,
+    ) -> Result<Vec<Zeroizing<Vec<u8>>>, EgressError> {
+        let linked = self
+            .tripwire
+            .as_ref()
+            .and_then(|tw| tw.linked_session(t, s));
+        let secrets = self
+            .state
+            .lock()
+            .map_err(|_| CredentialDenied)?
+            .entries
+            .iter()
+            .filter(|b| {
+                &b.meta.tenant_id == t
+                    && (&b.meta.session_id == s || linked.as_ref() == Some(&b.meta.session_id))
+                    && now < b.meta.expires_at_ms
+            })
+            .map(|b| b.bytes.clone())
+            .collect::<Vec<_>>();
+        Self::snapshot(&secrets)
+    }
+    pub(crate) fn snapshot(secrets: &[Shared]) -> Result<Vec<Zeroizing<Vec<u8>>>, EgressError> {
+        secrets
+            .iter()
+            .map(|secret| {
+                let guard = secret.lock()?;
+                if guard.is_empty() {
+                    return Err(CredentialDenied);
+                }
+                Ok(Zeroizing::new(guard.as_slice().to_vec()))
+            })
+            .collect()
+    }
     /// Number of resolution attempts.
     pub fn lookup_count(&self) -> usize {
         self.lookups.load(Ordering::Relaxed)
@@ -232,10 +323,21 @@ impl SecretVault {
         secret: SecretBytes,
         csprng: &dyn Csprng,
     ) -> Result<SecretRef, EgressError> {
+        self.issue_live_placeholder_in_workspace(confinement, meta, None, secret, csprng)
+    }
+    /// Issue a confined credential with optional workspace retention.
+    pub fn issue_live_placeholder_in_workspace(
+        &self,
+        confinement: &neuronedge_os_sandbox::ConfinementReport,
+        meta: SecretBindingMeta,
+        workspace_storage_id: Option<WorkspaceStorageId>,
+        secret: SecretBytes,
+        csprng: &dyn Csprng,
+    ) -> Result<SecretRef, EgressError> {
         if !confinement.live_credentials_permitted() {
             return Err(EgressError::LiveCredentialsNotPermitted);
         }
-        self.issue(meta, secret, csprng)
+        self.issue(meta, workspace_storage_id, secret, csprng)
     }
     /// Issue a fixed, public test value for uncredentialed preview.
     /// This entry point cannot import caller-supplied credential bytes.
@@ -244,8 +346,18 @@ impl SecretVault {
         meta: SecretBindingMeta,
         csprng: &dyn Csprng,
     ) -> Result<SecretRef, EgressError> {
+        self.issue_synthetic_placeholder_in_workspace(meta, None, csprng)
+    }
+    /// Issue a preview reference with optional workspace retention.
+    pub fn issue_synthetic_placeholder_in_workspace(
+        &self,
+        meta: SecretBindingMeta,
+        workspace_storage_id: Option<WorkspaceStorageId>,
+        csprng: &dyn Csprng,
+    ) -> Result<SecretRef, EgressError> {
         self.issue(
             meta,
+            workspace_storage_id,
             SecretBytes::new(b"NE_SYNTHETIC_PREVIEW".to_vec()),
             csprng,
         )
@@ -257,7 +369,7 @@ impl SecretVault {
         secret: SecretBytes,
         csprng: &dyn Csprng,
     ) -> Result<SecretRef, EgressError> {
-        self.issue(meta, secret, csprng)
+        self.issue(meta, None, secret, csprng)
     }
     #[cfg(test)]
     pub(crate) fn counts(&self) -> Result<(usize, usize), EgressError> {
@@ -267,6 +379,7 @@ impl SecretVault {
     fn issue(
         &self,
         meta: SecretBindingMeta,
+        workspace_storage_id: Option<WorkspaceStorageId>,
         secret: SecretBytes,
         csprng: &dyn Csprng,
     ) -> Result<SecretRef, EgressError> {
@@ -290,9 +403,19 @@ impl SecretVault {
             write!(&mut *text, "{b:02x}").map_err(|_| CredentialDenied)?;
         }
         let key = SecretRef::parse(&text).map_err(|_| CredentialDenied)?;
+        let stored = StoredHandle::new(&key);
+        SecretRegistry::install_panic_wipe_hook();
+        let bytes = SecretRegistry::global().register(secret);
+        let tw = self.tripwire.as_ref().ok_or(CredentialDenied)?;
+        let prepared = tw.prepare(
+            &meta.session_id,
+            workspace_storage_id,
+            &text,
+            Some((Arc::downgrade(&bytes), meta.expires_at_ms)),
+        )?;
         let mut state = self.state.lock().map_err(|_| CredentialDenied)?;
         let now = self.clock.now_ms()?;
-        state.sweep(now);
+        state.sweep(now, self.tripwire.as_deref());
         if now >= meta.expires_at_ms
             || state
                 .entries
@@ -302,14 +425,16 @@ impl SecretVault {
                 })
                 .count()
                 >= 256
-            || state.entries.iter().any(|b| b.key == key)
+            || state
+                .entries
+                .iter()
+                .any(|b| bool::from(b.key.0.ct_eq(&stored.0[..])))
         {
             return Err(CredentialDenied);
         }
-        SecretRegistry::install_panic_wipe_hook();
-        let bytes = SecretRegistry::global().register(secret);
+        tw.register(&meta.tenant_id, prepared)?;
         state.entries.push(Binding {
-            key: key.clone(),
+            key: stored,
             meta,
             bytes,
             consumed: false,
@@ -320,7 +445,7 @@ impl SecretVault {
     pub fn revoke_session(&self, t: &TenantId, s: &SessionId) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(now) = self.clock.now_ms() {
-            state.sweep(now);
+            state.sweep(now, self.tripwire.as_deref());
         }
         state.entries.retain(|b| {
             if &b.meta.tenant_id == t && &b.meta.session_id == s {
@@ -330,6 +455,10 @@ impl SecretVault {
                 true
             }
         });
+        if let Some(tw) = &self.tripwire {
+            tw.retire_session(t, s);
+        }
+        state.decoy_sessions.remove(&(t.clone(), s.clone()));
         state.failures.remove(&(t.clone(), s.clone()));
     }
     /// Check every padded handle before examining the selected binding.
@@ -341,14 +470,15 @@ impl SecretVault {
     ) -> Result<ZeroizedLease, EgressError> {
         self.lookups.fetch_add(1, Ordering::Relaxed);
         let mut state = self.state.lock().map_err(|_| CredentialDenied)?;
-        state.sweep(now);
+        state.sweep(now, self.tripwire.as_deref());
         let session = (c.tenant_id.clone(), c.session_id.clone());
         if state.failures.get(&session).copied().unwrap_or_default() >= 5 {
             return Err(CredentialDenied);
         }
+        let key = StoredHandle::new(key);
         let mut index = u64::MAX;
         for (i, b) in state.entries.iter().enumerate() {
-            index = u64::conditional_select(&index, &(i as u64), b.key.ct_eq(key));
+            index = u64::conditional_select(&index, &(i as u64), b.key.0.ct_eq(&key.0[..]));
         }
         if let Some(b) = state.entries.get_mut(index as usize) {
             let m = &b.meta;
@@ -383,24 +513,36 @@ impl SecretVault {
         t: &TenantId,
         s: &SessionId,
     ) -> Result<Vec<Shared>, EgressError> {
+        let linked = self
+            .tripwire
+            .as_ref()
+            .and_then(|tw| tw.linked_session(t, s));
         let mut state = self.state.lock().map_err(|_| CredentialDenied)?;
-        state.sweep(self.clock.now_ms()?);
+        state.sweep(self.clock.now_ms()?, self.tripwire.as_deref());
         Ok(state
             .entries
             .iter()
-            .filter(|b| &b.meta.tenant_id == t && &b.meta.session_id == s)
+            .filter(|b| {
+                &b.meta.tenant_id == t
+                    && (&b.meta.session_id == s || linked.as_ref() == Some(&b.meta.session_id))
+            })
             .map(|b| b.bytes.clone())
             .collect())
     }
 }
 impl Drop for SecretVault {
     fn drop(&mut self) {
-        for b in &self
-            .state
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .entries
-        {
+        let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        if let Some(tw) = &self.tripwire {
+            for (t, s) in &state.decoy_sessions {
+                tw.retire_decoys(t, s);
+            }
+        }
+        for b in &state.entries {
+            if let Some(tw) = &self.tripwire {
+                tw.retire_decoys(&b.meta.tenant_id, &b.meta.session_id);
+                tw.retire_placeholder(&b.meta.tenant_id, &b.meta.session_id, b.key.as_str());
+            }
             b.bytes.revoke();
         }
     }

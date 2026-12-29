@@ -41,6 +41,8 @@ rustls.workspace = true
 rustls-native-certs.workspace = true
 serde = { workspace = true, features = ["std"] }
 serde_json.workspace = true
+toml = "1"
+rusqlite = "0.41"
 thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true

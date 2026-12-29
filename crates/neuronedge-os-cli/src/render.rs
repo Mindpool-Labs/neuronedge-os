@@ -346,8 +346,67 @@ pub(crate) fn operator(payload: &neuronedge_osd::ipc::ResponsePayload) -> String
             ("Target", a.normalized_target.clone()),
             ("Canonical action", a.canonical_action.to_string()),
             ("canonical_digest", a.canonical_digest.clone()),
+            (
+                "taint_classes",
+                a.taint_classes
+                    .iter()
+                    .map(|c| c.wire())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
+            ("taint_set_digest", a.taint_set_digest.clone()),
+            ("defense_policy_digest", a.defense_policy_digest.clone()),
+            ("stale_inspection", yes(a.stale_inspection)),
             ("Nonce", a.nonce.clone()),
             ("Expires", a.expires_at.clone()),
+        ]),
+        DefenseStatus(p) => lines(&[
+            ("tenant_id", p.tenant_id.as_str().into()),
+            ("policy", p.effective_policy_digest.clone()),
+            ("revision", p.policy_revision.to_string()),
+            (
+                "task_id",
+                p.task_id
+                    .as_ref()
+                    .map_or(String::new(), |id| id.as_str().into()),
+            ),
+            (
+                "taint_classes",
+                p.task_taint_classes
+                    .as_ref()
+                    .map_or(String::new(), |classes| {
+                        classes
+                            .iter()
+                            .map(|c| c.wire())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    }),
+            ),
+            (
+                "taint_set_digest",
+                p.task_taint_set_digest.clone().unwrap_or_default(),
+            ),
+            (
+                "lane_scrub_hits",
+                p.lane_scrub_hits.map_or(String::new(), |n| n.to_string()),
+            ),
+        ]),
+        DefensePolicyApplied(p) => lines(&[
+            ("tenant_id", p.tenant_id.as_str().into()),
+            ("policy", p.effective_policy_digest.clone()),
+            ("revision", p.policy_revision.to_string()),
+        ]),
+        DefensePolicyChallenge(p) => lines(&[
+            ("challenge_id", p.challenge_id.clone()),
+            ("tenant_id", p.tenant_id.as_str().into()),
+            ("old_policy_digest", p.old_policy_digest.clone()),
+            ("new_policy_digest", p.new_policy_digest.clone()),
+            ("policy_revision", p.policy_revision.to_string()),
+            ("nonce", p.nonce.clone()),
+            ("expires_at_ms", p.expires_at_ms.to_string()),
+            ("ledger_id", p.ledger_id.clone()),
+            ("database_epoch", p.database_epoch.clone()),
+            ("challenge_hex", p.challenge_hex.clone()),
         ]),
         ApprovalList { approvals } => {
             let mut out = format!("Pending approvals  {}\n", approvals.len());

@@ -128,11 +128,11 @@ impl UnixSocketServer {
                 SlotPermit::Ordinary(pair)
             } else if plane == SocketPlane::Agent {
                 let frame = encode(&crate::DaemonError::Denied.into())?;
-                let _ = timeout(Duration::from_millis(50), async {
+                tasks.spawn(async move {
+                    tokio::time::sleep(AGENT_DENIAL_FLOOR).await;
                     let mut stream = stream;
-                    stream.write_all(&frame).await
-                })
-                .await;
+                    let _ = timeout(Duration::from_millis(50), stream.write_all(&frame)).await;
+                });
                 continue;
             } else if !daemon.is_runtime_admin(uid).await {
                 continue;
@@ -199,6 +199,8 @@ fn error(code: &str) -> DaemonResponse {
         message: "IPC frame refused".into(),
     }
 }
+/// Minimum processing time for all negative agent replies.
+pub const AGENT_DENIAL_FLOOR: Duration = Duration::from_millis(25);
 async fn connection(
     plane: SocketPlane,
     mut stream: UnixStream,
@@ -233,6 +235,7 @@ async fn connection(
         Ok::<_, io::Error>(())
     })
     .await??;
+    let started = tokio::time::Instant::now();
     frame.truncate(used);
     let response = if frame.len() > MAX_IPC_FRAME_BYTES || frame.last() != Some(&b'\n') {
         error(if frame.len() >= MAX_IPC_FRAME_BYTES {
@@ -275,25 +278,28 @@ async fn connection(
             Err(_) => error("invalid_request"),
         }
     };
-    let frame = encode_for(plane, &response)?;
+    let (frame, denied) = encode_for(plane, &response)?;
+    if plane == SocketPlane::Agent && denied {
+        tokio::time::sleep_until(started + AGENT_DENIAL_FLOOR).await;
+    }
     timeout(DEADLINE, stream.write_all(&frame)).await??;
     Ok(())
 }
 pub(crate) fn encode(response: &DaemonResponse) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
-    encode_for(SocketPlane::Operator, response)
+    encode_for(SocketPlane::Operator, response).map(|(frame, _)| frame)
 }
 fn encode_for(
     plane: SocketPlane,
     response: &DaemonResponse,
-) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
+) -> io::Result<(zeroize::Zeroizing<Vec<u8>>, bool)> {
     if plane == SocketPlane::Agent && matches!(response, DaemonResponse::Err { .. }) {
-        return encode(&crate::DaemonError::Denied.into());
+        return Ok((encode(&crate::DaemonError::Denied.into())?, true));
     }
     let mut frame = zeroize::Zeroizing::new(vec![0; MAX_IPC_FRAME_BYTES]);
     let mut output = io::Cursor::new(&mut frame[..MAX_IPC_FRAME_BYTES - 1]);
     if serde_json::to_writer(&mut output, &response).is_err() {
         if plane == SocketPlane::Agent {
-            return encode(&crate::DaemonError::Denied.into());
+            return Ok((encode(&crate::DaemonError::Denied.into())?, true));
         }
         frame = zeroize::Zeroizing::new(serde_json::to_vec(&error("frame_too_large"))?);
     } else {
@@ -301,7 +307,7 @@ fn encode_for(
         frame.truncate(n);
     }
     frame.push(b'\n');
-    Ok(frame)
+    Ok((frame, matches!(response, DaemonResponse::Err { .. })))
 }
 
 /// Independently bounded operator and agent listeners.

@@ -52,6 +52,18 @@ impl FencedEgressBroker<'_> {
         record: &neuronedge_os_policy::ImmutableActionRecord,
         attestation: Option<&neuronedge_os_types::AttestationBinding>,
     ) -> Result<TypedCallResponse> {
+        self.execute_typed_call_checked(permit, record, attestation, None, || Ok(()))
+            .await
+    }
+    /// Revalidate host authority at the last point before sending.
+    pub async fn execute_typed_call_checked(
+        &self,
+        permit: &neuronedge_os_receipts::DispatchPermit,
+        record: &neuronedge_os_policy::ImmutableActionRecord,
+        attestation: Option<&neuronedge_os_types::AttestationBinding>,
+        task: Option<&neuronedge_os_types::TaskId>,
+        check: impl FnOnce() -> std::result::Result<(), neuronedge_os_egress::EgressError>,
+    ) -> Result<TypedCallResponse> {
         let _guard = self.execution.admit_call().await?;
         if self.used.swap(true, Ordering::SeqCst)
             || self.deadline.is_some_and(DispatchDeadline::expired)
@@ -78,7 +90,7 @@ impl FencedEgressBroker<'_> {
         let call = self.broker.execute_typed_call_fenced(
             permit,
             record,
-            None,
+            task,
             request,
             attestation,
             || {
@@ -87,6 +99,7 @@ impl FencedEgressBroker<'_> {
                 {
                     return Err(neuronedge_os_egress::EgressError::RequestDenied);
                 }
+                check()?;
                 sending.store(true, Ordering::Release);
                 Ok(())
             },
@@ -96,7 +109,7 @@ impl FencedEgressBroker<'_> {
         tokio::select! {
             biased;
             result = call => result.map_err(|err| match err {
-                neuronedge_os_egress::EgressError::OutcomeUnknownAfterSend => {
+                neuronedge_os_egress::EgressError::OutcomeUnknownAfterSend | neuronedge_os_egress::EgressError::SecretEchoDetected => {
                     PosixLaneError::OutcomeUnknownAfterSend
                 }
                 _ => Denied,

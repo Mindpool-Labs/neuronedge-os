@@ -4,7 +4,8 @@
 //! they NEVER authorize approvals, grant issuance, or enabling side-effecting capability packs.
 
 use neuronedge_os_types::{
-    BootSessionEpoch, ContainmentDisposition, DataClass, EndpointId, SessionId, TaskId, TenantId,
+    BootSessionEpoch, ContainmentDisposition, DataClass, DefensePolicyV1, EndpointId, SessionId,
+    TaintClass, TaskId, TenantId,
 };
 use serde::{Deserialize, Serialize};
 use task_runtime_runtime::HardwareKeySubmission;
@@ -46,6 +47,43 @@ impl std::fmt::Debug for RedactedText {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DaemonRequest {
+    /// Operator request for DefenseStatus.
+    DefenseStatus {
+        /// Tenant id.
+        tenant_id: TenantId,
+        /// Task id.
+        #[serde(default)]
+        task_id: Option<TaskId>,
+    },
+    /// Operator request for DefensePolicyTighten.
+    DefensePolicyTighten {
+        /// Tenant id.
+        tenant_id: TenantId,
+        /// Policy.
+        policy: DefensePolicyV1,
+    },
+    /// Operator request for DefensePolicyChallenge.
+    DefensePolicyChallenge {
+        /// Tenant id.
+        tenant_id: TenantId,
+        /// Policy.
+        policy: DefensePolicyV1,
+        /// Ttl ms.
+        #[serde(default)]
+        ttl_ms: Option<u64>,
+    },
+    /// Operator request for RelaxDefensePolicy.
+    RelaxDefensePolicy {
+        /// Tenant id.
+        tenant_id: TenantId,
+        /// Challenge id.
+        challenge_id: String,
+        /// Policy.
+        policy: DefensePolicyV1,
+        /// Hardware assertion.
+        hardware_assertion: HardwareKeySubmission,
+    },
+
     /// Open session.
     OpenSession {
         /// Tenant id.
@@ -248,6 +286,10 @@ impl DaemonRequest {
             Self::CloseSession { .. } => "CloseSession",
             Self::ContainSession { .. } => "ContainSession",
             Self::ApprovalList { .. } => "ApprovalList",
+            Self::DefenseStatus { .. } => "DefenseStatus",
+            Self::DefensePolicyTighten { .. } => "DefensePolicyTighten",
+            Self::DefensePolicyChallenge { .. } => "DefensePolicyChallenge",
+            Self::RelaxDefensePolicy { .. } => "RelaxDefensePolicy",
             Self::ApprovalInspect { .. } => "ApprovalInspect",
             Self::ApprovalDeny { .. } => "ApprovalDeny",
             Self::TaskCreate { .. } => "TaskCreate",
@@ -300,6 +342,13 @@ pub enum DaemonResponse {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum ResponsePayload {
+    /// Operator response for DefenseStatus.
+    DefenseStatus(DefenseStatusPayload),
+    /// Operator response for DefensePolicyApplied.
+    DefensePolicyApplied(DefensePolicyAppliedPayload),
+    /// Operator response for DefensePolicyChallenge.
+    DefensePolicyChallenge(DefensePolicyChallengePayload),
+
     /// Session opened.
     SessionOpened {
         /// Tenant id.
@@ -732,10 +781,78 @@ pub struct PendingApprovalSummary {
     /// Expires at.
     pub expires_at: String,
 }
+/// Operator evidence for DefenseStatus.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DefenseStatusPayload {
+    /// Tenant id.
+    pub tenant_id: TenantId,
+    /// Policy.
+    pub policy: DefensePolicyV1,
+    /// Effective policy digest.
+    pub effective_policy_digest: String,
+    /// Policy revision.
+    pub policy_revision: u64,
+    /// Task id.
+    pub task_id: Option<TaskId>,
+    /// Task taint classes.
+    pub task_taint_classes: Option<Vec<TaintClass>>,
+    /// Task taint set digest.
+    pub task_taint_set_digest: Option<String>,
+    /// Lane scrub hits.
+    pub lane_scrub_hits: Option<u64>,
+}
+/// Operator evidence for DefensePolicyApplied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DefensePolicyAppliedPayload {
+    /// Tenant id.
+    pub tenant_id: TenantId,
+    /// Policy.
+    pub policy: DefensePolicyV1,
+    /// Effective policy digest.
+    pub effective_policy_digest: String,
+    /// Policy revision.
+    pub policy_revision: u64,
+}
+/// Operator evidence for DefensePolicyChallenge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DefensePolicyChallengePayload {
+    /// Challenge id.
+    pub challenge_id: String,
+    /// Tenant id.
+    pub tenant_id: TenantId,
+    /// Old policy digest.
+    pub old_policy_digest: String,
+    /// New policy digest.
+    pub new_policy_digest: String,
+    /// Policy revision.
+    pub policy_revision: u64,
+    /// Nonce.
+    pub nonce: String,
+    /// Expires at ms.
+    pub expires_at_ms: i64,
+    /// Ledger id.
+    pub ledger_id: String,
+    /// Database epoch.
+    pub database_epoch: String,
+    /// Challenge hex.
+    pub challenge_hex: String,
+}
 /// ApprovalInspectPayload on the local socket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovalInspectPayload {
+    /// Taint classes.
+    pub taint_classes: Vec<TaintClass>,
+    /// Taint set digest.
+    pub taint_set_digest: String,
+    /// Defense policy digest.
+    pub defense_policy_digest: String,
+    /// Stale inspection.
+    pub stale_inspection: bool,
+
     /// Approval id.
     pub approval_id: String,
     /// Org id.
@@ -856,5 +973,10 @@ pub enum SerializedSubject {
         session_id: SessionId,
         /// Task id.
         task_id: TaskId,
+    },
+    /// Tenant.
+    Tenant {
+        /// Tenant id.
+        tenant_id: TenantId,
     },
 }

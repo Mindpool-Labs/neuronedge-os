@@ -10,6 +10,8 @@ mod http;
 pub mod inference_relay;
 pub use inference_relay::*;
 pub mod scrubber;
+pub mod tripwire;
+pub use tripwire::*;
 pub mod vault;
 pub use broker::*;
 pub use connector::*;
@@ -45,6 +47,10 @@ pub enum EgressError {
     ResponseTooLarge,
     /// Potential credential disclosure.
     SecretEchoDetected,
+    /// The sender exposed a live placeholder or decoy before dispatch.
+    PlaceholderTripwireTriggered,
+    /// A different session or a retired reference supplied the matching fingerprint.
+    ForeignPlaceholderDetected,
     /// DNS, TCP or TLS failure.
     Transport,
 }

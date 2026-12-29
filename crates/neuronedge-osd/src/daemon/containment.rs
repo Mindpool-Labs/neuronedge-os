@@ -12,7 +12,7 @@ fn status(name: &str, configured: bool, success: bool) -> SubsystemContainmentSt
         success,
     }
 }
-fn alias(task: &TaskId) -> Result<SessionId, DaemonError> {
+pub(super) fn alias(task: &TaskId) -> Result<SessionId, DaemonError> {
     SessionId::parse(&format!(
         "sess_{}",
         task.as_str().split_once('_').ok_or(Denied)?.1
@@ -31,7 +31,12 @@ impl NeuronEdgeOsDaemon {
             .or_insert(Tombstone { owner, admin: true });
     }
 
-    fn stop(&self, t: &TenantId, task: &TaskId, s: &SessionId) -> Result<SessionId, DaemonError> {
+    pub(super) fn stop(
+        &self,
+        t: &TenantId,
+        task: &TaskId,
+        s: &SessionId,
+    ) -> Result<SessionId, DaemonError> {
         let derived = alias(task)?;
         let id = Id::parse(task.as_str()).map_err(|_| Denied)?;
         self.broker
@@ -59,6 +64,7 @@ impl NeuronEdgeOsDaemon {
 
     async fn drain_session(&self, t: &TenantId, s: &SessionId) -> Vec<SubsystemContainmentStatus> {
         self.vault.revoke_session(t, s);
+        let detached = self.detach_all(t, s).await.is_ok();
         let kv = self.drain_inference(t, s);
         let a = async {
             if let Some(l) = &self.lane_a {
@@ -82,10 +88,10 @@ impl NeuronEdgeOsDaemon {
             ),
             status("lane_a", self.lane_a.is_some(), true),
             status("lane_b", self.lane_b.is_some(), b),
-            status("vault", true, true),
+            status("vault", true, detached),
         ]
     }
-    async fn drain_pair(
+    pub(super) async fn drain_pair(
         &self,
         t: &TenantId,
         s: &SessionId,

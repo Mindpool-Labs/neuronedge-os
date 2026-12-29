@@ -212,8 +212,8 @@ fn browser_guest() {
         &mut socket,
         &GuestEvent::ExecResult {
             exit_code: 0,
-            stdout: vec![],
-            stderr: vec![],
+            stdout: args[args.len() - 3].as_bytes().to_vec(),
+            stderr: args[args.len() - 3].as_bytes().to_vec(),
             duration_ms: 1,
         },
     );
@@ -236,7 +236,38 @@ async fn live_signed_pack_and_held_mutation() {
         timeout: Duration::from_secs(8),
         max_output_bytes: 4096,
     }));
-    let d = Arc::new(NeuronEdgeOsDaemon::start(cfg).unwrap());
+    let d = Arc::new(
+        NeuronEdgeOsDaemon::build(cfg, |store, a, c| {
+            crate::tests::configure_workflow(
+                dir.path(),
+                store,
+                a,
+                c,
+                task_runtime_adapters::fakes::target::Script::Accept,
+            );
+            crate::defense_control_plane::roles(dir.path());
+        })
+        .unwrap(),
+    );
+    d.runtime()
+        .create_task(
+            &task_runtime_runtime::runtime::Principal { uid: 90001 },
+            crate::tests::create_request(1),
+        )
+        .await
+        .unwrap();
+    let task = TaskId::parse(crate::tests::task_id(1).as_str()).unwrap();
+    let real = crate::defense_control_plane::mint(&d, 1).await;
+    let real_token = d.issue_session_decoy(&tenant(1), &real, None).unwrap();
+    let token = d
+        .placeholder_tripwire()
+        .issue_decoy_placeholder(
+            &tenant(1),
+            &session(),
+            None,
+            &neuronedge_os_crypto_fips::FipsCsprng,
+        )
+        .unwrap();
     let server = UnixSocketServer::bind(&dir.path().join("ipc"), false).unwrap();
     tokio::spawn(server.serve(d.clone(), std::future::pending()));
     let path = dir.path().join("ipc");
@@ -301,6 +332,7 @@ async fn live_signed_pack_and_held_mutation() {
         matches!(request(&path,DaemonRequest::CapabilityEnable{pack_id,hardware_assertion:Some(proof(9,"approve",bytes.try_into().unwrap(),1))}).await,DaemonResponse::Ok{payload:ResponsePayload::CapabilityUpdated(p)} if p.enabled)
     );
     for mode in ["ok", "spoof", "digest", "disable"] {
+        let token = format!("{} {}", token.as_str(), real_token.as_str());
         let d = d.clone();
         let path = path.clone();
         let gate = Arc::new(BrowserCapabilityGate(Arc::new(true.into())));
@@ -323,7 +355,7 @@ async fn live_signed_pack_and_held_mutation() {
             .unwrap();
             let driver = VsockSessionDriver {
                 program: std::env::current_exe().unwrap(),
-                args: vec!["--exact".into(), "gate3::browser_guest".into(), mode.into()],
+                args: vec!["--exact".into(), "gate3::browser_guest".into(), token, mode.into()],
             };
             let id = |prefix| {
                 task_runtime_core::ids::Id::parse(&format!("{prefix}_{:032x}", 1)).unwrap()
@@ -348,7 +380,10 @@ async fn live_signed_pack_and_held_mutation() {
             );
             assert_eq!(result.is_ok(), mode == "ok", "{mode} {result:?}");
             if mode == "ok" {
-                assert_eq!(b.summaries().len(), 3)
+                assert_eq!(b.summaries().len(), 3);
+                assert!(matches!(&result,Ok(GuestEvent::ExecResult{stdout,stderr,..}) if stdout==b"[REDACTED] [REDACTED]" && stderr==b"[REDACTED] [REDACTED]"));
+                assert!(d.runtime().task_taint_classes(&id("task")).unwrap().0.contains(&TaintClass::UntrustedToolOutput));
+                assert!(!d.egress_broker().containment_fence().is_fenced(&tenant(1),None,Some(&session())));
             }
             if mode == "disable" {
                 assert!(matches!(
@@ -361,5 +396,10 @@ async fn live_signed_pack_and_held_mutation() {
         .await
         .unwrap();
     }
+    assert_eq!(d.active_task(&tenant(1), &real).unwrap(), task);
+    assert!(
+        matches!(d.handle_request(uid(),DaemonRequest::DefenseStatus{tenant_id:tenant(1),task_id:Some(task)}).await,
+        DaemonResponse::Ok{payload:ResponsePayload::DefenseStatus(status)} if status.lane_scrub_hits==Some(4))
+    );
     assert!(!gate.is_enabled(&tenant(1), &session(), "cap_browser"));
 }

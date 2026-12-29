@@ -5,11 +5,17 @@
 #![deny(missing_docs)]
 #![allow(clippy::unwrap_used)]
 pub use egress_support::ContainmentFence;
-pub use egress_support::{project_json_response, EgressError, SecretScrubber};
-pub use egress_support::{
-    AttestedInferenceRelay, RemoteAttestationEvidence, RemoteInferenceRequest,
-    MAX_INFER_PROMPT_BYTES, MAX_NEW_TOKENS,
-};
+pub use egress_support::EgressError;
+#[path = "../../neuronedge-os-egress/src/scrubber.rs"]
+mod scrubber;
+#[allow(dead_code,reason="Private detector inspection helpers are tested in the egress suite.")]
+#[path = "../../neuronedge-os-egress/src/tripwire.rs"]
+mod tripwire;
+#[path = "../../neuronedge-os-egress/src/inference_relay.rs"]
+mod inference_relay;
+pub use scrubber::*;
+pub use tripwire::*;
+pub use inference_relay::*;
 #[path = "../../neuronedge-os-egress/src/broker.rs"]
 mod broker;
 #[path = "../../neuronedge-os-egress/src/connector.rs"]

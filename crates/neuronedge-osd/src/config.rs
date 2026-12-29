@@ -149,6 +149,9 @@ impl WasmSettings {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Settings {
     #[serde(default)]
+    pub defense_policies:
+        BTreeMap<neuronedge_os_types::TenantId, neuronedge_os_types::DefensePolicyV1>,
+    #[serde(default)]
     pub operator_gid: Option<u32>,
     #[serde(default)]
     pub uid_groups: BTreeMap<u32, Vec<u32>>,
@@ -283,7 +286,9 @@ impl Settings {
 impl NeuronEdgeOsDaemonConfig {
     /// Optional `local_model` requires `path`, hex `expected_sha256`, `max_sessions`,
     /// `max_kv_bytes_per_session` and `max_seq_len`.
-    /// Parse a trusted JSON file. Seeds are paths to owner-only raw 32-byte files.
+    /// Parse trusted JSON or a file with a .toml extension. Optional
+    /// `defense_policies` entries pin the effective settings per tenant.
+    /// Seeds are paths to owner-only raw 32-byte files.
     /// Required JSON keys are `state_dir`, `checkpoint_path`, `writer_seed`,
     /// `checkpoint_seed`, `writer_key_id`, `checkpoint_key_id`, `rp_id`,
     /// `expected_origin`, `hardware_keys`, `sources_dir`, `expected_uid`,
@@ -298,11 +303,20 @@ impl NeuronEdgeOsDaemonConfig {
         let mut file = trusted_file(path)?;
         let mut bytes = Vec::new();
         std::io::Read::read_to_end(&mut file, &mut bytes)?;
-        Self::from_json(&bytes)
+        if path.extension().is_some_and(|v| v == "toml") {
+            Self::from_settings(
+                toml::from_str(std::str::from_utf8(&bytes).map_err(|_| Denied)?)
+                    .map_err(|_| Denied)?,
+            )
+        } else {
+            Self::from_json(&bytes)
+        }
     }
     /// Parse strict JSON. Only descriptors 0 through 2 are admitted by default.
     pub fn from_json(bytes: &[u8]) -> Result<Self, DaemonError> {
-        let mut settings: Settings = serde_json::from_slice(bytes).map_err(|_| Denied)?;
+        Self::from_settings(serde_json::from_slice(bytes).map_err(|_| Denied)?)
+    }
+    fn from_settings(mut settings: Settings) -> Result<Self, DaemonError> {
         let confinement_policy = ConfinementPolicy {
             expected_uid: settings.expected_uid,
             expected_gid: settings.expected_gid,
@@ -322,6 +336,7 @@ impl NeuronEdgeOsDaemonConfig {
             .map(WasmSettings::supervisor)
             .transpose()?;
         Ok(Self {
+            defense_policies: std::mem::take(&mut settings.defense_policies),
             pinned_sim_actuators: std::mem::take(&mut settings.pinned_sim_actuators),
             settings,
             confinement_policy,

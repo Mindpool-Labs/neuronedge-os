@@ -2024,3 +2024,221 @@ fn system_socket_parent_alias_requires_uid() -> Test {
     assert!(out.stderr.contains("--expected-daemon-uid"), "{out:?}");
     Ok(())
 }
+
+#[test]
+fn defense_policy_apply_requires_both_relaxation_credentials_before_io() {
+    let out = run([
+        "neuronedge-os-cli",
+        "defense",
+        "policy",
+        "apply",
+        "--tenant-id",
+        &id("org"),
+        "--policy-file",
+        "/does/not/need/to/exist",
+        "--challenge-id",
+        "challenge_1",
+        "--json",
+    ]);
+    assert_eq!(out.exit_code, EXIT_FAILURE);
+    assert!(out
+        .stderr
+        .contains("both --challenge-id and --assertion-file"));
+    assert!(out.stdout.contains("relaxation_credentials_required"));
+}
+
+#[test]
+fn defense_policy_input_refuses_a_symlink() -> Test {
+    let dir = tempfile::tempdir()?;
+    let target = dir.path().join("target.json");
+    let link = dir.path().join("policy.json");
+    std::fs::write(&target, b"{}")?;
+    std::os::unix::fs::symlink(&target, &link)?;
+    let out = run([
+        "neuronedge-os-cli",
+        "defense",
+        "policy",
+        "challenge",
+        "--tenant-id",
+        &id("org"),
+        "--policy-file",
+        link.to_str().ok_or("path")?,
+        "--json",
+    ]);
+    assert_eq!(out.exit_code, EXIT_FAILURE);
+    assert!(out.stdout.contains("policy_file_refused"));
+    assert!(!out.stderr.contains("target.json"));
+    Ok(())
+}
+
+#[test]
+fn defense_status_challenge_and_apply() -> Test {
+    use neuronedge_os_crypto_traits::Hasher;
+    use neuronedge_os_types::{DefensePolicyV1, TenantId};
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("policy");
+    let assertion = dir.path().join("assertion");
+    std::fs::write(&assertion, assertion_json().to_string())?;
+    let org = id("org");
+    let tenant = TenantId::parse(&org).map_err(err)?;
+    let digest = |p: &DefensePolicyV1| {
+        p.digest(|b| FipsHasher.sha256(b))
+            .map(|v| v.to_oags_string())
+            .map_err(err)
+    };
+    let current = DefensePolicyV1::strict_default();
+    let status = ResponsePayload::DefenseStatus(DefenseStatusPayload {
+        tenant_id: tenant.clone(),
+        policy: current.clone(),
+        effective_policy_digest: digest(&current)?,
+        policy_revision: 1,
+        task_id: None,
+        task_taint_classes: None,
+        task_taint_set_digest: None,
+        lane_scrub_hits: None,
+    });
+    let (out, req) =
+        Mock::ok(status.clone())?.run(&["defense", "status", "--tenant-id", &org, "--json"])?;
+    assert_eq!(out.exit_code, 0, "{out:?}");
+    assert_eq!(req["method"], "defense_status");
+    for threshold in [15, 35] {
+        let policy = DefensePolicyV1 {
+            friction_freeze_threshold: threshold,
+            ..current.clone()
+        };
+        std::fs::write(&file, serde_json::to_vec(&policy)?)?;
+        let mut args = vec![
+            "defense",
+            "policy",
+            "apply",
+            "--tenant-id",
+            &org,
+            "--policy-file",
+            file.to_str().ok_or("path")?,
+            "--json",
+        ];
+        if threshold > 25 {
+            let (out, _) = Mock::ok(status.clone())?.run(&args)?;
+            assert_eq!(out.exit_code, EXIT_FAILURE);
+            assert!(out.stdout.contains("relaxation_credentials_required"));
+            args[2] = "challenge";
+            let (out, req) = Mock::ok(ResponsePayload::DefensePolicyChallenge(
+                DefensePolicyChallengePayload {
+                    tenant_id: tenant.clone(),
+                    old_policy_digest: digest(&current)?,
+                    new_policy_digest: digest(&policy)?,
+                    policy_revision: 1,
+                    challenge_id: id("drc"),
+                    nonce: "ab".repeat(32),
+                    ledger_id: id("ldg"),
+                    database_epoch: id("ep"),
+                    expires_at_ms: 123,
+                    challenge_hex: "34".repeat(32),
+                },
+            ))?
+            .run(&args)?;
+            assert_eq!(req["method"], "defense_policy_challenge");
+            assert_eq!(out.exit_code, 0, "{out:?}");
+            args[2] = "apply";
+            args.extend([
+                "--challenge-id",
+                "drc_test",
+                "--assertion-file",
+                assertion.to_str().ok_or("path")?,
+            ]);
+        }
+        let applied = ResponsePayload::DefensePolicyApplied(DefensePolicyAppliedPayload {
+            tenant_id: tenant.clone(),
+            effective_policy_digest: digest(&policy)?,
+            policy,
+            policy_revision: 2,
+        });
+        for case in ["tenant", "digest", "valid"] {
+            let mut reply = applied.clone();
+            let ResponsePayload::DefensePolicyApplied(p) = &mut reply else {
+                unreachable!()
+            };
+            match case {
+                "tenant" => {
+                    p.tenant_id =
+                        TenantId::parse("org_ffffffffffffffffffffffffffffffff").map_err(err)?
+                }
+                "digest" => p.effective_policy_digest = digest(&current)?,
+                _ => {}
+            }
+            let socket = dir.path().join(format!("daemon{threshold}{case}"));
+            let listener = UnixListener::bind(&socket)?;
+            let replies = [status.clone(), reply];
+            let server = std::thread::spawn(move || -> std::io::Result<Vec<Value>> {
+                let mut requests = vec![];
+                for payload in replies {
+                    let (mut stream, _) = listener.accept()?;
+                    let mut line = String::new();
+                    BufReader::new(stream.try_clone()?).read_line(&mut line)?;
+                    requests.push(serde_json::from_str(&line)?);
+                    writeln!(
+                        stream,
+                        "{}",
+                        serde_json::to_string(&DaemonResponse::Ok { payload })?
+                    )?;
+                }
+                Ok(requests)
+            });
+            let out = run_with_socket(&socket, &args);
+            if case != "valid" {
+                assert_eq!(out.exit_code, EXIT_FAILURE);
+                assert!(out.stdout.contains("response_mismatch"));
+                server.join().map_err(|_| "server")??;
+                continue;
+            }
+            assert_eq!(out.exit_code, 0, "{out:?}");
+            let req = server.join().map_err(|_| "server")??;
+            assert_eq!(req[0]["method"], "defense_status");
+            assert_eq!(
+                req[1]["method"],
+                if threshold == 15 {
+                    "defense_policy_tighten"
+                } else {
+                    "relax_defense_policy"
+                }
+            );
+            if threshold > 25 {
+                assert_eq!(req[1]["hardware_assertion"], assertion_json());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn approval_approve_rejects_stale_inspection() -> Test {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("nonce");
+    std::fs::write(&path, "nonce")?;
+    let mut args = approve_args(Some("unused"), path.to_str().ok_or("path")?);
+    args.insert(0, "approval");
+    let digest = ZERO.to_oags_string();
+    args.extend(["--digest", &digest, "--json"]);
+    let payload = ApprovalInspectPayload {
+        approval_id: "approval".into(),
+        org_id: id("org"),
+        task_id: id("task"),
+        action_id: id("act"),
+        attempt_id: id("att"),
+        method: "merge".into(),
+        normalized_target: "target".into(),
+        expires_at: "expiry".into(),
+        nonce: "nonce".into(),
+        canonical_digest: digest.clone(),
+        canonical_action: json!({}),
+        taint_classes: vec![],
+        taint_set_digest: digest.clone(),
+        defense_policy_digest: digest.clone(),
+        stale_inspection: true,
+    };
+    let (out, req) = Mock::ok(ResponsePayload::ApprovalInspect(payload))?.run(&args)?;
+    assert_eq!(req["method"], "approval_inspect");
+    assert_eq!(out.exit_code, EXIT_FAILURE);
+    assert!(out.stdout.contains("stale_inspection"), "{out:?}");
+    Ok(())
+}

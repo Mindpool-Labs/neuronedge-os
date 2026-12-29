@@ -56,8 +56,8 @@ impl NeuronEdgeOsDaemon {
         };
         let request = WasmExecutionRequest {
             handle_id: ExecutionHandleId(id),
-            tenant: tenant_id,
-            session: session_id,
+            tenant: tenant_id.clone(),
+            session: session_id.clone(),
             path,
             manifest: serde_json::from_value(manifest).map_err(|_| Denied)?,
             input: STANDARD
@@ -76,6 +76,12 @@ impl NeuronEdgeOsDaemon {
             .execute(request, Arc::new(NoImports))
             .await
             .map_err(|_| Denied)?;
+        let task = self.active_task(&tenant_id, &session_id)?;
+        let (stdout, _) = self
+            .scrub_posix_lane_output(&tenant_id, &session_id, &task, &r.stdout)
+            .await?;
+        let (stderr, _) =
+            self.scrub_output(&tenant_id, &session_id, &task, r.stderr_summary.as_bytes())?;
         Ok(ResponsePayload::WasmToolResult(WasmToolResultPayload {
             handle_id: r.handle_id.0,
             exit_code: r.exit_code,
@@ -83,8 +89,8 @@ impl NeuronEdgeOsDaemon {
             output_bytes: r.output_bytes,
             host_calls_used: r.host_calls_used,
             wall_ms: r.wall_ms,
-            stdout_b64: STANDARD.encode(&*r.stdout).into(),
-            stderr_summary: r.stderr_summary.to_string().into(),
+            stdout_b64: STANDARD.encode(stdout).into(),
+            stderr_summary: String::from_utf8(stderr).map_err(|_| Denied)?.into(),
         }))
     }
 }
@@ -180,6 +186,12 @@ impl DaemonLaneBAuthority<'_> {
             .daemon
             .admit_lane_b(request.tenant, request.session)
             .map_err(|_| LaneError::Denied)?;
+        let session = request.session;
+        let task = neuronedge_os_types::TaskId::parse(self.task.as_str())
+            .map_err(|_| LaneError::Denied)?;
+        self.daemon
+            .check_lane_task(&self.tenant, session, &task)
+            .map_err(|_| LaneError::Denied)?;
         let result = self.daemon.lane_b.as_ref().ok_or(LaneError::Denied)?.run(
             request,
             driver,
@@ -195,7 +207,39 @@ impl DaemonLaneBAuthority<'_> {
         {
             return Err(LaneError::OutcomeUnknownAfterSend);
         }
-        result
+        let mut event = result?;
+        if let neuronedge_os_lane_posix::GuestEvent::ExecResult { stdout, stderr, .. } = &mut event
+        {
+            let clean = std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, || {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()?;
+                        rt.block_on(async {
+                            let (out, _) = self
+                                .daemon
+                                .scrub_posix_lane_output(&self.tenant, session, &task, stdout)
+                                .await?;
+                            let (err, _) =
+                                self.daemon
+                                    .scrub_output(&self.tenant, session, &task, stderr)?;
+                            Ok::<_, DaemonError>((out, err))
+                        })
+                    })
+                    .map_err(|_| Denied)?
+                    .join()
+                    .map_err(|_| Denied)?
+            });
+            (*stdout, *stderr) = clean.map_err(|_| {
+                if self.sent.load(Ordering::Acquire) {
+                    LaneError::OutcomeUnknownAfterSend
+                } else {
+                    LaneError::Denied
+                }
+            })?;
+        }
+        Ok(event)
     }
 }
 
@@ -337,6 +381,8 @@ pub(crate) fn bind_call(
 pub(crate) fn dispatch_fenced(
     permit: &DispatchPermit,
     record: &ImmutableActionRecord,
+    task: &neuronedge_os_types::TaskId,
+    check: impl FnOnce() -> Result<(), neuronedge_os_egress::EgressError> + Send,
 ) -> Option<Result<TypedCallResponse, DispatchError>> {
     INVOCATION.is_set().then(|| {
         INVOCATION.with(|ctx| {
@@ -348,7 +394,13 @@ pub(crate) fn dispatch_fenced(
                         tokio::runtime::Builder::new_current_thread()
                             .enable_all()
                             .build()?
-                            .block_on(fence.execute_typed_call(permit, record, None))
+                            .block_on(fence.execute_typed_call_checked(
+                                permit,
+                                record,
+                                None,
+                                Some(task),
+                                check,
+                            ))
                     })?
                     .join()
                     .map_err(|_| LaneError::OutcomeUnknownAfterSend)?

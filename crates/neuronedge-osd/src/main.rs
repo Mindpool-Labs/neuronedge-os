@@ -54,7 +54,7 @@ fn main() -> Result<(), DaemonError> {
             let ticker = tokio::spawn(tick(daemon.runtime().clone()));
             let coordinator = tokio::spawn(coordinate(daemon.runtime().clone()));
             server
-                .serve(daemon, async move {
+                .serve(daemon.clone(), async move {
                     tokio::select! {
                         _ = interrupt.recv() => {},
                         _ = terminate.recv() => {},
@@ -65,6 +65,7 @@ fn main() -> Result<(), DaemonError> {
                 .await?;
             ticker.abort();
             coordinator.abort();
+            daemon.drain_tripwire_events().await?;
             Ok(())
         })
 }

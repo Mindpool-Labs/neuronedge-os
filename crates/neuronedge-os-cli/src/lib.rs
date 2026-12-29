@@ -83,6 +83,15 @@ pub enum CliError {
     /// The assertion has an empty field.
     #[error("hardware-key assertion refused: every field must be non-empty")]
     EmptyAssertion,
+    /// The defense policy file was refused.
+    #[error("defense policy file refused: {0}")]
+    PolicyFile(input::InputError),
+    /// A defense policy apply must include both relaxation credentials or neither.
+    #[error("policy relaxation requires both --challenge-id and --assertion-file")]
+    MissingRelaxationCredentials,
+    /// The requested policy already matches the effective policy.
+    #[error("defense policy is already active")]
+    NoPolicyChange,
     /// Transport or framing failure.
     #[error(transparent)]
     Client(#[from] client::ClientError),
@@ -114,6 +123,9 @@ impl CliError {
             Self::TrustAnchor(_) => "trust_anchor_refused",
             Self::NonceFile(_) | Self::InvalidNonce => "nonce_refused",
             Self::AssertionFile(_) | Self::EmptyAssertion => "assertion_refused",
+            Self::PolicyFile(_) => "policy_file_refused",
+            Self::MissingRelaxationCredentials => "relaxation_credentials_required",
+            Self::NoPolicyChange => "no_policy_change",
             Self::Client(_) => "ipc_failed",
             Self::Daemon { code, .. } => code,
             Self::ResponseMismatch => "response_mismatch",
@@ -282,6 +294,57 @@ enum Command {
     Capability {
         #[command(subcommand)]
         command: CapabilityCommand,
+    },
+    /// Inspect and update tenant defense policy.
+    Defense {
+        #[command(subcommand)]
+        command: DefenseCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum DefenseCommand {
+    /// Show tenant defense policy and optional task taint state.
+    Status {
+        #[command(flatten)]
+        daemon: Daemon,
+        #[arg(long = "tenant-id")]
+        tenant_id: String,
+        #[arg(long = "task-id")]
+        task_id: Option<String>,
+    },
+    /// Defense policy operations.
+    Policy {
+        #[command(subcommand)]
+        command: DefensePolicyCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum DefensePolicyCommand {
+    /// Request a hardware challenge to relax a tenant policy.
+    Challenge {
+        #[command(flatten)]
+        daemon: Daemon,
+        #[arg(long = "tenant-id")]
+        tenant_id: String,
+        #[arg(long)]
+        policy_file: PathBuf,
+        #[arg(long)]
+        ttl_ms: Option<u64>,
+    },
+    /// Apply a stricter policy, or use a challenge and assertion to relax it.
+    Apply {
+        #[command(flatten)]
+        daemon: Daemon,
+        #[arg(long = "tenant-id")]
+        tenant_id: String,
+        #[arg(long)]
+        policy_file: PathBuf,
+        #[arg(long)]
+        challenge_id: Option<String>,
+        #[arg(long)]
+        assertion_file: Option<PathBuf>,
     },
 }
 
@@ -489,6 +552,17 @@ impl Command {
                     | CapabilityCommand::List { daemon }
                     | CapabilityCommand::Enable { daemon, .. }
                     | CapabilityCommand::Disable { daemon, .. },
+            } => daemon.format.json,
+            Self::Defense {
+                command: DefenseCommand::Status { daemon, .. },
+            }
+            | Self::Defense {
+                command:
+                    DefenseCommand::Policy {
+                        command:
+                            DefensePolicyCommand::Challenge { daemon, .. }
+                            | DefensePolicyCommand::Apply { daemon, .. },
+                    },
             } => daemon.format.json,
         }
     }
@@ -1038,6 +1112,7 @@ fn execute(command: Command, json: bool) -> Result<(String, u8), CliError> {
                 set_capability(&daemon, &request, &pack_id, false)?
             }
         },
+        Command::Defense { command } => return operator::defense(command, json),
     };
     Ok((text, 0))
 }

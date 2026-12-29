@@ -1792,6 +1792,7 @@ dependencies = [
  "neuronedge-os-sandbox",
  "neuronedge-os-types",
  "rcgen",
+ "rusqlite",
  "rustix",
  "rustls",
  "rustls-native-certs",
@@ -1807,6 +1808,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-rustls",
+ "toml",
  "tracing",
  "tracing-subscriber",
  "zeroize",
@@ -2588,7 +2590,7 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 [[package]]
 name = "task-runtime-adapters"
 version = "0.0.0"
-source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=9e92f1dfd25c3f05d9e4308ec69f8b538c4a8392#9e92f1dfd25c3f05d9e4308ec69f8b538c4a8392"
+source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=7e980e17e5a1bd694d51ac0188c7cd3e843b8601#7e980e17e5a1bd694d51ac0188c7cd3e843b8601"
 dependencies = [
  "async-trait",
  "hex",
@@ -2614,7 +2616,7 @@ dependencies = [
 [[package]]
 name = "task-runtime-core"
 version = "0.0.0"
-source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=9e92f1dfd25c3f05d9e4308ec69f8b538c4a8392#9e92f1dfd25c3f05d9e4308ec69f8b538c4a8392"
+source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=7e980e17e5a1bd694d51ac0188c7cd3e843b8601#7e980e17e5a1bd694d51ac0188c7cd3e843b8601"
 dependencies = [
  "aws-lc-rs",
  "crypto-bigint",
@@ -2633,7 +2635,7 @@ dependencies = [
 [[package]]
 name = "task-runtime-runtime"
 version = "0.0.0"
-source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=9e92f1dfd25c3f05d9e4308ec69f8b538c4a8392#9e92f1dfd25c3f05d9e4308ec69f8b538c4a8392"
+source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=7e980e17e5a1bd694d51ac0188c7cd3e843b8601#7e980e17e5a1bd694d51ac0188c7cd3e843b8601"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -2662,9 +2664,11 @@ dependencies = [
 [[package]]
 name = "task-runtime-store"
 version = "0.0.0"
-source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=9e92f1dfd25c3f05d9e4308ec69f8b538c4a8392#9e92f1dfd25c3f05d9e4308ec69f8b538c4a8392"
+source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=7e980e17e5a1bd694d51ac0188c7cd3e843b8601#7e980e17e5a1bd694d51ac0188c7cd3e843b8601"
 dependencies = [
  "hex",
+ "neuronedge-os-crypto-fips",
+ "neuronedge-os-crypto-traits",
  "neuronedge-os-types",
  "rusqlite",
  "serde",

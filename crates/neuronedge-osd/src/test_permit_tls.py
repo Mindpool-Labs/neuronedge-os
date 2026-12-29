@@ -22,7 +22,7 @@ args = ["rustc", "--edition=2021", "-Dwarnings"]
 needed = set("""
     async_trait hex neuronedge_os_crypto_fips neuronedge_os_crypto_traits neuronedge_os_egress
     neuronedge_os_policy neuronedge_os_receipts neuronedge_os_sandbox neuronedge_os_types rcgen
-    rustix rustls serde serde_json subtle task_runtime_adapters task_runtime_core
+    rustix rustls serde serde_json toml subtle task_runtime_adapters task_runtime_core
     task_runtime_runtime task_runtime_store tempfile thiserror tokio tokio_rustls
     tracing tracing_subscriber zeroize base64 scoped_tls_hkt memchr parking_lot rusqlite neuronedge_os_oips neuronedge_os_infer socket2
 """.split())
@@ -66,8 +66,13 @@ with tempfile.TemporaryDirectory() as tmp:
                                "-o", lib] + flags, check=True, env=env)
         args.extend(["--extern", f"{name}={lib}"])
     subprocess.run(args + ["--test", src / "permit_tls.rs", "-o", exe], check=True, env=env)
+    if sys.argv[1:] == ["--defense-taint"]:
+        for flags in [["--bin", "neuronedge-os-wasm-worker"], ["--features", "precompile", "--bin", "neuronedge-os-wasm-precompile"]]:
+            subprocess.run(["cargo", "build", *config, "--locked", "-p", "neuronedge-os-wasm-worker", *flags], cwd=root, check=True)
+        subprocess.run([exe, "defense_control_plane::taint::", "--nocapture", "--test-threads=1"], check=True)
+        sys.exit(0)
     if sys.argv[1:] == ["--defense-control-plane"]:
-        subprocess.run([exe, "defense_control_plane::", "--nocapture", "--test-threads=1"], check=True)
+        subprocess.run([exe, "defense_control_plane::", "--skip", "defense_control_plane::taint::", "--nocapture", "--test-threads=1"], check=True)
         sys.exit(0)
     subprocess.run([exe, "--exact", "gate3::live_signed_pack_and_held_mutation", "--nocapture"], check=True)
     subprocess.run([exe, "--exact", "pinned_permit_tls", "--nocapture"], check=True)

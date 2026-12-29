@@ -30,6 +30,9 @@ use ReasonCode::AuthorityDenied;
 
 pub(crate) fn dispatch_error(e: EgressError) -> DispatchError {
     match e {
+        EgressError::PlaceholderTripwireTriggered | EgressError::ForeignPlaceholderDetected => {
+            DispatchError::NotSent(ReasonCode::AuthorityDenied)
+        }
         EgressError::OutcomeUnknownAfterSend
         | EgressError::InvalidResponse
         | EgressError::RedirectNotPermitted
@@ -41,6 +44,8 @@ pub(crate) fn dispatch_error(e: EgressError) -> DispatchError {
 /// Require a runtime permit and two matching signed commitments. Only a
 /// digest of the allowed response projection is returned to the runtime.
 pub struct EgressActionAdapter {
+    pub(crate) reader: Option<Arc<task_runtime_store::Store>>,
+    pub(crate) pending: Option<Arc<crate::daemon::PendingTaint>>,
     broker: Arc<EgressBroker>,
     connector: String,
     headers: Vec<(String, String)>,
@@ -48,6 +53,7 @@ pub struct EgressActionAdapter {
 }
 impl EgressActionAdapter {
     /// Bind a connector and its fixed non-secret headers at configuration time.
+    /// Sending requires a daemon binding. Use `for_daemon` for direct calls.
     pub fn new(
         broker: Arc<EgressBroker>,
         connector: String,
@@ -58,7 +64,20 @@ impl EgressActionAdapter {
             connector,
             headers,
             resolver: None,
+            pending: None,
+            reader: None,
         }
+    }
+    /// Bind direct calls to the daemon's live policy and taint checks.
+    pub fn for_daemon(
+        daemon: &crate::NeuronEdgeOsDaemon,
+        connector: String,
+        headers: Vec<(String, String)>,
+    ) -> Self {
+        let mut adapter = Self::new(daemon.egress_broker().clone(), connector, headers);
+        adapter.reader = Some(daemon.reader.clone());
+        adapter.pending = Some(daemon.capability_host().pending.clone());
+        adapter
     }
     /// The action method names the operation. Its exact target is
     /// https://host:port/path and its parameters are the canonical JSON body.
@@ -106,8 +125,33 @@ impl EgressActionAdapter {
             body,
             secret_ref,
         };
+        let suffix = record
+            .session_id
+            .as_str()
+            .strip_prefix("sess_")
+            .ok_or_else(denied)?;
+        let task_id = TaskId::parse(&format!("task_{suffix}")).map_err(|_| denied())?;
         self.broker
-            .execute_typed_call_fenced(permit, record, None, call, attestation, || Ok(()))
+            .execute_typed_call_fenced(permit, record, Some(&task_id), call, attestation, || {
+                let denied = EgressError::RequestDenied;
+                let reader = self.reader.as_ref().ok_or(denied)?;
+                let task = Id::parse(task_id.as_str()).map_err(|_| denied)?;
+                let attempt = record
+                    .action_id
+                    .as_str()
+                    .strip_prefix("act_")
+                    .ok_or(denied)?;
+                let intent = reader
+                    .read(|tx| tx.list_task_attempts(&task))
+                    .map_err(|_| denied)?
+                    .into_iter()
+                    .find(|a| {
+                        a.org_id.as_str() == record.tenant_id.as_str()
+                            && a.attempt_id.as_str().strip_prefix("att_") == Some(attempt)
+                    })
+                    .ok_or(denied)?;
+                self.check_before_send(&intent, &record.tenant_id)
+            })
             .await
             .map(|_| ())
             .map_err(dispatch_error)
@@ -120,6 +164,29 @@ impl std::fmt::Debug for EgressActionAdapter {
 }
 
 impl EgressActionAdapter {
+    pub(crate) fn check_before_send(
+        &self,
+        a: &ActionIntent,
+        t: &TenantId,
+    ) -> Result<(), EgressError> {
+        let reader = self.reader.as_ref().ok_or(EgressError::RequestDenied)?;
+        let pending = self.pending.as_ref().ok_or(EgressError::RequestDenied)?;
+        pending
+            .permits_snapshot(a.task_id.as_str(), || {
+                reader
+                    .read(|tx| {
+                        let binding = tx.action_defense_binding(&a.action_id, &a.attempt_id)?;
+                        Ok(
+                            binding.taint_set_digest == tx.task_taint_classes(&a.task_id)?.1
+                                && binding.defense_policy_digest
+                                    == tx.effective_defense_policy(t)?.effective_policy_digest,
+                        )
+                    })
+                    .unwrap_or(false)
+            })
+            .then_some(())
+            .ok_or(EgressError::RequestDenied)
+    }
     // A POST operation is selected by the approved method. The connector independently
     // checks its verb, exact route, allowed headers and payload limit before DNS.
     fn prepare(
@@ -127,7 +194,11 @@ impl EgressActionAdapter {
         a: &ActionIntent,
         cost: &Cost,
     ) -> Result<(ImmutableActionRecord, TypedCallRequest), ReasonCode> {
-        if a.approval_ref.is_none()
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| !p.permits(a.task_id.as_str()))
+            || a.approval_ref.is_none()
             || a.adapter_id != self.id()
             || a.adapter_version != self.version()
         {
@@ -261,15 +332,17 @@ impl ActionAdapter for EgressActionAdapter {
             return Err(denied);
         }
         let (record, call) = self.prepare(a, cost).map_err(DispatchError::NotSent)?;
-        let response = if let Some(result) = crate::lanes::dispatch_fenced(permit, &record) {
-            result?
-        } else {
-            let task_id = TaskId::parse(a.task_id.as_str()).map_err(|_| denied)?;
-            self.broker
-                .execute_typed_call_fenced(permit, &record, Some(&task_id), call, None, || Ok(()))
-                .await
-                .map_err(dispatch_error)?
-        };
+        let task_id = TaskId::parse(a.task_id.as_str()).map_err(|_| denied)?;
+        let check = || self.check_before_send(a, &record.tenant_id);
+        let response =
+            if let Some(result) = crate::lanes::dispatch_fenced(permit, &record, &task_id, check) {
+                result?
+            } else {
+                self.broker
+                    .execute_typed_call_fenced(permit, &record, Some(&task_id), call, None, check)
+                    .await
+                    .map_err(dispatch_error)?
+            };
         let projected = task_runtime_core::canonical::bytes(&response.fields)
             .map_err(|_| DispatchError::Transport)?;
         Ok(DispatchResult {
@@ -298,4 +371,41 @@ pub(crate) fn destination(target: &str) -> Result<(EndpointId, String), ReasonCo
     task_runtime_adapters::transport::Origin::parse(&format!("https://{host}"))?;
     let endpoint = EndpointId::parse(&format!("{host}/{port}")).map_err(|_| AuthorityDenied)?;
     Ok((endpoint, format!("/{path}")))
+}
+
+// The reference resolver has no task argument. Use the same installation
+// hold as the runtime's motion activation check.
+#[derive(Debug)]
+pub(crate) struct MotionEnvelopeAdapter(pub Arc<crate::daemon::PendingTaint>);
+#[async_trait::async_trait]
+impl ActionAdapter for MotionEnvelopeAdapter {
+    fn id(&self) -> &str {
+        task_runtime_core::motion::EDGE_MOTION_ADAPTER
+    }
+    fn version(&self) -> &str {
+        "1"
+    }
+    fn capabilities(&self) -> Capabilities {
+        task_runtime_adapters::reference::MotionEnvelopeAdapter.capabilities()
+    }
+    fn broker_managed_credentials(&self) -> bool {
+        true
+    }
+    fn resolve(&self, raw: &serde_json::Value) -> Result<ResolvedAction, ReasonCode> {
+        if !self.0.motion_permitted() {
+            return Err(AuthorityDenied);
+        }
+        task_runtime_adapters::reference::MotionEnvelopeAdapter.resolve(raw)
+    }
+    async fn dispatch(
+        &self,
+        r: &ResolvedAction,
+        t: &Id,
+        a: &Id,
+        s: &Secret,
+    ) -> Result<DispatchResult, DispatchError> {
+        task_runtime_adapters::reference::MotionEnvelopeAdapter
+            .dispatch(r, t, a, s)
+            .await
+    }
 }

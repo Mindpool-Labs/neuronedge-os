@@ -1,6 +1,6 @@
 use super::*;
-use neuronedge_os_crypto_traits::Csprng;
-use neuronedge_os_types::{ContainmentDisposition, TaskId};
+use neuronedge_os_crypto_traits::{Csprng, Hasher};
+use neuronedge_os_types::{ContainmentDisposition, DefensePolicyV1, TaskId, TenantId};
 use neuronedge_osd::ipc::ReceiptExportPayload;
 use std::{fs, io::Write, os::unix::fs::OpenOptionsExt};
 use CliError::ResponseMismatch;
@@ -56,6 +56,146 @@ pub(super) enum ReceiptCommand {
         #[arg(long)]
         auditor_nonce: Option<String>,
     },
+}
+
+fn policy_digest(policy: &DefensePolicyV1) -> Result<String, CliError> {
+    policy
+        .digest(|bytes| neuronedge_os_crypto_fips::FipsHasher.sha256(bytes))
+        .map(|v| v.to_oags_string())
+        .map_err(|_| ResponseMismatch)
+}
+fn tenant(value: &str) -> Result<TenantId, CliError> {
+    TenantId::parse(value).map_err(|_| CliError::Inference)
+}
+
+fn policy(path: &Path) -> Result<DefensePolicyV1, CliError> {
+    input::read_json(path, 64 * 1024).map_err(CliError::PolicyFile)
+}
+
+pub(super) fn defense(cmd: DefenseCommand, json: bool) -> Result<(String, u8), CliError> {
+    let response = match cmd {
+        DefenseCommand::Status {
+            daemon,
+            tenant_id,
+            task_id,
+        } => {
+            let tenant_id = tenant(&tenant_id)?;
+            let task_id = task_id
+                .as_deref()
+                .map(TaskId::parse)
+                .transpose()
+                .map_err(|_| CliError::Inference)?;
+            let response = call_daemon(
+                &daemon,
+                &DaemonRequest::DefenseStatus {
+                    tenant_id: tenant_id.clone(),
+                    task_id: task_id.clone(),
+                },
+            )?;
+            match &response {
+                ResponsePayload::DefenseStatus(p)
+                    if p.tenant_id == tenant_id
+                        && p.task_id == task_id
+                        && policy_digest(&p.policy)? == p.effective_policy_digest
+                        && p.lane_scrub_hits.is_some() == task_id.is_some()
+                        && p.task_taint_classes.is_some() == task_id.is_some()
+                        && p.task_taint_set_digest.is_some() == task_id.is_some()
+                        && p.task_taint_set_digest
+                            .as_deref()
+                            .map(is_digest)
+                            .unwrap_or(true) => {}
+                _ => return Err(ResponseMismatch),
+            }
+            response
+        }
+        DefenseCommand::Policy { command } => match command {
+            DefensePolicyCommand::Challenge {
+                daemon,
+                tenant_id,
+                policy_file,
+                ttl_ms,
+            } => {
+                let tenant_id = tenant(&tenant_id)?;
+                let policy = policy(&policy_file)?;
+                let new_digest = policy_digest(&policy)?;
+                let response = call_daemon(
+                    &daemon,
+                    &DaemonRequest::DefensePolicyChallenge {
+                        tenant_id: tenant_id.clone(),
+                        policy,
+                        ttl_ms,
+                    },
+                )?;
+                if !matches!(&response, ResponsePayload::DefensePolicyChallenge(p) if p.tenant_id == tenant_id && is_digest(&p.old_policy_digest) && p.new_policy_digest == new_digest && !p.challenge_id.is_empty() && !p.nonce.is_empty() && p.challenge_hex.len()==64 && p.challenge_hex.bytes().all(|v|v.is_ascii_hexdigit()) && !p.ledger_id.is_empty() && !p.database_epoch.is_empty())
+                {
+                    return Err(ResponseMismatch);
+                }
+                response
+            }
+            DefensePolicyCommand::Apply {
+                daemon,
+                tenant_id,
+                policy_file,
+                challenge_id,
+                assertion_file,
+            } => {
+                let tenant_id = tenant(&tenant_id)?;
+                if challenge_id.is_some() != assertion_file.is_some() {
+                    return Err(CliError::MissingRelaxationCredentials);
+                }
+                let policy = policy(&policy_file)?;
+                let current = call_daemon(
+                    &daemon,
+                    &DaemonRequest::DefenseStatus {
+                        tenant_id: tenant_id.clone(),
+                        task_id: None,
+                    },
+                )?;
+                let ResponsePayload::DefenseStatus(status) = current else {
+                    return Err(ResponseMismatch);
+                };
+                if status.tenant_id != tenant_id
+                    || status.task_id.is_some()
+                    || policy_digest(&status.policy)? != status.effective_policy_digest
+                {
+                    return Err(ResponseMismatch);
+                }
+                if policy == status.policy {
+                    return Err(CliError::NoPolicyChange);
+                }
+                let relaxation = policy.is_relaxation_from(&status.policy);
+                if !relaxation && !policy.is_tightening_from(&status.policy) {
+                    return Err(ResponseMismatch);
+                }
+                if relaxation != challenge_id.is_some() {
+                    return Err(CliError::MissingRelaxationCredentials);
+                }
+                let new_digest = policy_digest(&policy)?;
+                let applied = match (challenge_id, assertion_file) {
+                    (None, None) => call_daemon(
+                        &daemon,
+                        &DaemonRequest::DefensePolicyTighten { tenant_id, policy },
+                    )?,
+                    (Some(challenge_id), Some(assertion_file)) => call_daemon(
+                        &daemon,
+                        &DaemonRequest::RelaxDefensePolicy {
+                            tenant_id,
+                            policy,
+                            challenge_id,
+                            hardware_assertion: assertion(&assertion_file)?,
+                        },
+                    )?,
+                    _ => return Err(CliError::MissingRelaxationCredentials),
+                };
+                if !matches!(&applied, ResponsePayload::DefensePolicyApplied(p) if p.tenant_id == status.tenant_id && p.effective_policy_digest == new_digest && policy_digest(&p.policy)?==new_digest && p.policy_revision > status.policy_revision)
+                {
+                    return Err(ResponseMismatch);
+                }
+                applied
+            }
+        },
+    };
+    Ok((emit(json, &response, render::operator)?, 0))
 }
 
 pub(super) fn contain(
@@ -148,7 +288,8 @@ pub(super) fn approval(cmd: ApprovalCommand, json: bool) -> Result<(String, u8),
             let ResponsePayload::ApprovalInspect(a) = inspected else {
                 return Err(ResponseMismatch);
             };
-            if a.nonce != nonce
+            if a.stale_inspection
+                || a.nonce != nonce
                 || a.canonical_digest.strip_prefix("sha-256:")
                     != Some(digest.strip_prefix("sha-256:").unwrap_or(&digest))
             {
@@ -177,7 +318,7 @@ fn inspect(d: &Daemon, id: &str) -> Result<ResponsePayload, CliError> {
             approval_id: id.into(),
         },
     )?;
-    if !matches!(&r,ResponsePayload::ApprovalInspect(a) if a.approval_id==id && is_digest(&a.canonical_digest))
+    if !matches!(&r,ResponsePayload::ApprovalInspect(a) if a.approval_id==id && is_digest(&a.canonical_digest) && is_digest(&a.taint_set_digest) && is_digest(&a.defense_policy_digest))
     {
         return Err(ResponseMismatch);
     }

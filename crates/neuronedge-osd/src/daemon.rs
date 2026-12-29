@@ -16,6 +16,10 @@ use neuronedge_os_sandbox::{
 };
 use neuronedge_os_types::{OperatorErrorCode, SessionId, TaskId, TenantId};
 mod containment;
+mod defense;
+pub(crate) use defense::PendingTaint;
+use neuronedge_os_egress::PlaceholderTripwire;
+use neuronedge_os_types::{DefensePolicyV1, WorkspaceStorageId};
 use std::{
     collections::BTreeMap,
     fmt,
@@ -76,8 +80,12 @@ impl From<DaemonError> for DaemonResponse {
     }
 }
 impl From<task_runtime_core::error::RuntimeError> for DaemonError {
-    fn from(_: task_runtime_core::error::RuntimeError) -> Self {
-        Denied
+    fn from(e: task_runtime_core::error::RuntimeError) -> Self {
+        if e.reason_code == task_runtime_core::reason::ReasonCode::StaleInspection {
+            Self::Operator(OperatorErrorCode::StaleInspection)
+        } else {
+            Denied
+        }
     }
 }
 impl From<task_runtime_store::StoreError> for DaemonError {
@@ -100,6 +108,8 @@ impl fmt::Debug for EdgeWorkspace {
 /// Startup settings parsed by [NeuronEdgeOsDaemonConfig::load].
 #[derive(Debug)]
 pub struct NeuronEdgeOsDaemonConfig {
+    /// Optional pins for authorized tenant policy state.
+    pub defense_policies: BTreeMap<TenantId, DefensePolicyV1>,
     /// Installation pins for simulated motion. Empty disables the edge adapters.
     pub pinned_sim_actuators:
         std::collections::BTreeMap<String, task_runtime_core::motion::PinnedSimActuatorConfig>,
@@ -171,7 +181,9 @@ struct Tombstone {
 #[derive(Default)]
 struct Sessions {
     active_session_tasks: BTreeMap<SessionKey, TaskId>,
+    active_task_sessions: BTreeMap<TaskId, SessionKey>,
     closing: std::collections::BTreeSet<SessionKey>,
+    pending_detach: BTreeMap<TaskId, SessionKey>,
     owners: BTreeMap<SessionKey, Owner>,
     // Keep the former UID for a subsequent explicit local wipe.
     revoked: BTreeMap<SessionKey, Tombstone>,
@@ -231,6 +243,22 @@ pub struct NeuronEdgeOsDaemon {
     pub lane_b: Option<Arc<neuronedge_os_lane_posix::PosixLaneSupervisor<'static>>>,
     /// Optional trusted inference plane.
     pub inference_router: Option<Arc<crate::InferenceRouter>>,
+    shared: Arc<DaemonState>,
+}
+impl std::ops::Deref for NeuronEdgeOsDaemon {
+    type Target = DaemonState;
+    fn deref(&self) -> &DaemonState {
+        &self.shared
+    }
+}
+/// Authority state shared with deferred containment work.
+#[doc(hidden)]
+pub struct DaemonState {
+    tripwire: Arc<PlaceholderTripwire>,
+    observer: Arc<defense::Observer>,
+    workspaces:
+        tokio::sync::Mutex<BTreeMap<SessionKey, std::collections::BTreeSet<WorkspaceStorageId>>>,
+    scrub_hits: Mutex<BTreeMap<TaskId, u64>>,
     pub(crate) runtime: Runtime,
     #[cfg(not(test))]
     report: ConfinementReport,
@@ -249,6 +277,11 @@ pub struct NeuronEdgeOsDaemon {
     // Opened under the same state lock before Runtime takes ownership of the writer.
     // This handle only uses Store::read after startup.
     pub(crate) reader: Arc<Store>,
+}
+impl fmt::Debug for DaemonState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DaemonState").finish_non_exhaustive()
+    }
 }
 impl fmt::Debug for NeuronEdgeOsDaemon {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -306,7 +339,7 @@ impl NeuronEdgeOsDaemon {
             Some(confine()?)
         };
         let mut s = config.settings;
-        let inference_router = match (config.inference_router, s.local_model.take()) {
+        let mut inference_router = match (config.inference_router, s.local_model.take()) {
             (Some(_), Some(_)) => return Err(Denied),
             (None, Some(model)) => Some(model.load()?),
             (router, None) => router,
@@ -409,6 +442,8 @@ impl NeuronEdgeOsDaemon {
         for pack in s.packs {
             pack.register(&host)?;
         }
+        let observer = Arc::new(defense::Observer::new()?);
+        host.pending = observer.pending.clone();
         let pending = s.state_dir.join("restore-pending.json");
         let mut runtime_config = RuntimeConfig {
             pinned_sim_actuators: config.pinned_sim_actuators,
@@ -442,7 +477,23 @@ impl NeuronEdgeOsDaemon {
             inference_message_overhead_units: 0,
         };
         configure(&store, &mut adapters, &mut runtime_config);
-        let vault = SecretVault::default();
+        let tripwire = Arc::new(PlaceholderTripwire::new(&FipsCsprng).map_err(|_| Denied)?);
+        let lookup = Arc::new(defense::Lookup::default());
+        if let Some(router) = inference_router
+            .as_mut()
+            .filter(|r| r.remote_relay.is_some())
+        {
+            let router = Arc::get_mut(router).ok_or(Denied)?;
+            let relay =
+                Arc::try_unwrap(router.remote_relay.take().ok_or(Denied)?).map_err(|_| Denied)?;
+            router.remote_relay = Some(Arc::new(
+                relay
+                    .with_tripwire(tripwire.clone())
+                    .with_defense_policy(lookup.clone())
+                    .with_tripwire_observer(observer.clone()),
+            ));
+        }
+        let vault = SecretVault::with_tripwire(tripwire.clone());
         #[cfg(test)]
         let vault = {
             let mut vault = vault;
@@ -462,7 +513,10 @@ impl NeuronEdgeOsDaemon {
             policy,
             config.tls_roots,
             fence,
-        );
+        )
+        .with_tripwire(tripwire.clone())
+        .with_defense_policy(lookup.clone())
+        .with_tripwire_observer(observer.clone());
         #[cfg(test)]
         let broker = {
             let mut broker = broker;
@@ -481,14 +535,21 @@ impl NeuronEdgeOsDaemon {
             let mut adapter =
                 crate::EgressActionAdapter::new(broker.clone(), binding.connector, binding.headers);
             adapter.resolver = Some(binding.resolver);
+            adapter.pending = Some(observer.pending.clone());
+            adapter.reader = Some(reader.clone());
             adapters.actions.insert(id, Arc::new(adapter));
         }
         if !runtime_config.pinned_sim_actuators.is_empty() {
-            use task_runtime_adapters::reference::{EdgeObserveAdapter, MotionEnvelopeAdapter};
+            use task_runtime_adapters::reference::EdgeObserveAdapter;
             use task_runtime_core::motion::{EDGE_MOTION_ADAPTER, EDGE_OBSERVE_ADAPTER};
             if adapters
                 .actions
-                .insert(EDGE_MOTION_ADAPTER.into(), Arc::new(MotionEnvelopeAdapter))
+                .insert(
+                    EDGE_MOTION_ADAPTER.into(),
+                    Arc::new(crate::adapter::MotionEnvelopeAdapter(
+                        observer.pending.clone(),
+                    )),
+                )
                 .is_some()
                 || adapters
                     .actions
@@ -504,21 +565,27 @@ impl NeuronEdgeOsDaemon {
             runtime.attach_coordinator(Arc::new(Client::new(&c)?))?
         }
         let mut daemon = Self {
-            operator_gid: s.operator_gid,
-            broker,
             lane_a: config.lane_a,
             lane_b: config.lane_b,
             inference_router,
-            runtime,
-            report,
-            fips,
-            vault,
-            host,
-            sessions: Mutex::default(),
-            sink,
-            writer,
-            checkpoint,
-            reader,
+            shared: Arc::new(DaemonState {
+                tripwire,
+                observer: observer.clone(),
+                workspaces: Default::default(),
+                scrub_hits: Default::default(),
+                operator_gid: s.operator_gid,
+                broker,
+                runtime,
+                report,
+                fips,
+                vault,
+                host,
+                sessions: Mutex::default(),
+                sink,
+                writer,
+                checkpoint,
+                reader,
+            }),
         };
         // Verify the retained sink before accepting any IPC. No Tokio driver exists yet.
         std::thread::scope(|scope| {
@@ -544,8 +611,13 @@ impl NeuronEdgeOsDaemon {
                             return Err(Denied);
                         }
                         daemon.validate_startup(&ledger, &identity.1).await?;
-                        daemon.host.set_identity(identity);
+                        Arc::get_mut(&mut daemon.shared)
+                            .ok_or(Denied)?
+                            .host
+                            .set_identity(identity);
+                        daemon.verify_policies(&config.defense_policies).await?;
                         daemon.recover_sessions().await?;
+                        daemon.release_prior_workspaces(&path).await?;
                         daemon.runtime.recover().await?;
                         Ok::<(), DaemonError>(())
                     })
@@ -553,6 +625,8 @@ impl NeuronEdgeOsDaemon {
                 .join()
                 .map_err(|_| Denied)
         })??;
+        lookup.bind(&daemon)?;
+        observer.bind(&daemon)?;
         Ok(daemon)
     }
     /// Strict local authority.
@@ -757,6 +831,10 @@ impl NeuronEdgeOsDaemon {
             return Err(Denied);
         }
         let allowed = match &req {
+            DefenseStatus { tenant_id, .. } => !agent && (admin || audit) && scoped(tenant_id),
+            DefensePolicyTighten { tenant_id, .. }
+            | DefensePolicyChallenge { tenant_id, .. }
+            | RelaxDefensePolicy { tenant_id, .. } => !agent && admin && scoped(tenant_id),
             OpenSession { tenant_id, .. }
             | CloseSession { tenant_id, .. }
             | Infer { tenant_id, .. }
@@ -823,11 +901,13 @@ impl NeuronEdgeOsDaemon {
                     .runtime
                     .validate_active_session(&p, tenant_id, session_id, boot)
                     .await?;
-                if self.broker.containment_fence().is_fenced(
-                    tenant_id,
-                    Some(&s.task_id),
-                    Some(session_id),
-                ) {
+                if !self.observer.pending.permits(s.task_id.as_str())
+                    || self.broker.containment_fence().is_fenced(
+                        tenant_id,
+                        Some(&s.task_id),
+                        Some(session_id),
+                    )
+                {
                     return Err(Denied);
                 }
                 Some(s.task_id)
@@ -836,10 +916,71 @@ impl NeuronEdgeOsDaemon {
         };
         let id = |s: &str| Id::parse(s).map_err(|_| Denied);
         match req {
+            DefenseStatus { tenant_id, task_id } => self.defense_status(tenant_id, task_id),
+            DefensePolicyTighten { tenant_id, policy } => Ok(self
+                .runtime
+                .tighten_defense_policy(&p, &tenant_id, policy)
+                .await
+                .map_err(defense::policy_error)?
+                .into()),
+            RelaxDefensePolicy {
+                tenant_id,
+                challenge_id,
+                policy,
+                hardware_assertion,
+            } => Ok(self
+                .runtime
+                .relax_defense_policy(&p, &tenant_id, &challenge_id, policy, &hardware_assertion)
+                .await
+                .map_err(defense::policy_error)?
+                .into()),
+            DefensePolicyChallenge {
+                tenant_id,
+                policy,
+                ttl_ms,
+            } => {
+                let challenge = self
+                    .runtime
+                    .issue_defense_relaxation_challenge(
+                        &p,
+                        &tenant_id,
+                        policy,
+                        ttl_ms.unwrap_or(300_000),
+                    )
+                    .await?;
+                let r = challenge.record;
+                Ok(ResponsePayload::DefensePolicyChallenge(
+                    DefensePolicyChallengePayload {
+                        tenant_id,
+                        challenge_id: r.challenge_id,
+                        old_policy_digest: r.old_policy_digest.to_oags_string(),
+                        new_policy_digest: r.new_policy_digest.to_oags_string(),
+                        policy_revision: r.policy_revision,
+                        nonce: r.nonce,
+                        expires_at_ms: r.expires_at_ms,
+                        ledger_id: r.ledger_id,
+                        database_epoch: r.database_epoch,
+                        challenge_hex: hex::encode(challenge.challenge_bytes),
+                    },
+                ))
+            }
             OpenSession { tenant_id, task_id } => {
                 let fence = self.broker.containment_fence();
-                if fence.is_fenced(&tenant_id, Some(&task_id), None) {
-                    return Err(Denied);
+                let retry = {
+                    let sessions = self.session_state()?;
+                    if sessions.active_task_sessions.contains_key(&task_id)
+                        || fence.is_fenced(&tenant_id, Some(&task_id), None)
+                    {
+                        return Err(Denied);
+                    }
+                    sessions
+                        .pending_detach
+                        .get(&task_id)
+                        .filter(|(t, _)| t == &tenant_id)
+                        .cloned()
+                };
+                if let Some((tenant, session)) = retry {
+                    self.detach_all(&tenant, &session).await?;
                 }
                 let s = self
                     .runtime
@@ -853,6 +994,12 @@ impl NeuronEdgeOsDaemon {
                 if sessions.revoked.contains_key(&key) {
                     return Err(Denied);
                 }
+                self.tripwire
+                    .link_session_alias(&tenant_id, &s.session_id, &task_id)
+                    .map_err(|_| Denied)?;
+                sessions
+                    .active_task_sessions
+                    .insert(task_id.clone(), key.clone());
                 sessions.active_session_tasks.insert(key, task_id.clone());
                 Ok(ResponsePayload::SessionOpened {
                     tenant_id,
@@ -865,29 +1012,49 @@ impl NeuronEdgeOsDaemon {
                 tenant_id,
                 session_id,
             } => {
+                let alias = containment::alias(task.as_ref().ok_or(Denied)?)?;
+                let alias_key = (tenant_id.clone(), alias.clone());
                 let key = (tenant_id.clone(), session_id.clone());
                 {
                     let mut sessions = self.session_state()?;
-                    if sessions.owners.get(&key).is_some_and(|o| o.in_flight != 0)
+                    if sessions
+                        .owners
+                        .get(&alias_key)
+                        .is_some_and(|o| o.in_flight != 0)
+                        || sessions.owners.get(&key).is_some_and(|o| o.in_flight != 0)
                         || sessions.revoked.contains_key(&key)
+                        || sessions.closing.contains(&alias_key)
                         || !sessions.closing.insert(key.clone())
                     {
                         return Err(Denied);
                     }
+                    sessions.closing.insert(alias_key.clone());
                 }
                 let result = self
                     .runtime
                     .close_session_cleanly(&p, &tenant_id, &session_id, boot)
                     .await;
+                let mut detached = Ok(());
                 if result.is_ok() {
+                    detached = self.detach_all(&tenant_id, &session_id).await;
                     self.vault.revoke_session(&tenant_id, &session_id);
+                    self.vault.revoke_session(&tenant_id, &alias);
+                    self.tripwire.unlink_session_alias(&tenant_id, &session_id);
                 }
                 let wiped = result.is_err() || self.drain_inference(&tenant_id, &session_id).await;
                 let mut sessions = self.sessions.lock().map_err(|_| Denied)?;
                 sessions.closing.remove(&key);
+                sessions.closing.remove(&alias_key);
                 result?;
                 sessions.owners.remove(&key);
-                sessions.active_session_tasks.remove(&key);
+                sessions.owners.remove(&alias_key);
+                if let Some(task) = sessions.active_session_tasks.remove(&key) {
+                    sessions.active_task_sessions.remove(&task);
+                    if detached.is_err() {
+                        sessions.pending_detach.insert(task, key);
+                    }
+                }
+                detached?;
                 if !wiped {
                     return Err(Denied);
                 }
@@ -938,6 +1105,10 @@ impl NeuronEdgeOsDaemon {
                     .find(|v| v.approval_id == a.approval_id && v.action_id == scope.action_id)
                     .ok_or(DaemonError::Operator(OperatorErrorCode::StaleInspection))?;
                 Ok(ResponsePayload::ApprovalInspect(ApprovalInspectPayload {
+                    taint_classes: a.taint_classes,
+                    taint_set_digest: a.taint_set_digest.to_oags_string(),
+                    defense_policy_digest: a.defense_policy_digest.to_oags_string(),
+                    stale_inspection: a.stale_inspection,
                     approval_id,
                     org_id: scope.org_id.to_string(),
                     task_id: scope.task_id.to_string(),
@@ -1014,7 +1185,8 @@ impl NeuronEdgeOsDaemon {
                     .reader
                     .read(|tx| tx.get_task(&task_key))?
                     .ok_or(Denied)?;
-                if !peer.org_ids.contains(&task.org_id) {
+                if !self.observer.pending.permits(&task_id) || !peer.org_ids.contains(&task.org_id)
+                {
                     return Err(Denied);
                 }
                 if self
@@ -1058,7 +1230,10 @@ impl NeuronEdgeOsDaemon {
                     Ok::<_, DaemonError>(())
                 };
                 self.vault.revoke_session(&tenant_id, &session_id);
-                tokio::join!(a, b).1?;
+                let (_, lanes, detached) =
+                    tokio::join!(a, b, self.detach_all(&tenant_id, &session_id));
+                lanes?;
+                detached?;
                 if !stored {
                     return Err(Denied);
                 }
@@ -1246,11 +1421,17 @@ impl NeuronEdgeOsDaemon {
                 expires_at,
                 hardware_assertion,
             } => {
+                let approval = id(&approval_id)?;
+                if let Some(row) = self.reader.read(|tx| tx.get_approval_request(&approval))? {
+                    if !self.observer.pending.permits(row.task_id.as_str()) {
+                        return Err(Denied);
+                    }
+                }
                 let a = self
                     .runtime
                     .submit_approval_with_hardware_key(
                         &p,
-                        &Id::parse(&approval_id).map_err(|_| Denied)?,
+                        &approval,
                         &nonce_echo,
                         &request_idempotency_key,
                         Instant::parse(&expires_at).map_err(|_| Denied)?,

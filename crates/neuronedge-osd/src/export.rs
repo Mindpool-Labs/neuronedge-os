@@ -214,12 +214,20 @@ impl NeuronEdgeOsDaemon {
             || !self.reader.read(|tx| {
                 for entry in &entries {
                     if let LedgerReceiptEntry::V2(e) = entry {
-                        if let ReceiptSubject::Session { session_id, .. } = &e.subject {
-                            if !tx.get_session(session_id)?.is_some_and(|s| {
-                                orgs.iter().any(|o| o.as_str() == s.tenant_id.as_str())
-                            }) {
-                                return Ok(false);
+                        match &e.subject {
+                            ReceiptSubject::Session { session_id, .. } => {
+                                if !tx.get_session(session_id)?.is_some_and(|s| {
+                                    orgs.iter().any(|o| o.as_str() == s.tenant_id.as_str())
+                                }) {
+                                    return Ok(false);
+                                }
                             }
+                            ReceiptSubject::Tenant { tenant_id } => {
+                                if !orgs.iter().any(|o| o.as_str() == tenant_id.as_str()) {
+                                    return Ok(false);
+                                }
+                            }
+                            ReceiptSubject::Action { .. } => {}
                         }
                     }
                 }
@@ -378,6 +386,7 @@ impl From<LedgerReceiptEntry> for SerializedReceiptEntry {
                 session_id,
                 task_id,
             },
+            ReceiptSubject::Tenant { tenant_id } => SerializedSubject::Tenant { tenant_id },
         });
         let kind = e.kind.wire_kind().into();
         let defense = match e.kind {

@@ -20,7 +20,7 @@ fn tenant() -> TenantId {
 fn task(n: u32) -> TaskId {
     TaskId::parse(task_id(n).as_str()).unwrap()
 }
-fn roles(root: &Path) {
+pub(super) fn roles(root: &Path) {
     let path = root.join("role-map.toml");
     let mut text = fs::read_to_string(&path).unwrap();
     text += &format!(
@@ -98,7 +98,7 @@ fn open(n: u32) -> DaemonRequest {
         task_id: task(n),
     }
 }
-async fn mint(d: &NeuronEdgeOsDaemon, n: u32) -> SessionId {
+pub(super) async fn mint(d: &NeuronEdgeOsDaemon, n: u32) -> SessionId {
     let ResponsePayload::SessionOpened { session_id, .. } = ok(d, AGENT, open(n)).await else {
         unreachable!()
     };
@@ -1052,19 +1052,22 @@ async fn atomic_dispatch() {
                     remote_rules: vec![],
                 },
                 Arc::new(Verify),
-                Arc::new(egress_support::SystemClock),
+                Arc::new(SystemClock),
                 FipsPolicy::BestEffort,
                 rustls::RootCertStore::empty(),
             )
             .unwrap(),
         );
-        cfg.inference_router = Some(Arc::new(InferenceRouter::new(
-            None,
-            Some(relay.clone()),
-            None,
-        )));
+        cfg.inference_router = Some(Arc::new(InferenceRouter::new(None, Some(relay), None)));
         let d = build(root, cfg);
         let f = d.egress_broker().containment_fence();
+        let relay = d
+            .inference_router
+            .as_ref()
+            .unwrap()
+            .remote_relay
+            .as_ref()
+            .unwrap();
         assert!(Arc::ptr_eq(&f, &relay.containment_fence()));
         let (_, action) = pending(
             &d,
@@ -1345,9 +1348,23 @@ policy.policy_digest=policy.digest().unwrap();private(&path,&serde_json::to_vec(
             .propose_action(&task_id(1), 1, action(), EDGE_MOTION_ADAPTER, "motion")
             .await
             .unwrap();
+        use task_runtime_runtime::motion::MotionActivationGate;
+        assert!(host.live_gate().is_motion_active());
+        assert!(host.pending.begin(Some(&task(1))));
+        assert!(!host.live_gate().is_motion_active());
+        assert!(matches!(
+            host.open_motion_envelope(&task_id(1), &a.action_id, receiver.clone(), key(1))
+                .await,
+            Err(DaemonError::Denied)
+        ));
+        host.pending.committed(&task(1)).unwrap();
+        assert!(host.live_gate().is_motion_active());
         host.open_motion_envelope(&task_id(1), &a.action_id, receiver.clone(), key(1))
             .await
             .unwrap();
         (d, session, receiver)
     }
 }
+
+#[path = "taint.rs"]
+mod taint;

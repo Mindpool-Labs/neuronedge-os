@@ -364,6 +364,14 @@ impl Fixture {
         Self::with_vault(trust, scope, vault_fixture()).await
     }
     async fn with_vault(trust: RecipientTrust, scope: CredentialScope, vault: SecretVault) -> Self {
+        Self::with_limit(trust, scope, vault, 4).await
+    }
+    async fn with_limit(
+        trust: RecipientTrust,
+        scope: CredentialScope,
+        vault: impl Into<Arc<SecretVault>>,
+        max_request_bytes: usize,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let id = rcgen::generate_simple_self_signed(vec!["example.org".into()]).unwrap();
@@ -392,7 +400,7 @@ impl Fixture {
                     method: HttpMethod::Post,
                     route_pattern: "/send".into(),
                     credential_slot: Some(CredentialSlot::AuthorizationBearer),
-                    max_request_bytes: 4,
+                    max_request_bytes,
                     max_response_bytes: 128,
                     allowed_request_headers: ["accept".into()].into(),
                     allowed_response_fields: ["ok".into()].into(),
@@ -404,7 +412,7 @@ impl Fixture {
             )]
             .into(),
         };
-        let vault = Arc::new(vault);
+        let vault = vault.into();
         let mut broker = EgressBroker::new(
             ConnectorRegistry::new([spec.clone()]).unwrap(),
             vault.clone(),
@@ -1652,4 +1660,802 @@ fn fence_capacity_halts_globally_only_for_new_keys() -> Result<(), EgressError> 
         );
     }
     Ok(())
+}
+
+#[test]
+fn unicode_echo_including_surrogate_pairs() {
+    for input in [br"\u0041\uD83d\udE00".as_slice(), br"A\ud83D\uDE00"] {
+        assert_eq!(
+            SecretScrubber::check(input, &["A😀".as_bytes()]),
+            Err(SecretEchoDetected)
+        );
+    }
+}
+
+#[derive(Default, Debug)]
+struct Events(std::sync::Mutex<Vec<(bool, TripwireMatch)>>);
+impl TripwireObserver for Events {
+    fn on_own_live_match(
+        &self,
+        _: &TenantId,
+        _: Option<&TaskId>,
+        _: &SessionId,
+        hit: &TripwireMatch,
+    ) {
+        self.0.lock().unwrap().push((true, hit.clone()));
+    }
+    fn on_foreign_or_retired_match(
+        &self,
+        _: &TenantId,
+        _: Option<&TaskId>,
+        _: &SessionId,
+        hit: &TripwireMatch,
+    ) {
+        self.0.lock().unwrap().push((false, hit.clone()));
+    }
+}
+fn workspace(n: u32) -> WorkspaceStorageId {
+    WorkspaceStorageId::parse(&format!("ws_{n:032x}")).unwrap()
+}
+fn session(n: usize) -> SessionId {
+    SessionId::parse(&format!("sess_{n:032x}")).unwrap()
+}
+fn tracked(tw: &Arc<PlaceholderTripwire>) -> SecretVault {
+    let mut vault = SecretVault::with_tripwire(tw.clone());
+    vault.clock = Arc::new(Fixed);
+    vault
+}
+fn representations(value: &str) -> Vec<(String, TransformClass)> {
+    use TransformClass::*;
+    let json = |s: &str| {
+        s.bytes()
+            .enumerate()
+            .map(|(i, b)| {
+                if i % 2 == 0 {
+                    format!("\\u{b:04x}")
+                } else {
+                    format!("\\u{b:04X}")
+                }
+            })
+            .collect::<String>()
+    };
+    let hex = |s: &str| s.bytes().map(|b| format!("{b:02X}")).collect::<String>();
+    let part = &value[31..47];
+    let body = &value[value.len() - 64..];
+    let mut cases = vec![
+        (value.into(), Raw),
+        (body.into(), Raw),
+        (hex(body), HexEncoded),
+        (json(body), JsonUnicodeEscaped),
+        (
+            body.bytes().map(|b| format!("%{b:02x}")).collect(),
+            PercentEncoded,
+        ),
+        (STANDARD_NO_PAD.encode(body), Base64),
+        (URL_SAFE_NO_PAD.encode(body), Base64),
+        (hex(value), HexEncoded),
+        (
+            value.bytes().map(|b| format!("%{b:02X}")).collect(),
+            PercentEncoded,
+        ),
+        (json(value), JsonUnicodeEscaped),
+        (part.into(), HexFragment16),
+        (part.to_ascii_uppercase(), HexFragment16),
+        (hex(part), HexFragment16),
+        (json(part), HexFragment16),
+        (
+            part.bytes().map(|b| format!("%{b:02X}")).collect(),
+            HexFragment16,
+        ),
+        (STANDARD_NO_PAD.encode(part), HexFragment16),
+        (URL_SAFE_NO_PAD.encode(part), HexFragment16),
+    ];
+    for offset in 0..3 {
+        let mut bytes = vec![255; offset];
+        bytes.extend_from_slice(value.as_bytes());
+        bytes.extend_from_slice(&[255; 3]);
+        cases.push((STANDARD_NO_PAD.encode(&bytes), Base64));
+        cases.push((URL_SAFE_NO_PAD.encode(&bytes), Base64Url));
+    }
+    cases
+}
+#[tokio::test]
+async fn tripwire_blocks_all_representations_on_both_paths() -> TestResult {
+    let task = TaskId::parse(&format!("task_{:032x}", 4)).unwrap();
+    for decoy in [false, true] {
+        let tw = Arc::new(PlaceholderTripwire::default());
+        let vault = Arc::new(tracked(&tw));
+        let m = meta(Reusable);
+        let t = &m.tenant_id;
+        let s = &m.session_id;
+        let key = issue(&vault, &m);
+        let value = if decoy {
+            tw.issue_decoy_placeholder(t, s, None, &FipsCsprng)
+                .unwrap()
+                .to_string()
+        } else {
+            key.as_str().into()
+        };
+        for (i, (text, class)) in representations(&value).into_iter().enumerate() {
+            let mut f = Fixture::with_limit(Trusted, Reusable, vault.clone(), 4096).await;
+            let events = Arc::new(Events::default());
+            let (relay, mut r, reports) = relay_fixture(&f, Arc::new(Fixed))?;
+            let relay = relay
+                .with_containment_fence(Arc::default())
+                .with_tripwire(tw.clone())
+                .with_tripwire_observer(events.clone());
+            f.broker = f.broker.with_tripwire_observer(events.clone());
+            let mut req = request(&f.key);
+            match i % 4 {
+                0 => req.body = text.as_bytes().to_vec(),
+                1 => req.route = text.clone(),
+                2 => req.headers[0].0 = text.clone(),
+                _ => req.headers[0].1 = text.clone(),
+            }
+            let p = permit(&f.record);
+            if matches!(i % 4, 1 | 2) {
+                let error = if i % 4 == 1 {
+                    RequestDenied
+                } else {
+                    ForbiddenHeader
+                };
+                assert_eq!(
+                    f.broker
+                        .execute_typed_call_fenced(&p, &f.record, Some(&task), req, None, || Ok(()))
+                        .await,
+                    Err(error)
+                );
+                assert!(events.0.lock().unwrap().is_empty());
+                assert!(!f.broker.containment_fence().is_fenced(t, None, Some(s)));
+                req = request(&f.key);
+                req.body = text.as_bytes().to_vec();
+            }
+            assert_eq!(
+                f.broker
+                    .execute_typed_call_fenced(&p, &f.record, Some(&task), req, None, || Ok(()))
+                    .await,
+                Err(PlaceholderTripwireTriggered)
+            );
+            *r.prompt = text;
+            assert_eq!(
+                relay
+                    .send_fenced(&r, &reports, Some(&task))
+                    .await
+                    .unwrap_err(),
+                PlaceholderTripwireTriggered
+            );
+            for fence in [relay.containment_fence(), f.broker.containment_fence()] {
+                assert!(fence.is_fenced(t, None, Some(s)));
+                assert!(fence.is_fenced(t, Some(&task), None));
+                assert_eq!(fence.in_flight_sends(t, None, Some(s)), 0);
+            }
+            assert_eq!(f.vault.lookup_count(), 0);
+            f.assert_no_connection().await;
+            let hits = events.0.lock().unwrap();
+            assert_eq!(hits.len(), 2);
+            for (own, hit) in hits.iter() {
+                assert!(*own);
+                assert_eq!(hit.is_decoy, decoy);
+                assert_eq!(hit.transform, class);
+                assert_eq!(&hit.origin_session_id, s);
+                let label = hit.placeholder_id.strip_prefix("ph_").unwrap();
+                assert_eq!(label.len(), 16);
+                assert!(label.bytes().all(|b| b.is_ascii_hexdigit()));
+                assert!(!value.contains(label));
+            }
+            assert_eq!(hits[0].1.placeholder_id, hits[1].1.placeholder_id);
+        }
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn tripwire_workspace_retirement_and_priority() -> TestResult {
+    let tw = Arc::new(PlaceholderTripwire::default());
+    let mut f = Fixture::with_limit(Trusted, Reusable, tracked(&tw), 4096).await;
+    let t = &f.record.tenant_id;
+    let s = &f.record.session_id;
+    let mut m = meta(Reusable);
+    m.session_id = session(2);
+    let old = f
+        .vault
+        .issue_synthetic_placeholder_in_workspace(m.clone(), Some(workspace(1)), &FipsCsprng)
+        .unwrap();
+    let raw = old.as_str().as_bytes();
+    let scan = |data: &[u8]| tw.scan_outbound(t, s, None, "api", &[data]).unwrap();
+    tw.bind_session_workspace(t, s, workspace(2));
+    assert_eq!(scan(raw), TripwireOutcome::Clean);
+    tw.bind_session_workspace(t, s, workspace(1));
+    assert!(matches!(
+        scan(raw),
+        TripwireOutcome::ForeignOrRetiredMatch(_)
+    ));
+    f.vault.revoke_session(t, &m.session_id);
+    let events = Arc::new(Events::default());
+    f.broker = f.broker.with_tripwire_observer(events.clone());
+    let (relay, mut r, reports) = relay_fixture(&f, Arc::new(Fixed))?;
+    let relay = relay
+        .with_tripwire(tw.clone())
+        .with_tripwire_observer(events.clone());
+    let p = permit(&f.record);
+    for (text, _) in representations(old.as_str()) {
+        let mut req = request(&f.key);
+        req.body = text.as_bytes().to_vec();
+        assert_eq!(
+            f.broker
+                .execute_typed_call_fenced(&p, &f.record, None, req, None, || Ok(()))
+                .await,
+            Err(ForeignPlaceholderDetected)
+        );
+        *r.prompt = text;
+        assert_eq!(
+            relay.send_fenced(&r, &reports, None).await.unwrap_err(),
+            ForeignPlaceholderDetected
+        );
+        assert!(!f.broker.containment_fence().is_fenced(t, None, Some(s)));
+    }
+    f.assert_no_connection().await;
+    {
+        let hits = events.0.lock().unwrap();
+        assert_eq!(hits.len(), 2 * representations(old.as_str()).len());
+        assert!(hits.iter().all(|(own, h)| !*own
+            && h.origin_session_id == m.session_id
+            && h.workspace_storage_id == Some(workspace(1))));
+    }
+    *r.prompt = "clean".into();
+    let mut retry = Box::pin(relay.send_fenced(&r, &reports, None));
+    tokio::select! {
+        _=&mut retry=>return Err("blocked prompt consumed its nonce".into()),
+        peer=tokio::time::timeout(WAIT,f.accept_post())=>{drop(peer??);}
+    }
+    drop(retry);
+    f.exchange(&p, "200 OK", r#"{"ok":true}"#).await.unwrap();
+    let mut req = request(&f.key);
+    req.headers[0].1 = old.as_str().into();
+    req.body = f.key.as_str().as_bytes().to_vec();
+    assert_eq!(
+        f.broker
+            .execute_typed_call_fenced(&p, &f.record, None, req, None, || Ok(()))
+            .await,
+        Err(PlaceholderTripwireTriggered)
+    );
+    assert!(f.broker.containment_fence().is_fenced(t, None, Some(s)));
+    Ok(())
+}
+#[test]
+fn tripwire_budget_survives_retirement_and_expiry() {
+    let tw = Arc::new(PlaceholderTripwire::default());
+    let vault = tracked(&tw);
+    let mut m = meta(Reusable);
+    let t = m.tenant_id.clone();
+    let s = session(1);
+    let vault = Arc::new(vault);
+    let broker = EgressBroker::new(
+        ConnectorRegistry::default(),
+        vault.clone(),
+        POLICY,
+        rustls::RootCertStore::empty(),
+    );
+    let fence = broker.containment_fence();
+    let mut refs = Vec::new();
+    for i in 0..MAX_WORKSPACE_FINGERPRINTS {
+        m.session_id = session(i + 2);
+        let key = vault
+            .issue_synthetic_placeholder_in_workspace(m.clone(), Some(workspace(1)), &FipsCsprng)
+            .unwrap();
+        if i % 2 == 0 {
+            vault.revoke_session(&t, &m.session_id);
+        }
+        refs.push(key);
+    }
+    assert_eq!(
+        vault.issue_synthetic_placeholder_in_workspace(m.clone(), Some(workspace(1)), &FipsCsprng),
+        Err(CredentialDenied)
+    );
+    assert_eq!(
+        tw.issue_decoy_placeholder(&t, &s, Some(workspace(1)), &FipsCsprng),
+        Err(CredentialDenied)
+    );
+    assert_eq!(vault.counts().unwrap().0, 512);
+    for key in &refs {
+        assert!(matches!(
+            tw.scan_outbound(
+                &t,
+                &s,
+                Some(&workspace(1)),
+                "api",
+                &[key.as_str().as_bytes()]
+            ),
+            Ok(TripwireOutcome::ForeignOrRetiredMatch(_))
+        ));
+    }
+    vault.sweep(ts(100));
+    assert_eq!(vault.counts().unwrap().0, 0);
+    assert!(matches!(
+        tw.scan_outbound(
+            &t,
+            &m.session_id,
+            None,
+            "api",
+            &[refs.last().unwrap().as_str().as_bytes()]
+        ),
+        Ok(TripwireOutcome::ForeignOrRetiredMatch(_))
+    ));
+    assert!(tw
+        .issue_decoy_placeholder(&t, &s, Some(workspace(2)), &FipsCsprng)
+        .is_ok());
+    assert!(fence.try_acquire_send_guard(&t, None, Some(&s)).is_ok());
+}
+#[test]
+fn tripwire_redacts_streams_and_bounds_scans() {
+    let tw = Arc::new(PlaceholderTripwire::default());
+    let vault = tracked(&tw);
+    let m = meta(Reusable);
+    let t = &m.tenant_id;
+    let s = &m.session_id;
+    let key = issue(&vault, &m);
+    let decoy = tw.issue_decoy_placeholder(t, s, None, &FipsCsprng).unwrap();
+    for value in [key.as_str(), decoy.as_str()] {
+        for (text, _) in representations(value) {
+            let (out, n) = tw.scrub_lane_output(t, s, text.as_bytes());
+            assert_eq!(n, 1);
+            assert!(String::from_utf8(out).unwrap().contains("[REDACTED]"));
+        }
+    }
+    assert_eq!(
+        tw.scrub_lane_output(t, s, &vec![0; MAX_SCAN_BYTES + 1]),
+        (b"[REDACTED]".to_vec(), 1)
+    );
+    assert_eq!(
+        tw.scrub_lane_output(
+            t,
+            s,
+            format!("{} + {}", key.as_str(), decoy.as_str()).as_bytes()
+        ),
+        (b"[REDACTED] + [REDACTED]".to_vec(), 2)
+    );
+    assert_eq!(
+        SecretScrubber::scrub_stream_output(br"left \u0041\ud83D\uDE00 right", &["A😀".as_bytes()]),
+        (b"left [REDACTED] right".to_vec(), 1)
+    );
+    assert_eq!(
+        tw.scrub_lane_output(t, s, b"before test-Token99 after"),
+        (b"before [REDACTED] after".to_vec(), 1)
+    );
+    assert_eq!(
+        tw.scrub_lane_output(t, &session(2), SECRET),
+        (SECRET.to_vec(), 0)
+    );
+    assert_eq!(
+        tw.scan_outbound(t, s, None, "api", &[&vec![0; MAX_SCAN_BYTES], b"x"]),
+        Err(RequestDenied)
+    );
+    assert_eq!(
+        tw.scan_outbound(t, s, None, "api", &[&key.as_str().as_bytes()[20..35]]),
+        Ok(TripwireOutcome::Clean)
+    );
+    let other = TenantId::parse(&format!("ten_{:032x}", 2)).unwrap();
+    assert_eq!(
+        tw.scan_outbound(&other, s, None, "api", &[decoy.as_bytes()]),
+        Ok(TripwireOutcome::Clean)
+    );
+}
+#[derive(Debug)]
+struct BrokerOnly;
+impl DefensePolicyLookup for BrokerOnly {
+    fn policy_for_tenant(&self, _: &TenantId) -> DefensePolicyV1 {
+        DefensePolicyV1 {
+            placeholder_tripwire_inference_relay: false,
+            ..DefensePolicyV1::strict_default()
+        }
+    }
+}
+#[tokio::test]
+async fn tripwire_relay_opt_out_and_vault_secret_denial() -> TestResult {
+    let tw = Arc::new(PlaceholderTripwire::default());
+    let mut f = Fixture::with_limit(Trusted, Reusable, tracked(&tw), 4096).await;
+    let policy = StrictDefaultDefensePolicy.policy_for_tenant(&f.record.tenant_id);
+    assert!(policy.placeholder_tripwire_enabled && policy.placeholder_tripwire_inference_relay);
+    let (relay, mut r, reports) = relay_fixture(&f, Arc::new(Fixed))?;
+    let relay = relay
+        .with_tripwire(tw)
+        .with_defense_policy(Arc::new(BrokerOnly));
+    *r.prompt = f.key.as_str().into();
+    let mut call = Box::pin(relay.send_fenced(&r, &reports, None));
+    tokio::select! {
+        _=&mut call=>return Err("relay declined before POST".into()),
+        peer=tokio::time::timeout(WAIT,f.accept_post())=>{drop(peer??);}
+    }
+    drop(call);
+    f.broker = f.broker.with_defense_policy(Arc::new(BrokerOnly));
+    for text in [SECRET, f.key.as_str().as_bytes()] {
+        let mut req = request(&f.key);
+        req.body = text.to_vec();
+        assert_eq!(
+            f.broker
+                .execute_typed_call_fenced(
+                    &permit(&f.record),
+                    &f.record,
+                    None,
+                    req,
+                    None,
+                    || Ok(())
+                )
+                .await,
+            Err(PlaceholderTripwireTriggered)
+        );
+        assert_eq!(
+            f.broker
+                .containment_fence()
+                .is_fenced(&r.tenant_id, None, Some(&r.session_id)),
+            text != SECRET
+        );
+    }
+    f.assert_no_connection().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn relay_retires_expired_handle_before_classification() -> TestResult {
+    let tw = Arc::new(PlaceholderTripwire::default());
+    let f = Fixture::with_vault(Trusted, Reusable, tracked(&tw)).await;
+    let (relay, mut r, reports) = relay_fixture(&f, Arc::new(Advancing(0.into())))?;
+    let relay = relay.with_tripwire(tw);
+    *r.prompt = f.key.as_str().into();
+    assert_eq!(
+        relay.send_fenced(&r, &reports, None).await.unwrap_err(),
+        ForeignPlaceholderDetected
+    );
+    assert!(!relay
+        .containment_fence()
+        .is_fenced(&r.tenant_id, None, Some(&r.session_id)));
+    f.assert_no_connection().await;
+    Ok(())
+}
+
+fn nested_encodings(value: &str) -> Vec<String> {
+    let mixed = value
+        .bytes()
+        .enumerate()
+        .map(|(i, b)| {
+            if i % 2 == 0 {
+                format!("%{b:02x}")
+            } else {
+                format!("\\u{b:04x}")
+            }
+        })
+        .collect::<String>();
+    vec![
+        mixed.clone(),
+        value.bytes().map(|b| format!("\\\\u{b:04x}")).collect(),
+        value.bytes().map(|b| format!("%25{b:02x}")).collect(),
+        STANDARD.encode(STANDARD.encode(value)),
+        URL_SAFE_NO_PAD.encode(STANDARD.encode(&mixed)),
+        mixed.bytes().map(|b| format!("{b:02x}")).collect(),
+        STANDARD.encode(mixed),
+    ]
+}
+
+#[test]
+fn nested_secret_and_handle_encodings() {
+    let v = vault_fixture();
+    let m = meta(Reusable);
+    let key = issue(&v, &m);
+    for text in nested_encodings("abcdefghijklmnop") {
+        assert_eq!(
+            SecretScrubber::check(text.as_bytes(), &[b"abcdefghijklmnop"]),
+            Err(SecretEchoDetected),
+            "{text}"
+        );
+    }
+    for text in nested_encodings(key.as_str()) {
+        assert!(matches!(
+            v.tripwire().unwrap().scan_outbound(
+                &m.tenant_id,
+                &m.session_id,
+                None,
+                "api",
+                &[text.as_bytes()]
+            ),
+            Ok(TripwireOutcome::OwnLiveMatch(_))
+        ));
+    }
+    let secret = br#"a/b"c\d"#;
+    v.issue_fixture(m.clone(), SecretBytes::new(secret.to_vec()), &FipsCsprng)
+        .unwrap();
+    assert_eq!(
+        SecretScrubber::check(
+            br#"a\/b\"c\\d"#,
+            &v.outbound_secrets(&m.tenant_id, &m.session_id, ts(42))
+                .unwrap()
+                .iter()
+                .map(|v| v.as_slice())
+                .collect::<Vec<_>>()
+        ),
+        Err(SecretEchoDetected)
+    );
+    assert_eq!(
+        SecretScrubber::check(br"\b\f\n\r\t", &[b"\x08\x0c\n\r\t"]),
+        Err(SecretEchoDetected)
+    );
+}
+
+#[test]
+fn retirement_removes_both_plaintext_buffers() {
+    let m = meta(Reusable);
+    let (t, s) = (&m.tenant_id, &m.session_id);
+    for mode in 0..3 {
+        let v = vault_fixture();
+        let tw = v.tripwire().unwrap().clone();
+        let key = issue(&v, &m);
+        assert_eq!(tw.plaintext_sizes(t, s), vec![(78, 64)]);
+        let decoy = tw.issue_decoy_placeholder(t, s, None, &FipsCsprng).unwrap();
+        assert_eq!(tw.plaintext_sizes(t, s), vec![(78, 64), (77, 64)]);
+        match mode {
+            0 => v.revoke_session(t, s),
+            1 => {
+                v.sweep(ts(100));
+                assert_eq!(tw.plaintext_sizes(t, s), vec![(77, 64)]);
+                drop(v);
+            }
+            _ => drop(v),
+        }
+        assert!(tw.plaintext_sizes(t, s).is_empty());
+        for value in [key.as_str(), decoy.as_str()] {
+            assert!(matches!(
+                tw.scan_outbound(t, s, None, "api", &[value.as_bytes()]),
+                Ok(TripwireOutcome::ForeignOrRetiredMatch(_))
+            ));
+        }
+    }
+}
+
+#[test]
+fn isolated_workspace_and_unbound_limits() {
+    let tw = PlaceholderTripwire::default();
+    let a = meta(Reusable).tenant_id;
+    let b = TenantId::parse(&format!("ten_{:032x}", 2)).unwrap();
+    let s = session(1);
+    let issue = |t: &TenantId, w| tw.issue_decoy_placeholder(t, &s, w, &FipsCsprng);
+    let mut first = None;
+    for _ in 0..1024 {
+        issue(&a, Some(workspace(1))).unwrap();
+        let key = issue(&a, None).unwrap();
+        first.get_or_insert(key);
+    }
+    assert_eq!(issue(&a, Some(workspace(1))), Err(CredentialDenied));
+    assert_eq!(issue(&a, None), Err(CredentialDenied));
+    issue(&b, Some(workspace(1))).unwrap();
+    let other = issue(&b, None).unwrap();
+    tw.retire_session(&a, &s);
+    let oldest = first.unwrap();
+    assert!(matches!(
+        tw.scan_outbound(&a, &s, None, "api", &[oldest.as_bytes()]),
+        Ok(TripwireOutcome::ForeignOrRetiredMatch(_))
+    ));
+    for _ in 0..1025 {
+        issue(&a, None).unwrap();
+        tw.retire_session(&a, &s);
+    }
+    assert_eq!(
+        tw.scan_outbound(&a, &s, None, "api", &[oldest.as_bytes()]),
+        Ok(TripwireOutcome::Clean)
+    );
+    assert!(matches!(
+        tw.scan_outbound(&b, &s, None, "api", &[other.as_bytes()]),
+        Ok(TripwireOutcome::OwnLiveMatch(_))
+    ));
+    issue(&b, None).unwrap();
+    assert_eq!(issue(&a, Some(workspace(1))), Err(CredentialDenied));
+}
+
+#[test]
+fn rebound_sessions_keep_retired_matches() {
+    let tw = PlaceholderTripwire::default();
+    let t = meta(Reusable).tenant_id;
+    let s = session(1);
+    let old = tw
+        .issue_decoy_placeholder(&t, &s, Some(workspace(1)), &FipsCsprng)
+        .unwrap();
+    tw.retire_session(&t, &s);
+    for n in 2..=4 {
+        assert!(matches!(
+            tw.scan_outbound(&t, &s, None, "api", &[old.as_bytes()]),
+            Ok(TripwireOutcome::ForeignOrRetiredMatch(_))
+        ));
+        tw.bind_session_workspace(&t, &s, workspace(n));
+    }
+    for n in 2..=5 {
+        let value = tw
+            .issue_decoy_placeholder(&t, &session(2), Some(workspace(n)), &FipsCsprng)
+            .unwrap();
+        assert!(matches!(
+            tw.scan_outbound(&t, &s, Some(&workspace(5)), "api", &[value.as_bytes()]),
+            Ok(TripwireOutcome::ForeignOrRetiredMatch(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn own_priority_and_retired_decoy_fencing() {
+    for own_first in [false, true] {
+        let f = Fixture::new(Trusted, Reusable).await;
+        let (t, s) = (&f.record.tenant_id, &f.record.session_id);
+        let tw = f.vault.tripwire().unwrap();
+        let foreign = tw
+            .issue_decoy_placeholder(t, &session(2), None, &FipsCsprng)
+            .unwrap();
+        let own = tw.issue_decoy_placeholder(t, s, None, &FipsCsprng).unwrap();
+        let old = tw.issue_decoy_placeholder(t, s, None, &FipsCsprng).unwrap();
+        tw.retire_placeholder(t, s, &old);
+        let p = permit(&f.record);
+        let fence = f.broker.containment_fence();
+        let mut req = request(&f.key);
+        req.headers[0].1 = old.to_string();
+        assert_eq!(
+            f.broker
+                .execute_typed_call_fenced(&p, &f.record, None, req, None, || Ok(()))
+                .await,
+            Err(ForeignPlaceholderDetected)
+        );
+        assert!(!fence.is_fenced(t, None, Some(s)));
+        let mut req = request(&f.key);
+        req.headers[0].1 = if own_first {
+            [own.as_str(), foreign.as_str()]
+        } else {
+            [foreign.as_str(), own.as_str()]
+        }
+        .join(" ");
+        assert_eq!(
+            f.broker
+                .execute_typed_call_fenced(&p, &f.record, None, req, None, || Ok(()))
+                .await,
+            Err(PlaceholderTripwireTriggered)
+        );
+        assert!(fence.is_fenced(t, None, Some(s)));
+        f.assert_no_connection().await;
+    }
+}
+
+#[test]
+fn overlapping_lane_targets_and_empty_passthrough() {
+    let v = vault_fixture();
+    let m = meta(Reusable);
+    for target in [b"abcde", b"defgh"] {
+        v.issue_fixture(m.clone(), SecretBytes::new(target.to_vec()), &FipsCsprng)
+            .unwrap();
+    }
+    let tw = v.tripwire().unwrap();
+    assert_eq!(
+        tw.scrub_lane_output(&m.tenant_id, &m.session_id, b"=abcdefgh="),
+        (b"=[REDACTED]=".to_vec(), 1)
+    );
+    let big = vec![b'x'; MAX_SCAN_BYTES + 1];
+    assert_eq!(
+        tw.scrub_lane_output(&m.tenant_id, &session(2), &big),
+        (big, 0)
+    );
+}
+
+#[tokio::test]
+async fn validation_precedes_observation() -> TestResult {
+    let mut f = Fixture::new(Trusted, Reusable).await;
+    let events = Arc::new(Events::default());
+    f.broker = f.broker.with_tripwire_observer(events.clone());
+    let (relay, mut r, reports) = relay_fixture(&f, Arc::new(Fixed))?;
+    let relay = relay
+        .with_tripwire(f.vault.tripwire().unwrap().clone())
+        .with_tripwire_observer(events.clone());
+    for mode in 0..3 {
+        let mut req = request(&f.key);
+        req.headers[0].1 = f.key.as_str().into();
+        match mode {
+            0 => req.connector_id = f.key.as_str().into(),
+            1 => req.operation_name = "unknown".into(),
+            _ => req.body = f.key.as_str().as_bytes().to_vec(),
+        }
+        assert_eq!(
+            f.broker
+                .execute_typed_call_fenced(
+                    &permit(&f.record),
+                    &f.record,
+                    None,
+                    req,
+                    None,
+                    || Ok(())
+                )
+                .await,
+            Err(RequestDenied)
+        );
+    }
+    *r.prompt = format!("{}{}", f.key.as_str(), "x".repeat(MAX_INFER_PROMPT_BYTES));
+    assert_eq!(
+        relay.send_fenced(&r, &reports, None).await.unwrap_err(),
+        RequestDenied
+    );
+    assert!(events.0.lock().unwrap().is_empty());
+    for fence in [f.broker.containment_fence(), relay.containment_fence()] {
+        assert!(!fence.is_fenced(&r.tenant_id, None, Some(&r.session_id)));
+    }
+    f.assert_no_connection().await;
+    Ok(())
+}
+
+#[derive(Debug)]
+struct Disabled;
+impl DefensePolicyLookup for Disabled {
+    fn policy_for_tenant(&self, _: &TenantId) -> DefensePolicyV1 {
+        DefensePolicyV1 {
+            placeholder_tripwire_enabled: false,
+            ..DefensePolicyV1::strict_default()
+        }
+    }
+}
+#[tokio::test]
+async fn relaxed_policy_still_blocks_secrets() {
+    let mut f = Fixture::new(Trusted, Reusable).await;
+    f.broker = f.broker.with_defense_policy(Arc::new(Disabled));
+    let mut req = request(&f.key);
+    req.headers[0].1 = STANDARD.encode(STANDARD.encode(SECRET));
+    assert_eq!(
+        f.broker
+            .execute_typed_call_fenced(&permit(&f.record), &f.record, None, req, None, || Ok(()))
+            .await,
+        Err(PlaceholderTripwireTriggered)
+    );
+    f.assert_no_connection().await;
+}
+
+#[test]
+fn missing_detector_and_exhausted_budgets_deny() {
+    let m = meta(Reusable);
+    let (t, s) = (&m.tenant_id, &m.session_id);
+    assert_eq!(
+        tripwire::Checks::new(None).inspect(
+            &ContainmentFence::new(),
+            t,
+            s,
+            None,
+            "api",
+            (&[b"hello"], &[])
+        ),
+        Err(RequestDenied)
+    );
+    let v = vault_fixture();
+    issue(&v, &m);
+    let field = vec![b'a'; 132_000];
+    assert_eq!(
+        v.tripwire()
+            .unwrap()
+            .scan_outbound(t, s, None, "api", &[&field, &field]),
+        Err(RequestDenied)
+    );
+    assert_eq!(
+        SecretScrubber::check(&vec![b' '; 1024 * 1024], &[SECRET; 129]),
+        Err(RequestDenied)
+    );
+}
+
+#[test]
+fn preserve_literal_escapes_and_bound_dense_matches() {
+    assert_eq!(
+        SecretScrubber::check(br#"abc%61\/xyz"#, &[b"abc%61/xyz"]),
+        Err(SecretEchoDetected)
+    );
+    assert_eq!(
+        SecretScrubber::check(br"abc%61\nxyz", &[br"abca\nxyz"]),
+        Err(SecretEchoDetected)
+    );
+    let mut data = vec![b'a'; 24_000];
+    data.push(b'!');
+    assert_eq!(
+        SecretScrubber::scrub_stream_output(&data, &[&vec![b'a'; 4096]]),
+        (b"[REDACTED]".to_vec(), 1)
+    );
+    for text in nested_encodings("abcdefghijklmnop") {
+        let input = format!("!{text}!");
+        let (output, count) =
+            SecretScrubber::scrub_stream_output(input.as_bytes(), &[b"abcdefghijklmnop"]);
+        assert_eq!(count, 1);
+        assert!(output.starts_with(b"![REDACTED]") && output.ends_with(b"!"));
+    }
 }

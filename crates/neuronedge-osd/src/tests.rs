@@ -186,7 +186,7 @@ fn capability_checks_and_durable_counter() {
             .enabled
     );
 }
-async fn wire(path: &Path, bytes: Vec<u8>) -> DaemonResponse {
+pub(super) async fn wire(path: &Path, bytes: Vec<u8>) -> DaemonResponse {
     let mut client = UnixStream::connect(path).await.unwrap();
     client.write_all(&bytes).await.unwrap();
     let mut response = vec![];
@@ -1168,6 +1168,41 @@ async fn capability_mutations_need_admin_and_assertion() {
     assert_eq!(records[2]["credential_id"], "approve");
     assert_eq!(records[2]["outcome"], "enabled");
     assert_eq!(records[4]["outcome"], "disabled");
+}
+
+#[test]
+fn defense_policy_config_is_strict_in_both_formats() {
+    use neuronedge_os_types::{DefensePolicyV1, TenantId};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    assert!(config(root).defense_policies.is_empty());
+    let mut settings: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("config")).unwrap()).unwrap();
+    let policy = DefensePolicyV1::strict_default();
+    settings["defense_policies"] = json!({(ORG): policy});
+    for invalid in [false, true] {
+        if invalid {
+            settings["defense_policies"][ORG]["unknown"] = json!(true);
+        }
+        for (name, bytes) in [
+            ("config.json", serde_json::to_vec(&settings).unwrap()),
+            (
+                "config.toml",
+                toml::to_string(&settings).unwrap().into_bytes(),
+            ),
+        ] {
+            let path = root.join(name);
+            private(&path, &bytes);
+            let result = NeuronEdgeOsDaemonConfig::load(&path);
+            if invalid {
+                assert!(result.is_err(), "{name}");
+            } else {
+                let cfg = result.expect(name);
+                assert_eq!(cfg.defense_policies[&TenantId::parse(ORG).unwrap()], policy);
+                assert!(cfg.settings.approval_scopes.contains_key(&uid()));
+            }
+        }
+    }
 }
 
 #[test]
@@ -2275,4 +2310,32 @@ fn missing_role_map_and_unidentified_administrator_are_denied() {
         b"[[entries]]\nuid=13\nroles=[\"runtime_administrator\"]\n",
     );
     assert!(NeuronEdgeOsDaemon::start(cfg).is_err());
+}
+
+#[test]
+fn dispatch_error_distinguishes_pre_send_denial_from_response_echo() {
+    use neuronedge_os_egress::EgressError::*;
+    use task_runtime_adapters::traits::DispatchError;
+    for error in [PlaceholderTripwireTriggered, ForeignPlaceholderDetected] {
+        assert_eq!(
+            crate::adapter::dispatch_error(error),
+            DispatchError::NotSent(task_runtime_core::reason::ReasonCode::AuthorityDenied)
+        );
+    }
+    assert_eq!(
+        crate::adapter::dispatch_error(SecretEchoDetected),
+        DispatchError::Transport
+    );
+}
+
+#[test]
+fn completed_taint_during_send_check_invalidates_the_snapshot() {
+    let pending = crate::daemon::PendingTaint::default();
+    let task = neuronedge_os_types::TaskId::parse(task_id(1).as_str()).unwrap();
+    assert!(!pending.permits_snapshot(task.as_str(), || {
+        assert!(pending.begin(Some(&task)));
+        pending.committed(&task).unwrap();
+        true
+    }));
+    assert!(pending.permits_snapshot(task.as_str(), || true));
 }

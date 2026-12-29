@@ -198,6 +198,7 @@ struct Output {
 
 /// Immutable remote registry and trust configuration.
 pub struct AttestedInferenceRelay {
+    checks: crate::tripwire::Checks,
     fence: Arc<ContainmentFence>,
     claims: Mutex<BTreeMap<[u8; 32], (TenantId, TimestampMs)>>,
     endpoints: BTreeMap<EndpointId, RemoteInferenceEndpoint>,
@@ -215,6 +216,22 @@ impl fmt::Debug for AttestedInferenceRelay {
     }
 }
 impl AttestedInferenceRelay {
+    /// Share a session detector with credential issuance.
+    pub fn with_tripwire(mut self, tripwire: Arc<crate::PlaceholderTripwire>) -> Self {
+        self.checks.detector = Some(tripwire);
+        self
+    }
+    /// Use tenant-specific dispatch controls.
+    pub fn with_defense_policy(mut self, policy: Arc<dyn crate::DefensePolicyLookup>) -> Self {
+        self.checks.policy = policy;
+        self
+    }
+    /// Receive metadata about blocked requests.
+    pub fn with_tripwire_observer(mut self, observer: Arc<dyn crate::TripwireObserver>) -> Self {
+        self.checks.observer = observer;
+        self
+    }
+
     /// Validate all registered routes and reject duplicate supply identifiers.
     pub fn new(
         endpoints: impl IntoIterator<Item = RemoteInferenceEndpoint>,
@@ -236,6 +253,7 @@ impl AttestedInferenceRelay {
             }
         }
         Ok(Self {
+            checks: crate::tripwire::Checks::new(Some(Arc::default())),
             fence: Arc::new(ContainmentFence::new()),
             claims: Mutex::default(),
             endpoints: registry,
@@ -287,6 +305,22 @@ impl AttestedInferenceRelay {
             || !(1..=MAX_NEW_TOKENS).contains(&req.max_new_tokens)
         {
             return Err(RequestDenied);
+        }
+        let policy = self.checks.policy.policy_for_tenant(&req.tenant_id);
+        if policy.placeholder_tripwire_enabled && policy.placeholder_tripwire_inference_relay {
+            if let Some(detector) = &self.checks.detector {
+                detector.retire_expired(&req.tenant_id, &req.session_id, self.clock.now_ms()?)?;
+            }
+            self.checks.inspect(
+                &self.fence,
+                &req.tenant_id,
+                &req.session_id,
+                task_id,
+                req.target_endpoint_id
+                    .as_ref()
+                    .map_or("inference_relay", EndpointId::as_str),
+                (&[req.prompt.as_bytes()], &[]),
+            )?;
         }
         let supply: Vec<_> = self
             .endpoints

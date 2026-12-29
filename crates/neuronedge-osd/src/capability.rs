@@ -63,6 +63,7 @@ pub struct CapabilityHost {
     counters: PathBuf,
     state: Arc<Mutex<State>>,
     motion: Option<MotionStop>,
+    pub(crate) pending: Arc<crate::daemon::PendingTaint>,
 }
 struct MotionStop {
     runtime: task_runtime_runtime::runtime::Runtime,
@@ -77,7 +78,7 @@ impl std::fmt::Debug for MotionStop {
 }
 /// Read-only view of the current signed pack registry.
 #[derive(Clone)]
-pub struct LivePackGate(Arc<Mutex<State>>);
+pub struct LivePackGate(Arc<Mutex<State>>, Arc<crate::daemon::PendingTaint>);
 impl neuronedge_os_lane_posix::browser::LiveCapabilityGate for LivePackGate {
     fn is_enabled(
         &self,
@@ -94,12 +95,13 @@ impl neuronedge_os_lane_posix::browser::LiveCapabilityGate for LivePackGate {
 }
 impl task_runtime_runtime::motion::MotionActivationGate for LivePackGate {
     fn is_motion_active(&self) -> bool {
-        self.0.lock().is_ok_and(|state| {
-            state.activation.is_some()
-                && state.packs.get("cap-actuation-ros").is_some_and(|(_, s)| {
-                    s.enabled && s.entitled && s.console_enabled && s.local_allowed
-                })
-        })
+        self.1.motion_permitted()
+            && self.0.lock().is_ok_and(|state| {
+                state.activation.is_some()
+                    && state.packs.get("cap-actuation-ros").is_some_and(|(_, s)| {
+                        s.enabled && s.entitled && s.console_enabled && s.local_allowed
+                    })
+            })
     }
 }
 // ABI v1 signed identifiers use hyphens. Only this reserved side-effecting
@@ -122,6 +124,9 @@ impl CapabilityHost {
         receiver: Arc<dyn SimReceiver>,
         key: task_runtime_core::ed25519::SigningKey,
     ) -> Result<SignedEnvelope<EnvelopeOpenV1>, DaemonError> {
+        if !self.pending.permits(task.as_str()) {
+            return Err(Denied);
+        }
         let motion = self.motion.as_ref().ok_or(Denied)?;
         let org = motion
             .reader
@@ -154,7 +159,7 @@ impl CapabilityHost {
     }
     /// Check the live registry on each browser operation.
     pub fn live_gate(&self) -> LivePackGate {
-        LivePackGate(self.state.clone())
+        LivePackGate(self.state.clone(), self.pending.clone())
     }
     pub(crate) fn with_motion_owner<T>(
         &self,
@@ -239,6 +244,7 @@ impl CapabilityHost {
             identity,
             counters,
             motion: None,
+            pending: Default::default(),
             state: Arc::new(Mutex::new(State {
                 counts,
                 ..State::default()
