@@ -148,8 +148,11 @@ impl CapabilityHost {
             Arc::downgrade(state.activation.as_ref().ok_or(Denied)?)
         };
         let endpoint = Arc::new(ApprovedReceiver {
+            fault_reported: Default::default(),
+            pending: self.pending.clone(),
+            task: task.to_string(),
             activation,
-            _owner: owner,
+            owner,
             receiver,
         });
         Ok(motion
@@ -583,7 +586,11 @@ use task_runtime_core::{
 use task_runtime_runtime::motion::SimReceiver;
 
 struct ApprovedReceiver {
-    _owner: Arc<str>,
+    // The runtime may retransmit one terminal stop until acknowledgement.
+    fault_reported: std::sync::Mutex<bool>,
+    pending: Arc<crate::daemon::PendingTaint>,
+    task: String,
+    owner: Arc<str>,
     activation: std::sync::Weak<()>,
     receiver: Arc<dyn SimReceiver>,
 }
@@ -614,6 +621,38 @@ impl SimReceiver for ApprovedReceiver {
         self.receiver.open(open).await
     }
     fn stop(&self, c: &SignedEnvelope<SignedMotionCommandV1>) {
-        self.receiver.stop(c)
+        self.receiver.stop(c);
+        self.pending.motion_stop(
+            &self.owner,
+            &self.task,
+            c.payload.stop_reason,
+            &self.fault_reported,
+        );
+    }
+}
+impl crate::daemon::PendingTaint {
+    pub(crate) fn motion_stop(
+        &self,
+        tenant: &str,
+        task: &str,
+        reason: Option<task_runtime_core::motion::StopReason>,
+        reported: &std::sync::Mutex<bool>,
+    ) {
+        use task_runtime_core::motion::StopReason;
+        if matches!(
+            reason,
+            Some(StopReason::BoundsViolation | StopReason::PoseFault)
+        ) {
+            let mut reported = reported.lock().unwrap_or_else(|e| e.into_inner());
+            if !*reported
+                && self.signal(
+                    tenant,
+                    task,
+                    neuronedge_os_types::FrictionSignalKind::GeofenceOrSpeedProbe,
+                )
+            {
+                *reported = true;
+            }
+        }
     }
 }

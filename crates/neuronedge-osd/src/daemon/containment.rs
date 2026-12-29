@@ -122,19 +122,24 @@ impl NeuronEdgeOsDaemon {
             session_id: s.clone(),
             task_id: task.clone(),
         };
-        matches!(
-            self.runtime
-                .record_and_confirm_defense_event(
-                    subject,
-                    DefenseEventKind::SessionContained,
-                    DefenseSeverity::High,
-                    None,
-                    digest(reason.as_bytes()),
-                    digest(actor.as_bytes())
-                )
-                .await,
-            Ok((_, Some(_)))
-        )
+        match self
+            .runtime
+            .record_and_confirm_defense_event(
+                subject,
+                DefenseEventKind::SessionContained,
+                DefenseSeverity::High,
+                None,
+                digest(reason.as_bytes()),
+                digest(actor.as_bytes()),
+            )
+            .await
+        {
+            Ok((entry, Some(_))) => {
+                self.telemetry.offer(self, &entry);
+                true
+            }
+            _ => false,
+        }
     }
     pub(crate) async fn recover_sessions(&self) -> Result<(), DaemonError> {
         let rows = self
@@ -221,7 +226,7 @@ impl NeuronEdgeOsDaemon {
                 _ => false,
             };
             if !committed {
-                fence.halt_all_dispatch();
+                fence.halt_new_sends();
             }
             let cancel = self.runtime.contain_task_as_admin(p, t, &id).await;
             Ok((committed, cancel))

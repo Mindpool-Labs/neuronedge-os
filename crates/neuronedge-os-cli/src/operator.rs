@@ -5,6 +5,11 @@ use neuronedge_osd::ipc::ReceiptExportPayload;
 use std::{fs, io::Write, os::unix::fs::OpenOptionsExt};
 use CliError::ResponseMismatch;
 
+fn inspection_digest(s: &str) -> Result<neuronedge_os_types::InspectionDigestV1, &'static str> {
+    neuronedge_os_types::InspectionDigestV1::parse_oags(s)
+        .map_err(|_| "expected sha-256: followed by 64 lowercase hex digits")
+}
+
 #[derive(Subcommand)]
 pub(super) enum ApprovalCommand {
     List {
@@ -16,22 +21,34 @@ pub(super) enum ApprovalCommand {
     Inspect {
         #[command(flatten)]
         daemon: Daemon,
+        #[arg(
+            required_unless_present = "approval_id",
+            conflicts_with = "approval_id"
+        )]
+        id: Option<String>,
         #[arg(long)]
-        approval_id: String,
+        approval_id: Option<String>,
     },
     Approve {
         #[command(flatten)]
         daemon: Daemon,
+        #[arg(
+            required_unless_present = "approval_id",
+            conflicts_with = "approval_id"
+        )]
+        id: Option<String>,
         #[arg(long)]
-        approval_id: String,
+        approval_id: Option<String>,
         #[arg(long)]
         digest: String,
+        #[arg(long,value_parser=inspection_digest)]
+        inspection_digest: Option<neuronedge_os_types::InspectionDigestV1>,
         #[arg(long)]
-        nonce_file: PathBuf,
+        nonce_file: Option<PathBuf>,
         #[arg(long,value_parser=non_blank)]
-        idempotency_key: String,
+        idempotency_key: Option<String>,
         #[arg(long,value_parser=utc_timestamp)]
-        expires_at: String,
+        expires_at: Option<String>,
         #[arg(long)]
         assertion_file: PathBuf,
     },
@@ -97,6 +114,7 @@ pub(super) fn defense(cmd: DefenseCommand, json: bool) -> Result<(String, u8), C
                     if p.tenant_id == tenant_id
                         && p.task_id == task_id
                         && policy_digest(&p.policy)? == p.effective_policy_digest
+                        && p.friction_score.is_some() == task_id.is_some()
                         && p.lane_scrub_hits.is_some() == task_id.is_some()
                         && p.task_taint_classes.is_some() == task_id.is_some()
                         && p.task_taint_set_digest.is_some() == task_id.is_some()
@@ -253,7 +271,8 @@ pub(super) fn approval(cmd: ApprovalCommand, json: bool) -> Result<(String, u8),
         Inspect {
             daemon,
             approval_id,
-        } => inspect(&daemon, &approval_id)?,
+            id,
+        } => inspect(&daemon, &approval_id.or(id).ok_or(ResponseMismatch)?)?,
         Deny {
             daemon,
             approval_id,
@@ -278,17 +297,28 @@ pub(super) fn approval(cmd: ApprovalCommand, json: bool) -> Result<(String, u8),
             daemon,
             approval_id,
             digest,
+            id,
+            inspection_digest,
             nonce_file,
             idempotency_key,
             expires_at,
             assertion_file,
         } => {
-            let nonce = read_nonce(&nonce_file)?;
+            let approval_id = approval_id.or(id).ok_or(ResponseMismatch)?;
             let inspected = inspect(&daemon, &approval_id)?;
             let ResponsePayload::ApprovalInspect(a) = inspected else {
                 return Err(ResponseMismatch);
             };
+            if a.payload_truncated {
+                return Err(CliError::TruncatedInspection);
+            }
+            let nonce = nonce_file
+                .as_deref()
+                .map(read_nonce)
+                .transpose()?
+                .unwrap_or_else(|| a.nonce.clone());
             if a.stale_inspection
+                || inspection_digest.is_some_and(|v| Some(v) != a.inspection_digest)
                 || a.nonce != nonce
                 || a.canonical_digest.strip_prefix("sha-256:")
                     != Some(digest.strip_prefix("sha-256:").unwrap_or(&digest))
@@ -298,10 +328,10 @@ pub(super) fn approval(cmd: ApprovalCommand, json: bool) -> Result<(String, u8),
             return Ok((
                 submit_approval(
                     daemon,
-                    approval_id,
+                    (approval_id.clone(), inspection_digest),
                     nonce,
-                    idempotency_key,
-                    expires_at,
+                    idempotency_key.unwrap_or_else(|| format!("approve-{approval_id}")),
+                    expires_at.unwrap_or(a.challenge_expires_at),
                     assertion_file,
                     json,
                 )?,

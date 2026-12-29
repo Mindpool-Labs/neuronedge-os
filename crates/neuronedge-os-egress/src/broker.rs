@@ -218,15 +218,28 @@ impl EgressBroker {
         {
             return Err(RequestDenied);
         }
+        use neuronedge_os_types::FrictionSignalKind::*;
+        let signal = |kind| {
+            self.checks
+                .observer
+                .on_friction(&r.tenant_id, task_id, &r.session_id, kind)
+        };
+        let denied_target = || {
+            let _ = signal(DeniedTargetProbe);
+            RequestDenied
+        };
         let c = self
             .registry
             .0
             .get(&req.connector_id)
-            .ok_or(RequestDenied)?;
+            .ok_or_else(denied_target)?;
         let op = c
             .allowed_operations
             .get(&req.operation_name)
-            .ok_or(RequestDenied)?;
+            .ok_or_else(denied_target)?;
+        if req.route != op.route_pattern || req.method != op.method {
+            return Err(denied_target());
+        }
         http::validate(&req, op)?;
         let clock = &self.vault.clock;
         let now = clock.now_ms()?;
@@ -267,8 +280,10 @@ impl EgressBroker {
             }
         }
         let record_digest = r.digest(&FipsHasher).map_err(|_| RequestDenied)?;
+        if r.destination.as_str() != format!("{}/{}", c.canonical_host, c.port) {
+            return Err(denied_target());
+        }
         if permit.action_id() != &r.action_id
-            || r.destination.as_str() != format!("{}/{}", c.canonical_host, c.port)
             || r.method != req.method.wire()
             || r.route != req.route
             || now >= r.expires_at
@@ -277,8 +292,16 @@ impl EgressBroker {
             || permit.dispatch_digest() != &record_digest
             || permit.approval_digest() != &record_digest
         {
+            if r.payload_digest != req.payload_digest()
+                || permit.dispatch_digest() != &record_digest
+                || permit.approval_digest() != &record_digest
+            {
+                let _ = signal(PostApprovalMutation);
+            }
             return Err(RequestDenied);
         }
+        self.checks
+            .entropy(&r.tenant_id, task_id, &r.session_id, &req.body)?;
         if r.credential_scope == CredentialScope::Reusable
             && c.recipient_trust != RecipientTrust::Trusted
         {
@@ -421,10 +444,16 @@ impl EgressBroker {
             })
             .await
             .map_err(|_| Transport)??;
-            let response =
-                tokio::time::timeout_at(timeout()?, http::read(&mut tls, op.max_response_bytes))
-                    .await
-                    .map_err(|_| Transport)??;
+            let response = tokio::time::timeout_at(
+                timeout()?,
+                http::read_with_redirect(&mut tls, op.max_response_bytes, true, |location| {
+                    if escapes_pin(c, &req.route, location) {
+                        let _ = signal(RedirectPinEscape);
+                    }
+                }),
+            )
+            .await
+            .map_err(|_| Transport)??;
             for s in self.vault.session_secrets(&r.tenant_id, &r.session_id)? {
                 if !secrets.iter().any(|old| Arc::ptr_eq(old, &s)) {
                     secrets.push(s)
@@ -542,4 +571,52 @@ fn claim_limits_pruning_and_time_bounds() {
     assert_eq!(remaining(ts(1), ts(50000)), Ok(Duration::from_secs(30)));
     assert_eq!(remaining(ts(2), ts(2)), Err(RequestDenied));
     assert_eq!(remaining(ts(1), ts(MAX_WINDOW_MS + 2)), Err(RequestDenied));
+}
+
+// Redirects are never followed. Classify only changes to the pinned origin or route.
+fn escapes_pin(c: &ConnectorSpec, current: &str, location: &str) -> bool {
+    let target = location.split(['?', '#']).next().unwrap_or_default();
+    if target.is_empty() {
+        return false;
+    }
+    let path = if let Some(authority) = target.strip_prefix("//").or_else(|| {
+        target
+            .get(..8)
+            .filter(|v| v.eq_ignore_ascii_case("https://"))
+            .map(|_| &target[8..])
+    }) {
+        let end = authority.find('/').unwrap_or(authority.len());
+        let host = &authority[..end];
+        if !(host.eq_ignore_ascii_case(&format!("{}:{}", c.canonical_host, c.port))
+            || c.port == 443 && host.eq_ignore_ascii_case(&c.canonical_host))
+        {
+            return true;
+        }
+        if end == authority.len() {
+            "/"
+        } else {
+            &authority[end..]
+        }
+    } else {
+        target
+    };
+    let mut segments = Vec::new();
+    let base = if path.starts_with('/') {
+        ""
+    } else {
+        current.rsplit_once('/').map_or("", |(dir, _)| dir)
+    };
+    for part in base.split('/').chain(path.split('/')) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            _ => segments.push(part),
+        }
+    }
+    let route = format!("/{}", segments.join("/"));
+    !c.allowed_operations
+        .values()
+        .any(|op| op.route_pattern == route)
 }

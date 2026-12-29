@@ -171,21 +171,40 @@ impl EgressActionAdapter {
     ) -> Result<(), EgressError> {
         let reader = self.reader.as_ref().ok_or(EgressError::RequestDenied)?;
         let pending = self.pending.as_ref().ok_or(EgressError::RequestDenied)?;
-        pending
-            .permits_snapshot(a.task_id.as_str(), || {
-                reader
-                    .read(|tx| {
-                        let binding = tx.action_defense_binding(&a.action_id, &a.attempt_id)?;
-                        Ok(
-                            binding.taint_set_digest == tx.task_taint_classes(&a.task_id)?.1
-                                && binding.defense_policy_digest
-                                    == tx.effective_defense_policy(t)?.effective_policy_digest,
-                        )
-                    })
-                    .unwrap_or(false)
-            })
-            .then_some(())
-            .ok_or(EgressError::RequestDenied)
+        let mut mutated = false;
+        let allowed = pending.permits_snapshot(a.task_id.as_str(), || {
+            reader
+                .read(|tx| {
+                    let Some(stored) = tx.get_action(&a.action_id)?.filter(|v| {
+                        v.task_id == a.task_id
+                            && v.attempt_id == a.attempt_id
+                            && v.org_id.as_str() == t.as_str()
+                    }) else {
+                        return Ok(false);
+                    };
+                    mutated = task_runtime_core::canonical::bytes(
+                        stored.canonical_parameters.as_value(),
+                    )? != task_runtime_core::canonical::bytes(
+                        a.canonical_parameters.as_value(),
+                    )? || stored.normalized_target != a.normalized_target
+                        || stored.method != a.method
+                        || stored.approval_binding_digest != a.approval_binding_digest;
+                    let binding = tx.action_defense_binding(&a.action_id, &a.attempt_id)?;
+                    Ok(!mutated
+                        && binding.taint_set_digest == tx.task_taint_classes(&a.task_id)?.1
+                        && binding.defense_policy_digest
+                            == tx.effective_defense_policy(t)?.effective_policy_digest)
+                })
+                .unwrap_or(false)
+        });
+        if mutated {
+            pending.signal(
+                t.as_str(),
+                a.task_id.as_str(),
+                neuronedge_os_types::FrictionSignalKind::PostApprovalMutation,
+            );
+        }
+        allowed.then_some(()).ok_or(EgressError::RequestDenied)
     }
     // A POST operation is selected by the approved method. The connector independently
     // checks its verb, exact route, allowed headers and payload limit before DNS.
@@ -329,6 +348,13 @@ impl ActionAdapter for EgressActionAdapter {
             || resolved.method != a.method
             || resolved.normalized_target != a.normalized_target
         {
+            if let Some(p) = &self.pending {
+                p.signal(
+                    a.org_id.as_str(),
+                    a.task_id.as_str(),
+                    neuronedge_os_types::FrictionSignalKind::PostApprovalMutation,
+                );
+            }
             return Err(denied);
         }
         let (record, call) = self.prepare(a, cost).map_err(DispatchError::NotSent)?;

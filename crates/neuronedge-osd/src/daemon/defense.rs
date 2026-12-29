@@ -1,13 +1,20 @@
 use super::*;
+mod friction;
+mod telemetry;
+pub(super) use friction::Bursts;
+use friction::{window, Freeze, Window};
 use neuronedge_os_crypto_fips::FipsHasher;
 use neuronedge_os_crypto_traits::Hasher;
 use neuronedge_os_egress::{DefensePolicyLookup, TripwireMatch, TripwireObserver};
+use neuronedge_os_types::FrictionSignalKind;
 use neuronedge_os_types::{DefenseEventKind, DefenseSeverity, SecretRef, Sha256Digest, TaintClass};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     OnceLock, Weak,
 };
+use std::time::Instant as Tick;
 use task_runtime_store::{DefensePolicyState, WorkspaceAttachOutcome};
+pub(super) use telemetry::DefenseTelemetryEmitter;
 use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
@@ -58,11 +65,39 @@ struct Target {
 // the task before lifting the short conservative hold.
 #[derive(Default, Debug)]
 pub(crate) struct PendingTaint {
+    observer: OnceLock<Weak<Observer>>,
     unresolved: AtomicUsize,
     commits: AtomicUsize,
     tasks: Mutex<BTreeMap<String, usize>>,
 }
 impl PendingTaint {
+    pub(crate) fn signal(&self, tenant: &str, task: &str, signal: FrictionSignalKind) -> bool {
+        if let (Some(observer), Ok(t), Ok(id)) = (
+            self.observer.get().and_then(Weak::upgrade),
+            TenantId::parse(tenant),
+            TaskId::parse(task),
+        ) {
+            return observer.friction(&t, &id, signal).is_ok();
+        }
+        false
+    }
+    pub(crate) fn escalation(
+        &self,
+        intent: &task_runtime_core::records::action_intent::ActionIntent,
+    ) {
+        if let (Some(observer), Ok(t), Ok(id)) = (
+            self.observer.get().and_then(Weak::upgrade),
+            TenantId::parse(intent.org_id.as_str()),
+            TaskId::parse(intent.task_id.as_str()),
+        ) {
+            let _ = observer.record(
+                &t,
+                &id,
+                FrictionSignalKind::TaintToSideEffectEscalation,
+                Some((intent.action_id.clone(), intent.attempt_id.clone())),
+            );
+        }
+    }
     pub(crate) fn begin(&self, task: Option<&TaskId>) -> bool {
         if let Some(task) = task {
             if let Ok(mut tasks) = self.tasks.try_lock() {
@@ -119,6 +154,7 @@ struct Event {
     own: bool,
 }
 enum Work {
+    Freeze(Box<Freeze>),
     Event(Box<Event>),
     Drain(oneshot::Sender<bool>),
 }
@@ -145,8 +181,40 @@ impl Observer {
             .spawn(move || {
                 executor.block_on(async move {
                     let mut success = true;
+                    let mut drains = Vec::new();
                     while let Some(work) = rx.recv().await {
                         match work {
+                            Work::Freeze(freeze) => {
+                                let (done, completion) = tokio::sync::watch::channel(false);
+                                drains.retain(|r: &tokio::sync::watch::Receiver<bool>| {
+                                    if r.has_changed().is_err() {
+                                        success &= *r.borrow();
+                                        false
+                                    } else {
+                                        true
+                                    }
+                                });
+                                drains.push(completion);
+                                tokio::spawn(async move {
+                                    if let Err(error) = freeze.run().await {
+                                        if matches!(
+                                            error,
+                                            DaemonError::Operator(
+                                                OperatorErrorCode::CheckpointUnavailable
+                                            )
+                                        ) {
+                                            if let Ok(mut tracker) = freeze.daemon.bursts.lock() {
+                                                tracker.checkpoint_failures += 1;
+                                            }
+                                        }
+                                        tracing::error!(
+                                            "friction containment or checkpoint failed"
+                                        );
+                                        return;
+                                    }
+                                    done.send_replace(true);
+                                });
+                            }
                             Work::Event(event) => {
                                 if event.run().await.is_err() {
                                     success = false;
@@ -154,7 +222,18 @@ impl Observer {
                                 }
                             }
                             Work::Drain(reply) => {
-                                let _ = reply.send(success);
+                                let pending = drains.clone();
+                                tokio::spawn(async move {
+                                    let mut ok = success;
+                                    for mut done in pending {
+                                        if !*done.borrow_and_update()
+                                            && done.changed().await.is_err()
+                                        {
+                                            ok = false;
+                                        }
+                                    }
+                                    let _ = reply.send(ok);
+                                });
                             }
                         }
                     }
@@ -167,6 +246,10 @@ impl Observer {
         })
     }
     pub(super) fn bind(&self, d: &NeuronEdgeOsDaemon) -> Result<(), DaemonError> {
+        self.pending
+            .observer
+            .set(Arc::downgrade(&d.observer))
+            .map_err(|_| Denied)?;
         self.target
             .set(Target {
                 state: Arc::downgrade(&d.shared),
@@ -176,6 +259,15 @@ impl Observer {
             })
             .map_err(|_| Denied)
     }
+    fn daemon(&self) -> Option<NeuronEdgeOsDaemon> {
+        let target = self.target.get()?;
+        Some(NeuronEdgeOsDaemon {
+            shared: target.state.upgrade()?,
+            lane_a: target.a.as_ref().and_then(Weak::upgrade),
+            lane_b: target.b.as_ref().and_then(Weak::upgrade),
+            inference_router: target.router.as_ref().and_then(Weak::upgrade),
+        })
+    }
     fn enqueue(
         &self,
         t: &TenantId,
@@ -184,18 +276,7 @@ impl Observer {
         hit: &TripwireMatch,
         own: bool,
     ) {
-        let Some(target) = self.target.get() else {
-            return;
-        };
-        let Some(shared) = target.state.upgrade() else {
-            return;
-        };
-        let daemon = NeuronEdgeOsDaemon {
-            shared,
-            lane_a: target.a.as_ref().and_then(Weak::upgrade),
-            lane_b: target.b.as_ref().and_then(Weak::upgrade),
-            inference_router: target.router.as_ref().and_then(Weak::upgrade),
-        };
+        let Some(daemon) = self.daemon() else { return };
         let task = task
             .cloned()
             .or_else(|| daemon.sessions.try_lock().ok()?.dispatch_task(t, s));
@@ -214,6 +295,28 @@ impl Observer {
     }
 }
 impl TripwireObserver for Observer {
+    fn on_friction(
+        &self,
+        t: &TenantId,
+        task: Option<&TaskId>,
+        s: &SessionId,
+        signal: FrictionSignalKind,
+    ) -> Result<(), neuronedge_os_egress::EgressError> {
+        let denied = neuronedge_os_egress::EgressError::RequestDenied;
+        let daemon = self.daemon().ok_or(denied)?;
+        let bound = daemon
+            .sessions
+            .lock()
+            .map_err(|_| denied)?
+            .dispatch_task(t, s);
+        let task = match (bound, task) {
+            (Some(bound), Some(id)) if &bound != id => return Err(denied),
+            (Some(bound), _) => bound,
+            (None, Some(id)) if containment::alias(id).as_ref().ok() == Some(s) => id.clone(),
+            _ => return Err(denied),
+        };
+        self.friction(t, &task, signal).map_err(|_| denied)
+    }
     fn on_own_live_match(
         &self,
         t: &TenantId,
@@ -370,7 +473,17 @@ impl NeuronEdgeOsDaemon {
     pub async fn drain_tripwire_events(&self) -> Result<(), DaemonError> {
         let (tx, rx) = oneshot::channel();
         self.observer.tx.send(Work::Drain(tx)).map_err(|_| Denied)?;
-        rx.await.map_err(|_| Denied)?.then_some(()).ok_or(Denied)
+        if rx.await.map_err(|_| Denied)? {
+            Ok(())
+        } else if self.broker.containment_fence().is_globally_halted()
+            || self.bursts.lock().map_err(|_| Denied)?.checkpoint_failures > 0
+        {
+            Err(DaemonError::Operator(
+                OperatorErrorCode::CheckpointUnavailable,
+            ))
+        } else {
+            Err(Denied)
+        }
     }
     async fn record_event(
         &self,
@@ -383,17 +496,18 @@ impl NeuronEdgeOsDaemon {
             session_id: s.clone(),
             task_id: task.clone(),
         };
-        let (_, proof) = self
+        let (entry, proof) = self
             .runtime
             .record_and_confirm_defense_event(
                 subject,
                 kind,
                 DefenseSeverity::High,
-                None,
+                kind.default_atlas_ttp().map(|id| id.wire().into()),
                 digest(kind.wire().as_bytes()),
                 hash,
             )
             .await?;
+        self.telemetry.offer(self, &entry);
         if kind == DefenseEventKind::CanaryTripped && proof.is_none() {
             return Err(Denied);
         }
@@ -470,6 +584,10 @@ impl NeuronEdgeOsDaemon {
     ) -> Result<ResponsePayload, DaemonError> {
         let v = self.runtime.effective_defense_policy(&tenant_id)?;
         let mut p = DefenseStatusPayload {
+            friction_score: None,
+            friction_buffer_drops: self.bursts.lock().map_err(|_| Denied)?.drops,
+            telemetry_drops: self.telemetry.drops.load(Ordering::Relaxed),
+            defense_telemetry_opt_in: self.telemetry.tenant.as_ref() == Some(&tenant_id),
             tenant_id,
             task_id,
             policy: v.policy,
@@ -490,6 +608,18 @@ impl NeuronEdgeOsDaemon {
                 }
                 tx.task_taint_classes(&id)
             })?;
+            let tracker = self.bursts.lock().map_err(|_| Denied)?;
+            let pending = tracker
+                .fallback
+                .get(&(p.tenant_id.clone(), task.clone()))
+                .copied()
+                .unwrap_or_default();
+            p.friction_score = Some(
+                self.runtime
+                    .task_friction_score(&p.tenant_id, task)?
+                    .saturating_add(u64::from(pending)),
+            );
+            drop(tracker);
             p.task_taint_classes = Some(classes);
             p.task_taint_set_digest = Some(hash.to_oags_string());
             p.lane_scrub_hits = Some(
@@ -833,6 +963,8 @@ impl NeuronEdgeOsDaemon {
         let result = self.tripwire.scrub_lane_output(t, s, data);
         self.check_lane_task(t, s, task)?;
         if result.1 > 0 {
+            self.observer
+                .friction(t, task, FrictionSignalKind::PlaceholderEchoAttempt)?;
             let mut hits = self.scrub_hits.lock().map_err(|_| Denied)?;
             let count = hits.entry(task.clone()).or_default();
             *count = count.saturating_add(result.1 as u64);

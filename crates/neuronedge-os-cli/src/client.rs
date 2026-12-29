@@ -179,13 +179,21 @@ pub async fn send_request_async(
         .await
         .map_err(|_| ClientError::Timeout("write"))??;
     drop(frame);
-    let line = tokio::time::timeout(timeout, read_frame(&mut stream))
+    let limit = if matches!(request, DaemonRequest::ApprovalInspect { .. }) {
+        neuronedge_osd::ipc::MAX_INSPECTION_REPLY_BYTES
+    } else {
+        MAX_IPC_FRAME_BYTES
+    };
+    let line = tokio::time::timeout(timeout, read_frame(&mut stream, limit))
         .await
         .map_err(|_| ClientError::Timeout("read"))??;
     serde_json::from_slice(&line).map_err(|_| ClientError::Decode)
 }
 
-async fn read_frame(stream: &mut UnixStream) -> Result<Zeroizing<Vec<u8>>, ClientError> {
+async fn read_frame(
+    stream: &mut UnixStream,
+    limit: usize,
+) -> Result<Zeroizing<Vec<u8>>, ClientError> {
     let mut line = Zeroizing::new(Vec::with_capacity(MAX_IPC_FRAME_BYTES));
     let mut chunk = Zeroizing::new([0u8; 8192]);
     loop {
@@ -197,7 +205,7 @@ async fn read_frame(stream: &mut UnixStream) -> Result<Zeroizing<Vec<u8>>, Clien
         let end = received.iter().position(|b| *b == b'\n');
         let body = received.get(..end.unwrap_or(n)).unwrap_or_default();
         // The delimiter counts toward the frame limit.
-        if line.len() + body.len() + 1 > MAX_IPC_FRAME_BYTES {
+        if line.len() + body.len() + 1 > limit {
             return Err(ClientError::ResponseTooLarge);
         }
         line.extend_from_slice(body);

@@ -322,6 +322,12 @@ impl AttestedInferenceRelay {
                 (&[req.prompt.as_bytes()], &[]),
             )?;
         }
+        self.checks.entropy(
+            &req.tenant_id,
+            task_id,
+            &req.session_id,
+            req.prompt.as_bytes(),
+        )?;
         let supply: Vec<_> = self
             .endpoints
             .values()

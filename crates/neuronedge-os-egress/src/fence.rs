@@ -37,6 +37,7 @@ fn keys(tenant: &TenantId, task: Option<&TaskId>, session: Option<&SessionId>) -
 #[derive(Debug, Default)]
 struct FenceState {
     halted: bool,
+    sends_halted: bool,
     next_id: u64,
     fenced: BTreeSet<Key>,
     fenced_counts: BTreeMap<TenantId, usize>,
@@ -46,7 +47,7 @@ struct FenceState {
 
 impl FenceState {
     fn blocked(&self, keys: &BTreeSet<Key>) -> bool {
-        self.halted || keys.iter().any(|key| self.fenced.contains(key))
+        self.halted || self.sends_halted || keys.iter().any(|key| self.fenced.contains(key))
     }
 
     fn snapshot(&self, keys: &BTreeSet<Key>) -> FenceSnapshot {
@@ -186,9 +187,15 @@ impl ContainmentFence {
         self.lock().halt()
     }
 
+    /// Refuse new sends without revoking unrelated session state.
+    pub fn halt_new_sends(&self) {
+        self.lock().sends_halted = true;
+    }
+
     /// Check the process-wide halt for this fence.
     pub fn is_globally_halted(&self) -> bool {
-        self.lock().halted
+        let state = self.lock();
+        state.halted || state.sends_halted
     }
 
     /// Admit one identified send and register it under every supplied key.

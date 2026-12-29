@@ -2096,6 +2096,10 @@ fn defense_status_challenge_and_apply() -> Test {
         task_taint_classes: None,
         task_taint_set_digest: None,
         lane_scrub_hits: None,
+        friction_score: None,
+        friction_buffer_drops: 0,
+        telemetry_drops: 0,
+        defense_telemetry_opt_in: false,
     });
     let (out, req) =
         Mock::ok(status.clone())?.run(&["defense", "status", "--tenant-id", &org, "--json"])?;
@@ -2219,7 +2223,7 @@ fn approval_approve_rejects_stale_inspection() -> Test {
     args.insert(0, "approval");
     let digest = ZERO.to_oags_string();
     args.extend(["--digest", &digest, "--json"]);
-    let payload = ApprovalInspectPayload {
+    let mut payload = ApprovalInspectPayload {
         approval_id: "approval".into(),
         org_id: id("org"),
         task_id: id("task"),
@@ -2235,10 +2239,47 @@ fn approval_approve_rejects_stale_inspection() -> Test {
         taint_set_digest: digest.clone(),
         defense_policy_digest: digest.clone(),
         stale_inspection: true,
+        inspection_digest: None,
+        inspector_version: None,
+        payload_truncated: false,
+        inspection_warnings: vec![],
+        entropy_milli_bits: None,
+        cloud_approval_eligible: false,
+        challenge_v4: None,
+        challenge_expires_at: "expiry".into(),
     };
-    let (out, req) = Mock::ok(ResponsePayload::ApprovalInspect(payload))?.run(&args)?;
+    let (out, req) = Mock::ok(ResponsePayload::ApprovalInspect(payload.clone()))?.run(&args)?;
     assert_eq!(req["method"], "approval_inspect");
     assert_eq!(out.exit_code, EXIT_FAILURE);
     assert!(out.stdout.contains("stale_inspection"), "{out:?}");
+    payload.stale_inspection = false;
+    payload.payload_truncated = true;
+    let (out, req) = Mock::ok(ResponsePayload::ApprovalInspect(payload))?.run(&args)?;
+    assert_eq!(req["method"], "approval_inspect");
+    assert_eq!(out.exit_code, EXIT_FAILURE);
+    assert_eq!(
+        serde_json::from_str::<Value>(&out.stdout)?["error"],
+        json!({"code":"payload_truncated","message":"approval refused because the inspection was truncated"})
+    );
     Ok(())
+}
+
+#[test]
+fn positional_inspection_and_digest_syntax() {
+    let parse = |digest: &str| {
+        Cli::try_parse_from([
+            "cli",
+            "approval",
+            "approve",
+            "a",
+            "--digest",
+            &ZERO.to_oags_string(),
+            "--inspection-digest",
+            digest,
+            "--assertion-file",
+            "proof",
+        ])
+    };
+    assert!(parse(&ZERO.to_oags_string()).is_ok());
+    assert!(parse("bad").is_err());
 }

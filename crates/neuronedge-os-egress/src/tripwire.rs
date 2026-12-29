@@ -69,6 +69,16 @@ impl DefensePolicyLookup for StrictDefaultDefensePolicy {
 }
 /// Receives metadata only, after the containment decision.
 pub trait TripwireObserver: Send + Sync + fmt::Debug {
+    /// Record a host-observed signal before returning or admitting a send.
+    fn on_friction(
+        &self,
+        _tenant: &TenantId,
+        _task: Option<&TaskId>,
+        _session: &SessionId,
+        _signal: neuronedge_os_types::FrictionSignalKind,
+    ) -> Result<(), EgressError> {
+        Ok(())
+    }
     /// The sender is fenced.
     fn on_own_live_match(
         &self,
@@ -634,6 +644,24 @@ pub(crate) struct Checks {
     pub observer: Arc<dyn TripwireObserver>,
 }
 impl Checks {
+    pub(crate) fn entropy(
+        &self,
+        t: &TenantId,
+        task: Option<&TaskId>,
+        s: &SessionId,
+        data: &[u8],
+    ) -> Result<(), EgressError> {
+        use neuronedge_os_types::{
+            shannon_entropy_milli_bits, FrictionSignalKind, ENTROPY_HIGH_MILLI_BITS,
+        };
+        if (data.len() >= 128 && shannon_entropy_milli_bits(data) >= ENTROPY_HIGH_MILLI_BITS)
+            || encoded_entropy(data)
+        {
+            self.observer
+                .on_friction(t, task, s, FrictionSignalKind::EgressEntropySpike)?;
+        }
+        Ok(())
+    }
     pub fn new(detector: Option<Arc<PlaceholderTripwire>>) -> Self {
         Self {
             detector,
@@ -664,4 +692,58 @@ impl Checks {
             }
         }
     }
+}
+
+// Limit both token scanning and total decoder input. A 64-digit digest never qualifies.
+fn encoded_entropy(data: &[u8]) -> bool {
+    use base64::{
+        engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD},
+        Engine,
+    };
+    use neuronedge_os_types::{shannon_entropy_milli_bits, ENTROPY_HIGH_MILLI_BITS};
+    const SCAN: usize = 1024 * 1024;
+    const DECODE: usize = 64 * 1024;
+    let mut budget = DECODE;
+    for token in data[..data.len().min(SCAN)]
+        .split(|b| !b.is_ascii_alphanumeric() && !matches!(b, b'+' | b'/' | b'-' | b'_'))
+    {
+        if token.len() < 96 {
+            continue;
+        }
+        if budget < 96 {
+            break;
+        }
+        let token = &token[..token.len().min(budget)];
+        budget -= token.len();
+        let decoded = if token.len() % 2 == 0 && token.iter().all(u8::is_ascii_hexdigit) {
+            let digit = |b: u8| {
+                if b.is_ascii_digit() {
+                    b - b'0'
+                } else {
+                    b.to_ascii_lowercase() - b'a' + 10
+                }
+            };
+            token
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| digit(p[0]) << 4 | digit(p[1]))
+                .collect()
+        } else {
+            let engine = if token.contains(&b'-') || token.contains(&b'_') {
+                URL_SAFE_NO_PAD
+            } else {
+                STANDARD_NO_PAD
+            };
+            let Ok(bytes) = engine.decode(token) else {
+                continue;
+            };
+            bytes
+        };
+        let decoded = Zeroizing::new(decoded);
+        if decoded.len() >= 48 && shannon_entropy_milli_bits(&decoded) >= ENTROPY_HIGH_MILLI_BITS {
+            return true;
+        }
+    }
+    false
 }

@@ -65,6 +65,9 @@ async fn receipt(
         LedgerReceiptEntry::V2(v) if matches!(v.kind,ReceiptKindV2::DefenseEvent{kind:k,..} if k==kind)&&s.is_none_or(|s|matches!(&v.subject,ReceiptSubject::Session{session_id,..} if session_id==s))=>Some(v),
         _=>None
     }).unwrap();
+    assert!(
+        matches!(&entry.kind, ReceiptKindV2::DefenseEvent{ttp_id,..} if ttp_id.as_deref()==kind.default_atlas_ttp().map(|id|id.wire()))
+    );
     if kind != DefenseEventKind::TaintEscalated {
         assert!(cp.unwrap().confirmed_seq >= entry.seq)
     }
@@ -139,16 +142,27 @@ fn meta(s: &SessionId) -> SecretBindingMeta {
     }
 }
 fn configured(root: &Path) -> Arc<NeuronEdgeOsDaemon> {
-    let mut cfg = config(root);
+    configured_with(root, config(root))
+}
+fn configured_with(root: &Path, cfg: NeuronEdgeOsDaemonConfig) -> Arc<NeuronEdgeOsDaemon> {
+    configured_endpoint(root, cfg, "127.0.0.1:1".parse().unwrap(), 443, [9; 32])
+}
+fn configured_endpoint(
+    root: &Path,
+    mut cfg: NeuronEdgeOsDaemonConfig,
+    addr: std::net::SocketAddr,
+    port: u16,
+    pin: [u8; 32],
+) -> Arc<NeuronEdgeOsDaemon> {
     cfg.test_transport = Some(daemon::TestTransport {
-        addr: "127.0.0.1:1".parse().unwrap(),
+        addr,
         connect: loopback,
         clock: |v| set_clock(v, Arc::new(Clock)),
     });
     cfg.connectors = ConnectorRegistry::new([ConnectorSpec {
         connector_id: "api".into(),
         canonical_host: "example.org".into(),
-        port: 443,
+        port,
         recipient_trust: neuronedge_os_policy::RecipientTrust::Trusted,
         attested_identity: None,
         allowed_operations: [(
@@ -161,7 +175,7 @@ fn configured(root: &Path) -> Arc<NeuronEdgeOsDaemon> {
                 max_response_bytes: 128,
                 allowed_request_headers: Default::default(),
                 allowed_response_fields: Default::default(),
-                tls_pins: SpkiPinSet::new(vec![[9; 32]]).unwrap(),
+                tls_pins: SpkiPinSet::new(vec![pin]).unwrap(),
             },
         )]
         .into(),
@@ -347,6 +361,7 @@ async fn tripwire_and_denial() {
     )
     .await;
     assert!(d.issue_session_decoy(&t, &b, Some(w)).is_err());
+    assert_eq!(d.runtime().task_friction_score(&t, &task(4)).unwrap(), 0);
     let previous = receipt(&d, DefenseEventKind::TaintEscalated, Some(&b)).await;
     opaque(root, infer(&b, old.as_str().to_owned())).await;
     d.drain_tripwire_events().await.unwrap();
@@ -781,6 +796,13 @@ async fn taint_and_approval() {
         active.push((s, action));
     }
     let adapter = EgressActionAdapter::for_daemon(&d, "api".into(), vec![]);
+    for _ in 0..10 {
+        assert!(d
+            .dispatch_lane_action(&t, &task_id(1), &active[0].1.action_id)
+            .await
+            .is_err());
+        assert_eq!(d.runtime().task_friction_score(&t, &task(1)).unwrap(), 4);
+    }
     adapter.check_before_send(&active[3].1, &t).unwrap();
     assert!(host.pending.begin(Some(&task(4))));
     assert!(adapter.check_before_send(&active[3].1, &t).is_err());
@@ -812,6 +834,7 @@ async fn taint_and_approval() {
             .reason_code,
         ReasonCode::StaleInspection
     );
+    assert_eq!(d.runtime().task_friction_score(&t, &task(4)).unwrap(), 0);
     let previous = receipt(&d, DefenseEventKind::TaintEscalated, Some(&active[3].0)).await;
     d.ingest_repo_content(&t, &active[0].0, &source, vec![1])
         .await
@@ -837,6 +860,7 @@ async fn taint_and_approval() {
     let result = request(
         &root.join("ipc"),
         DaemonRequest::Approve {
+            expected_inspection_digest: None,
             approval_id: approval.clone(),
             nonce_echo: nonce.into(),
             request_idempotency_key: "stale".into(),
@@ -869,7 +893,12 @@ async fn taint_and_approval() {
         },
     )
     .await;
+    let score = d.runtime().task_friction_score(&t, &task(3)).unwrap();
     assert!(adapter.check_before_send(&active[2].1, &t).is_err());
+    assert_eq!(
+        d.runtime().task_friction_score(&t, &task(3)).unwrap(),
+        score
+    );
     drop(adapter);
     stop(jobs).await;
     drop(d);
@@ -1212,3 +1241,6 @@ fn outbound_record(s: &SessionId, n: u32, payload_digest: Sha256Digest) -> Immut
         credential_version: 1,
     }
 }
+
+#[path = "friction.rs"]
+mod friction;

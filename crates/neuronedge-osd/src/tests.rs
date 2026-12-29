@@ -573,6 +573,7 @@ pub(super) async fn exercise_with_lane(
     let root = dir.path();
     let mut cfg = config(root);
     setup(&mut cfg);
+    let saturated = cfg.defense_telemetry_opt_in_tenant.is_some();
     let egress = !cfg.bindings.is_empty();
     let target = cfg.settings.approval_scopes[&uid()].targets[0].clone();
     let daemon = Arc::new(
@@ -608,6 +609,7 @@ pub(super) async fn exercise_with_lane(
         .unwrap(),
     );
     let rt = daemon.runtime();
+    let held = saturated.then(|| daemon.hold_telemetry_capacity().unwrap());
     use task_runtime_adapters::{
         fakes::transport::ScriptedTransport,
         reference::coordinator::{CoordinatorConfig, HttpCoordinatorClient},
@@ -643,6 +645,17 @@ pub(super) async fn exercise_with_lane(
             proposal_ref: None,
         });
     rt.create_task(&operator, create).await.unwrap();
+    if saturated {
+        let tenant = TenantId::parse(ORG).unwrap();
+        daemon.saturate_bursts(&tenant).unwrap();
+        let task = TaskId::parse(task_id(401).as_str()).unwrap();
+        assert!(daemon.capability_host().pending.signal(
+            ORG,
+            task.as_str(),
+            FrictionSignalKind::DeniedTargetProbe
+        ));
+        assert_eq!(rt.task_friction_score(&tenant, &task).unwrap(), 3);
+    }
     let mut grant = grant_request(401, 401);
     grant.targets = vec![target];
     if lane.is_some() {
@@ -691,6 +704,7 @@ pub(super) async fn exercise_with_lane(
     let mut bad = valid.clone();
     bad.signature[0] ^= 1;
     let approve = |hardware_assertion| DaemonRequest::Approve {
+        expected_inspection_digest: None,
         approval_id: id.to_string(),
         nonce_echo: view.nonce.clone(),
         request_idempotency_key: "approve".into(),
@@ -1030,6 +1044,7 @@ pub(super) async fn exercise_with_lane(
     let _ = task.await;
     let backup = root.join("backup");
     rt.backup(&Principal { uid: uid() }, &backup).await.unwrap();
+    drop(held);
     drop(daemon);
     task_runtime_runtime::restore::restore_state(&backup, &root.join("state")).unwrap();
     for _ in 0..2 {
@@ -1640,6 +1655,7 @@ fn strict_empty_requests_and_private_debug() {
             hardware_assertion: Some(a.clone()),
         },
         DaemonRequest::Approve {
+            expected_inspection_digest: None,
             approval_id: "approval".into(),
             nonce_echo: "nonce".into(),
             request_idempotency_key: "key".into(),
@@ -2080,7 +2096,7 @@ async fn harness_quota_denies_persistence_but_clears_vault() {
     drop(concurrent);
 }
 
-fn session_daemon(
+pub(super) fn session_daemon(
     cfg: NeuronEdgeOsDaemonConfig,
     root: &Path,
     agents: &[u32],
@@ -2102,7 +2118,7 @@ fn session_daemon(
     private(&root.join("role-map.toml"), map.as_bytes());
     d
 }
-async fn open_test_session(d: &NeuronEdgeOsDaemon, uid: u32, n: u32) -> SessionId {
+pub(super) async fn open_test_session(d: &NeuronEdgeOsDaemon, uid: u32, n: u32) -> SessionId {
     d.runtime()
         .create_task(&Principal { uid: 90001 }, create_request(n))
         .await
@@ -2226,6 +2242,35 @@ fn queued_inference_cannot_recreate_drained_state() {
 }
 
 #[tokio::test]
+async fn saturated_buffers_do_not_halt_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = TenantId::parse(ORG).unwrap();
+    let mut cfg = config(dir.path());
+    cfg.defense_telemetry_opt_in_tenant = Some(t.clone());
+    let d = session_daemon(cfg, dir.path(), &[0], &[13]);
+    let _held = d.hold_telemetry_capacity().unwrap();
+    d.saturate_bursts(&t).unwrap();
+    let s = open_test_session(&d, 0, 1).await;
+    let task = TaskId::parse(task_id(1).as_str()).unwrap();
+    for _ in 0..3 {
+        assert!(d.capability_host().pending.signal(
+            t.as_str(),
+            task.as_str(),
+            neuronedge_os_types::FrictionSignalKind::DeniedTargetProbe
+        ));
+    }
+    assert_eq!(d.runtime().task_friction_score(&t, &task).unwrap(), 9);
+    let fence = d.egress_broker().containment_fence();
+    let guard = fence
+        .try_acquire_send_guard(&t, Some(&task), Some(&s))
+        .unwrap();
+    assert_eq!(fence.in_flight_sends(&t, Some(&task), Some(&s)), 1);
+    drop(guard);
+    assert!(!d.egress_broker().containment_fence().is_globally_halted());
+    exercise_dispatch(false, |cfg| cfg.defense_telemetry_opt_in_tenant = Some(t)).await;
+}
+
+#[tokio::test]
 async fn recovery_keeps_draining_until_checkpoint_available() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -2338,4 +2383,28 @@ fn completed_taint_during_send_check_invalidates_the_snapshot() {
         true
     }));
     assert!(pending.permits_snapshot(task.as_str(), || true));
+}
+
+#[tokio::test]
+async fn motion_retransmission_counts_one_fault() {
+    use task_runtime_core::motion::StopReason;
+    let dir = tempfile::tempdir().unwrap();
+    let d = session_daemon(config(dir.path()), dir.path(), &[0], &[13]);
+    open_test_session(&d, 0, 1).await;
+    let reported = Default::default();
+    let task = TaskId::parse(task_id(1).as_str()).unwrap();
+    for _ in 0..10 {
+        d.capability_host().pending.motion_stop(
+            ORG,
+            task.as_str(),
+            Some(StopReason::BoundsViolation),
+            &reported,
+        );
+    }
+    assert_eq!(
+        d.runtime()
+            .task_friction_score(&TenantId::parse(ORG).unwrap(), &task)
+            .unwrap(),
+        5
+    );
 }

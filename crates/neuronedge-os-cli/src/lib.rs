@@ -56,8 +56,11 @@ pub enum CliError {
     /// A bundle could not be saved.
     #[error("cannot save receipt export: {0}")]
     Save(#[from] std::io::Error),
-    /// The pending action differs from the operator inspection.
-    #[error("approval digest or nonce differs from the inspected action")]
+    /// The inspector could not scan the complete action.
+    #[error("approval refused because the inspection was truncated")]
+    TruncatedInspection,
+    /// The approval no longer matches the inspected data.
+    #[error("approval inspection is stale or the digest or nonce differs")]
     StaleInspection,
     /// Invalid inference input or model.
     #[error("inference input or model refused")]
@@ -117,6 +120,7 @@ impl CliError {
     fn code(&self) -> &str {
         match self {
             Self::Save(_) => "save_failed",
+            Self::TruncatedInspection => "payload_truncated",
             Self::StaleInspection => "stale_inspection",
             Self::SelfTest(_) => "self_test_failed",
             Self::NoTrustSource => "no_trust_source",
@@ -1059,7 +1063,7 @@ fn execute(command: Command, json: bool) -> Result<(String, u8), CliError> {
             assertion_file,
         } => submit_approval(
             daemon,
-            approval_id,
+            (approval_id, None),
             read_nonce(&nonce_file)?,
             idempotency_key,
             expires_at,
@@ -1192,7 +1196,10 @@ fn benchmark(
 
 fn submit_approval(
     daemon: Daemon,
-    approval_id: String,
+    (approval_id, expected_inspection_digest): (
+        String,
+        Option<neuronedge_os_types::InspectionDigestV1>,
+    ),
     nonce: String,
     idempotency_key: String,
     expires_at: String,
@@ -1200,6 +1207,7 @@ fn submit_approval(
     json: bool,
 ) -> Result<String, CliError> {
     let request = DaemonRequest::Approve {
+        expected_inspection_digest,
         approval_id: approval_id.clone(),
         nonce_echo: nonce.clone(),
         request_idempotency_key: idempotency_key,

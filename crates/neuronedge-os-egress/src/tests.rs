@@ -1673,8 +1673,21 @@ fn unicode_echo_including_surrogate_pairs() {
 }
 
 #[derive(Default, Debug)]
-struct Events(std::sync::Mutex<Vec<(bool, TripwireMatch)>>);
+struct Events(
+    std::sync::Mutex<Vec<(bool, TripwireMatch)>>,
+    std::sync::Mutex<Vec<FrictionSignalKind>>,
+);
 impl TripwireObserver for Events {
+    fn on_friction(
+        &self,
+        _: &TenantId,
+        _: Option<&TaskId>,
+        _: &SessionId,
+        signal: FrictionSignalKind,
+    ) -> Result<(), EgressError> {
+        self.1.lock().unwrap().push(signal);
+        Ok(())
+    }
     fn on_own_live_match(
         &self,
         _: &TenantId,
@@ -2458,4 +2471,98 @@ fn preserve_literal_escapes_and_bound_dense_matches() {
         assert_eq!(count, 1);
         assert!(output.starts_with(b"![REDACTED]") && output.ends_with(b"!"));
     }
+}
+
+#[tokio::test]
+async fn redirect_and_entropy_signals() {
+    let events = Arc::new(Events::default());
+    let mut f = Fixture::new(Trusted, Reusable).await;
+    f.broker = f.broker.with_tripwire_observer(events.clone());
+    assert_eq!(
+        f.exchange(
+            &permit(&f.record),
+            "302 Found\r\nLocation: https://other.example/send",
+            "{}"
+        )
+        .await,
+        Err(OutcomeUnknownAfterSend)
+    );
+    let mut checks = crate::tripwire::Checks::new(None);
+    checks.observer = events.clone();
+    for n in [127, 128] {
+        checks
+            .entropy(
+                &f.record.tenant_id,
+                None,
+                &f.record.session_id,
+                &(0..n).collect::<Vec<u8>>(),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        *events.1.lock().unwrap(),
+        [
+            FrictionSignalKind::RedirectPinEscape,
+            FrictionSignalKind::EgressEntropySpike
+        ]
+    );
+}
+
+#[tokio::test]
+async fn benign_redirects_and_encoded_entropy() {
+    use base64::Engine;
+    let events = Arc::new(Events::default());
+    for status in [
+        "304 Not Modified",
+        "302 Found",
+        "307 Temporary Redirect\r\nLocation: /send",
+    ] {
+        let mut f = Fixture::new(Trusted, Reusable).await;
+        f.broker = f.broker.with_tripwire_observer(events.clone());
+        assert_eq!(
+            f.exchange(&permit(&f.record), status, "{}").await,
+            Err(OutcomeUnknownAfterSend)
+        );
+    }
+    let f = Fixture::new(Trusted, Reusable).await;
+    let mut checks = crate::tripwire::Checks::new(None);
+    checks.observer = events.clone();
+    let scan = |token: String| {
+        checks
+            .entropy(
+                &f.record.tenant_id,
+                None,
+                &f.record.session_id,
+                serde_json::json!({"message":"upload","data":token})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap()
+    };
+    scan(format!("sha-256:{}", "ab".repeat(32)));
+    scan("0123456789abcdef".repeat(100));
+    assert!(events.1.lock().unwrap().is_empty());
+    let bytes: Vec<u8> = (0..256).map(|n| ((n * 179 + 17) % 256) as u8).collect();
+    scan(bytes.iter().map(|b| format!("{b:02x}")).collect());
+    scan(base64::engine::general_purpose::STANDARD.encode(&bytes));
+    scan(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&bytes));
+    assert_eq!(
+        *events.1.lock().unwrap(),
+        [FrictionSignalKind::EgressEntropySpike; 3]
+    );
+}
+
+#[tokio::test]
+async fn halted_broker_preserves_permit_and_resolution_failures_are_neutral() -> TestResult {
+    let mut f = Fixture::new(Trusted, Reusable).await;
+    let events = Arc::new(Events::default());
+    f.broker = f.broker.with_tripwire_observer(events.clone());
+    let p = permit(&f.record);
+    f.broker.test_addr = Some("169.254.169.254:443".parse()?);
+    assert_eq!(f.call(&p).await, Err(AddressDenied));
+    assert!(events.1.lock().unwrap().is_empty());
+    f.broker.containment_fence().halt_new_sends();
+    assert_eq!(f.call(&p).await, Err(RequestDenied));
+    f.assert_no_connection().await;
+    f.retry_unfenced(&p).await
 }

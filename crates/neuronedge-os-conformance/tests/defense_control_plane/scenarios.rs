@@ -190,6 +190,7 @@ async fn pending(
             d,
             uid(),
             DaemonRequest::Approve {
+                expected_inspection_digest: None,
                 approval_id: id.to_string(),
                 nonce_echo: v.nonce,
                 expires_at: expires.to_string(),

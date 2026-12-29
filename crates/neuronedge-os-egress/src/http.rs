@@ -115,6 +115,11 @@ pub(crate) struct Response {
     pub head: Buffer,
     pub body: Buffer,
 }
+#[cfg(test)]
+#[allow(
+    dead_code,
+    reason = "The loopback test library shares the parser without its unit tests."
+)]
 pub(crate) async fn read<R: AsyncRead + Unpin>(
     r: &mut R,
     max: usize,
@@ -125,6 +130,14 @@ pub(crate) async fn read_framed<R: AsyncRead + Unpin>(
     r: &mut R,
     max: usize,
     allow_chunked: bool,
+) -> Result<Response, EgressError> {
+    read_with_redirect(r, max, allow_chunked, |_| {}).await
+}
+pub(crate) async fn read_with_redirect<R: AsyncRead + Unpin>(
+    r: &mut R,
+    max: usize,
+    allow_chunked: bool,
+    redirect: impl FnOnce(&str),
 ) -> Result<Response, EgressError> {
     let mut head = Zeroizing::new(Vec::with_capacity(MAX_HEAD));
     for i in 0..=65 {
@@ -151,6 +164,19 @@ pub(crate) async fn read_framed<R: AsyncRead + Unpin>(
     }
     let code = status[..3].parse::<u16>().map_err(|_| InvalidResponse)?;
     if (300..400).contains(&code) {
+        if matches!(code, 301 | 302 | 303 | 307 | 308) {
+            if let Some(location) =
+                lines
+                    .filter_map(|line| line.split_once(':'))
+                    .find_map(|(name, value)| {
+                        name.eq_ignore_ascii_case("location")
+                            .then(|| value.trim())
+                            .filter(|s| !s.is_empty())
+                    })
+            {
+                redirect(location);
+            }
+        }
         return Err(RedirectNotPermitted);
     }
     if !(200..300).contains(&code) {

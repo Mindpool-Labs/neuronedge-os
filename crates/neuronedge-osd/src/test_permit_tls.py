@@ -66,6 +66,9 @@ with tempfile.TemporaryDirectory() as tmp:
                                "-o", lib] + flags, check=True, env=env)
         args.extend(["--extern", f"{name}={lib}"])
     subprocess.run(args + ["--test", src / "permit_tls.rs", "-o", exe], check=True, env=env)
+    if sys.argv[1:] == ["--friction"]:
+        subprocess.run([exe, "defense_control_plane::taint::friction::", "--nocapture", "--test-threads=1"], check=True)
+        sys.exit(0)
     if sys.argv[1:] == ["--defense-taint"]:
         for flags in [["--bin", "neuronedge-os-wasm-worker"], ["--features", "precompile", "--bin", "neuronedge-os-wasm-precompile"]]:
             subprocess.run(["cargo", "build", *config, "--locked", "-p", "neuronedge-os-wasm-worker", *flags], cwd=root, check=True)

@@ -347,6 +347,36 @@ pub(crate) fn operator(payload: &neuronedge_osd::ipc::ResponsePayload) -> String
             ("Canonical action", a.canonical_action.to_string()),
             ("canonical_digest", a.canonical_digest.clone()),
             (
+                "inspection_digest",
+                a.inspection_digest
+                    .as_ref()
+                    .map_or_else(|| "none".into(), |d| d.to_oags_string()),
+            ),
+            ("inspector_version", or_none(a.inspector_version.as_ref())),
+            ("entropy_milli_bits", or_none(a.entropy_milli_bits.as_ref())),
+            ("payload_truncated", a.payload_truncated.to_string()),
+            (
+                "inspection_warnings",
+                if a.inspection_warnings.is_empty() {
+                    "none".into()
+                } else {
+                    format!(
+                        "WARNING! {}",
+                        a.inspection_warnings
+                            .iter()
+                            .map(|w| w.wire())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                },
+            ),
+            (
+                "cloud_approval_eligible",
+                a.cloud_approval_eligible.to_string(),
+            ),
+            ("challenge_v4", or_none(a.challenge_v4.as_ref())),
+            ("challenge_expires_at", a.challenge_expires_at.clone()),
+            (
                 "taint_classes",
                 a.taint_classes
                     .iter()
@@ -361,6 +391,13 @@ pub(crate) fn operator(payload: &neuronedge_osd::ipc::ResponsePayload) -> String
             ("Expires", a.expires_at.clone()),
         ]),
         DefenseStatus(p) => lines(&[
+            ("friction_score", or_none(p.friction_score.as_ref())),
+            ("friction_buffer_drops", p.friction_buffer_drops.to_string()),
+            ("telemetry_drops", p.telemetry_drops.to_string()),
+            (
+                "defense_telemetry_opt_in",
+                p.defense_telemetry_opt_in.to_string(),
+            ),
             ("tenant_id", p.tenant_id.as_str().into()),
             ("policy", p.effective_policy_digest.clone()),
             ("revision", p.policy_revision.to_string()),

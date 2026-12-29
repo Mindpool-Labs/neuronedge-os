@@ -119,6 +119,78 @@ pub struct DaemonLaneBAuthority<'a> {
     browser: Option<BrowserDestination>,
 }
 impl NeuronEdgeOsDaemon {
+    pub(crate) async fn dispatch_lane_action(
+        &self,
+        tenant: &TenantId,
+        task: &Id,
+        action: &Id,
+    ) -> Result<
+        task_runtime_core::records::action_receipt::ActionReceipt,
+        task_runtime_core::error::RuntimeError,
+    > {
+        use neuronedge_os_types::FrictionSignalKind::*;
+        use task_runtime_core::reason::ReasonCode::*;
+        let result = self.runtime().dispatch(task, action).await;
+        if let Err(error) = &result {
+            use task_runtime_core::records::action_intent::ActionState;
+            let signal = self.reader.read(|tx| {
+                let Some(intent) = tx
+                    .get_action(action)?
+                    .filter(|a| a.task_id == *task && a.org_id.as_str() == tenant.as_str())
+                else {
+                    return Ok(None);
+                };
+                let tainted = !tx.task_taint_classes(task)?.0.is_empty();
+                let signal = match error.reason_code {
+                    ApprovalDigestMismatch => Some(PostApprovalMutation),
+                    StaleInspection => {
+                        let changed = if let Some(reference) = &intent.approval_ref {
+                            if let Some(v) = tx.get_approval(&reference.id)? {
+                                v.binding_digest != intent.approval_binding_digest
+                                    || task_runtime_core::canonical::bytes(
+                                        v.binding.action.parameters.as_value(),
+                                    )? != task_runtime_core::canonical::bytes(
+                                        intent.canonical_parameters.as_value(),
+                                    )?
+                                    || v.binding.action.method != intent.method
+                                    || v.binding.action.normalized_target
+                                        != intent.normalized_target
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        changed.then_some(PostApprovalMutation)
+                    }
+                    _ if tainted
+                        && tx
+                            .get_task(task)?
+                            .is_some_and(|row| row.active_action_id.as_ref() == Some(action))
+                        && (intent.state == ActionState::ApprovalPending
+                            || (intent.approval_ref.is_none()
+                                && matches!(
+                                    error.reason_code,
+                                    ApprovalRequired | AuthorityDenied
+                                ))) =>
+                    {
+                        Some(TaintToSideEffectEscalation)
+                    }
+                    _ => None,
+                };
+                Ok(signal.map(|s| (s, intent)))
+            });
+            if let Ok(Some((signal, intent))) = signal {
+                let host = self.capability_host();
+                if signal == TaintToSideEffectEscalation {
+                    host.pending.escalation(&intent);
+                } else {
+                    host.pending.signal(tenant.as_str(), task.as_str(), signal);
+                }
+            }
+        }
+        result
+    }
     /// Bind a trusted task and action to a single-use, version-one placeholder, if required.
     pub fn lane_b_bridge(
         &self,
@@ -308,12 +380,11 @@ impl LaneBAuthorityGate for DispatchGate<'_> {
                         .enable_all()
                         .build()?;
                     let result = INVOCATION.set(&ctx, || {
-                        rt.block_on(
-                            self.0
-                                .daemon
-                                .runtime()
-                                .dispatch(&self.0.task, &self.0.action),
-                        )
+                        rt.block_on(self.0.daemon.dispatch_lane_action(
+                            &self.0.tenant,
+                            &self.0.task,
+                            &self.0.action,
+                        ))
                     });
                     match ctx.response.into_inner() {
                         Some(Ok(response)) if result.is_ok() => Ok(response),

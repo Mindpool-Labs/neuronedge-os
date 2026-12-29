@@ -148,6 +148,7 @@ impl WasmSettings {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Settings {
+    pub defense_telemetry_opt_in_tenant: Option<neuronedge_os_types::TenantId>,
     #[serde(default)]
     pub defense_policies:
         BTreeMap<neuronedge_os_types::TenantId, neuronedge_os_types::DefensePolicyV1>,
@@ -336,6 +337,7 @@ impl NeuronEdgeOsDaemonConfig {
             .map(WasmSettings::supervisor)
             .transpose()?;
         Ok(Self {
+            defense_telemetry_opt_in_tenant: settings.defense_telemetry_opt_in_tenant.take(),
             defense_policies: std::mem::take(&mut settings.defense_policies),
             pinned_sim_actuators: std::mem::take(&mut settings.pinned_sim_actuators),
             settings,

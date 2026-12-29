@@ -807,6 +807,9 @@ struct Target {
 }
 #[async_trait::async_trait]
 impl ActionAdapter for Target {
+    fn cloud_approval_display_safe(&self, action: &ActionIntent) -> bool {
+        self.shift.load(SeqCst) == 0 && self.inner.cloud_approval_display_safe(action)
+    }
     fn id(&self) -> &str {
         ActionAdapter::id(&*self.inner)
     }
@@ -1202,6 +1205,7 @@ impl World {
             return (Some(rt), approved);
         }
         let approve = DaemonRequest::Approve {
+            expected_inspection_digest: None,
             approval_id: id.to_string(),
             nonce_echo: view.nonce,
             request_idempotency_key: "approve".into(),
@@ -1720,6 +1724,16 @@ org_ids = ["{ORG}"]
     )
     .unwrap();
     let approval = &a.approval_ref.as_ref().unwrap().id;
+    let inspection = w
+        .store()
+        .read(|tx| tx.approval_inspection_binding(approval))
+        .unwrap()
+        .unwrap();
+    assert!(
+        inspection.cloud_display_safe
+            && inspection.warnings.is_empty()
+            && !inspection.payload_truncated
+    );
     let digest = w
         .store()
         .read(|tx| tx.get_approval(approval))

@@ -37,6 +37,8 @@ use task_runtime_runtime::{
 use task_runtime_store::{OpenOptions, Store};
 use DaemonError::Denied;
 
+const APPROVAL_LIFETIME_SECONDS: u64 = 300;
+
 /// Stable errors. No provider message or peer data crosses IPC.
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
@@ -108,6 +110,8 @@ impl fmt::Debug for EdgeWorkspace {
 /// Startup settings parsed by [NeuronEdgeOsDaemonConfig::load].
 #[derive(Debug)]
 pub struct NeuronEdgeOsDaemonConfig {
+    /// Enable defense findings for one tenant at trusted startup only.
+    pub defense_telemetry_opt_in_tenant: Option<TenantId>,
     /// Optional pins for authorized tenant policy state.
     pub defense_policies: BTreeMap<TenantId, DefensePolicyV1>,
     /// Installation pins for simulated motion. Empty disables the edge adapters.
@@ -258,6 +262,9 @@ pub struct DaemonState {
     observer: Arc<defense::Observer>,
     workspaces:
         tokio::sync::Mutex<BTreeMap<SessionKey, std::collections::BTreeSet<WorkspaceStorageId>>>,
+    telemetry: defense::DefenseTelemetryEmitter,
+    store_path: std::path::PathBuf,
+    bursts: Mutex<defense::Bursts>,
     scrub_hits: Mutex<BTreeMap<TaskId, u64>>,
     pub(crate) runtime: Runtime,
     #[cfg(not(test))]
@@ -454,7 +461,7 @@ impl NeuronEdgeOsDaemon {
             harness_command,
             workflows: config.workflows,
             workflow_profiles: config.workflow_profiles,
-            max_approval_lifetime_seconds: 300,
+            max_approval_lifetime_seconds: APPROVAL_LIFETIME_SECONDS,
             max_action_lifetime_seconds: 600,
             inference_credential_ref: String::new(),
             action_credential_refs: Default::default(),
@@ -560,6 +567,14 @@ impl NeuronEdgeOsDaemon {
             }
         }
         let runtime = Runtime::new(store, adapters, runtime_config, lock)?;
+        runtime.set_defense_telemetry_opt_in(
+            config
+                .defense_telemetry_opt_in_tenant
+                .as_ref()
+                .map(TenantId::as_str),
+        )?;
+        let telemetry =
+            defense::DefenseTelemetryEmitter::new(config.defense_telemetry_opt_in_tenant)?;
         host.bind_motion(runtime.clone(), reader.clone());
         if let Some(c) = s.coordinator {
             runtime.attach_coordinator(Arc::new(Client::new(&c)?))?
@@ -572,6 +587,9 @@ impl NeuronEdgeOsDaemon {
                 tripwire,
                 observer: observer.clone(),
                 workspaces: Default::default(),
+                telemetry,
+                store_path: path.clone(),
+                bursts: Default::default(),
                 scrub_hits: Default::default(),
                 operator_gid: s.operator_gid,
                 broker,
@@ -616,7 +634,9 @@ impl NeuronEdgeOsDaemon {
                             .host
                             .set_identity(identity);
                         daemon.verify_policies(&config.defense_policies).await?;
+                        observer.bind(&daemon)?;
                         daemon.recover_sessions().await?;
+                        daemon.enforce_friction(None)?;
                         daemon.release_prior_workspaces(&path).await?;
                         daemon.runtime.recover().await?;
                         Ok::<(), DaemonError>(())
@@ -626,7 +646,6 @@ impl NeuronEdgeOsDaemon {
                 .map_err(|_| Denied)
         })??;
         lookup.bind(&daemon)?;
-        observer.bind(&daemon)?;
         Ok(daemon)
     }
     /// Strict local authority.
@@ -797,6 +816,7 @@ impl NeuronEdgeOsDaemon {
         caller_uid: u32,
         req: DaemonRequest,
     ) -> DaemonResponse {
+        let started = tokio::time::Instant::now();
         let method = req.method();
         let result = self
             .dispatch(plane, Principal { uid: caller_uid }, req)
@@ -809,7 +829,10 @@ impl NeuronEdgeOsDaemon {
         tracing::info!(caller_uid, method, outcome, "IPC decision");
         match result {
             Ok(payload) => DaemonResponse::Ok { payload },
-            Err(_) if plane == SocketPlane::Agent => Denied.into(),
+            Err(_) if plane == SocketPlane::Agent => {
+                tokio::time::sleep_until(started + crate::socket::AGENT_DENIAL_FLOOR).await;
+                Denied.into()
+            }
             Err(e) => e.into(),
         }
     }
@@ -917,12 +940,18 @@ impl NeuronEdgeOsDaemon {
         let id = |s: &str| Id::parse(s).map_err(|_| Denied);
         match req {
             DefenseStatus { tenant_id, task_id } => self.defense_status(tenant_id, task_id),
-            DefensePolicyTighten { tenant_id, policy } => Ok(self
-                .runtime
-                .tighten_defense_policy(&p, &tenant_id, policy)
-                .await
-                .map_err(defense::policy_error)?
-                .into()),
+            DefensePolicyTighten { tenant_id, policy } => {
+                let applied = self
+                    .runtime
+                    .tighten_defense_policy(&p, &tenant_id, policy)
+                    .await
+                    .map_err(defense::policy_error);
+                // Tightening commits before the external checkpoint is confirmed.
+                let enforced = self.enforce_friction(Some(&tenant_id));
+                let applied = applied?;
+                enforced?;
+                Ok(applied.into())
+            }
             RelaxDefensePolicy {
                 tenant_id,
                 challenge_id,
@@ -991,7 +1020,9 @@ impl NeuronEdgeOsDaemon {
                 }
                 let mut sessions = self.sessions.lock().map_err(|_| Denied)?;
                 let key = (tenant_id.clone(), s.session_id.clone());
-                if sessions.revoked.contains_key(&key) {
+                if sessions.revoked.contains_key(&key)
+                    || fence.is_fenced(&tenant_id, Some(&task_id), Some(&s.session_id))
+                {
                     return Err(Denied);
                 }
                 self.tripwire
@@ -1104,7 +1135,35 @@ impl NeuronEdgeOsDaemon {
                     .into_iter()
                     .find(|v| v.approval_id == a.approval_id && v.action_id == scope.action_id)
                     .ok_or(DaemonError::Operator(OperatorErrorCode::StaleInspection))?;
+                let expiry = pending
+                    .expires_at
+                    .min(pending.created_at.plus_seconds(APPROVAL_LIFETIME_SECONDS));
+                let challenge_v4 = if !a.stale_inspection && !a.payload_truncated {
+                    let (ledger, epoch) = self.runtime.hardware_identity()?;
+                    Some(task_runtime_core::base64::url_encode(
+                        &task_runtime_runtime::approval_hardware_challenge_with_inspection(
+                            &a.core_digest,
+                            &a.approval_id,
+                            &a.nonce,
+                            expiry,
+                            &ledger,
+                            &epoch,
+                            &a.taint_set_digest,
+                            a.inspection_digest.as_ref().ok_or(Denied)?,
+                            a.inspector_version.ok_or(Denied)?,
+                        )?,
+                    ))
+                } else {
+                    None
+                };
                 Ok(ResponsePayload::ApprovalInspect(ApprovalInspectPayload {
+                    challenge_v4,
+                    inspection_digest: a.inspection_digest,
+                    inspector_version: a.inspector_version,
+                    payload_truncated: a.payload_truncated,
+                    inspection_warnings: a.inspection_warnings,
+                    entropy_milli_bits: a.entropy_milli_bits,
+                    cloud_approval_eligible: a.cloud_approval_eligible,
                     taint_classes: a.taint_classes,
                     taint_set_digest: a.taint_set_digest.to_oags_string(),
                     defense_policy_digest: a.defense_policy_digest.to_oags_string(),
@@ -1117,6 +1176,7 @@ impl NeuronEdgeOsDaemon {
                     method: pending.method,
                     normalized_target: pending.normalized_target,
                     expires_at: pending.expires_at.to_string(),
+                    challenge_expires_at: expiry.to_string(),
                     nonce: a.nonce,
                     canonical_digest: a.core_digest.to_string(),
                     canonical_action: serde_json::to_value(a.core.action).map_err(|_| Denied)?,
@@ -1415,6 +1475,7 @@ impl NeuronEdgeOsDaemon {
                 }))
             }
             Approve {
+                expected_inspection_digest,
                 approval_id,
                 nonce_echo,
                 request_idempotency_key,
@@ -1422,6 +1483,15 @@ impl NeuronEdgeOsDaemon {
                 hardware_assertion,
             } => {
                 let approval = id(&approval_id)?;
+                // The runtime compares the rebuilt report with both stored bindings.
+                let view = self.runtime.get_approval_request(&p, &approval).await?;
+                if view.payload_truncated
+                    || view.stale_inspection
+                    || expected_inspection_digest
+                        .is_some_and(|expected| Some(expected) != view.inspection_digest)
+                {
+                    return Err(DaemonError::Operator(OperatorErrorCode::StaleInspection));
+                }
                 if let Some(row) = self.reader.read(|tx| tx.get_approval_request(&approval))? {
                     if !self.observer.pending.permits(row.task_id.as_str()) {
                         return Err(Denied);

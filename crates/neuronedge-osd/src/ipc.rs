@@ -13,6 +13,9 @@ use task_runtime_runtime::HardwareKeySubmission;
 /// Maximum single IPC frame size in bytes (256 KiB).
 pub const MAX_IPC_FRAME_BYTES: usize = 256 * 1024;
 
+/// Upper bound for full operator inspection replies only.
+pub const MAX_INSPECTION_REPLY_BYTES: usize = 4 * 1024 * 1024;
+
 /// Supported Capability Host ABI major/minor version in Phase 0.
 pub const CAPABILITY_ABI_MAJOR: u16 = 1;
 /// Supported Capability Host ABI minor version in Phase 0.
@@ -195,6 +198,9 @@ pub enum DaemonRequest {
     },
     /// Submit a WebAuthn hardware-key-verified approval for a pending action attempt.
     Approve {
+        /// Inspector commitment checked before the hardware assertion.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_inspection_digest: Option<neuronedge_os_types::InspectionDigestV1>,
         /// Pending approval identifier.
         approval_id: String,
         /// Challenge nonce echoed from the pending approval view.
@@ -785,6 +791,14 @@ pub struct PendingApprovalSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DefenseStatusPayload {
+    /// Persistent task score.
+    pub friction_score: Option<u64>,
+    /// Burst samples discarded due to capacity.
+    pub friction_buffer_drops: u64,
+    /// Findings discarded by the local emitter.
+    pub telemetry_drops: u64,
+    /// Startup consent for this tenant.
+    pub defense_telemetry_opt_in: bool,
     /// Tenant id.
     pub tenant_id: TenantId,
     /// Policy.
@@ -844,6 +858,22 @@ pub struct DefensePolicyChallengePayload {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovalInspectPayload {
+    /// Digest of the inspected canonical bytes.
+    pub inspection_digest: Option<neuronedge_os_types::InspectionDigestV1>,
+    /// Algorithm used to inspect the action.
+    pub inspector_version: Option<u32>,
+    /// The action exceeded the inspection limit.
+    pub payload_truncated: bool,
+    /// Warnings in stable order.
+    pub inspection_warnings: Vec<neuronedge_os_types::InspectionWarning>,
+    /// Entropy of the inspected prefix.
+    pub entropy_milli_bits: Option<u32>,
+    /// Whether the coordinator can display all decision fields.
+    pub cloud_approval_eligible: bool,
+    /// Expiration bound to the hardware challenge.
+    pub challenge_expires_at: String,
+    /// Base64url WebAuthn challenge for a complete current inspection.
+    pub challenge_v4: Option<String>,
     /// Taint classes.
     pub taint_classes: Vec<TaintClass>,
     /// Taint set digest.

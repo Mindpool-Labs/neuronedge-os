@@ -92,6 +92,15 @@ pub(crate) fn projection(batch: &ProjectionBatch) -> Result<ProjectionBatch, Rea
 }
 #[async_trait::async_trait]
 impl CoordinatorClient for Client {
+    fn authenticated_exchanges(&self) -> bool {
+        self.0.authenticated_exchanges()
+    }
+    async fn submit_defense_telemetry(
+        &self,
+        batch: &DefenseTelemetryBatch,
+    ) -> Result<DefenseTelemetryReply, ReasonCode> {
+        self.0.submit_defense_telemetry(batch).await
+    }
     fn coordinator_id(&self) -> &str {
         self.0.coordinator_id()
     }

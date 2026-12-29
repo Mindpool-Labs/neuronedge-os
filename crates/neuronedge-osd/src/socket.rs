@@ -295,8 +295,19 @@ fn encode_for(
     if plane == SocketPlane::Agent && matches!(response, DaemonResponse::Err { .. }) {
         return Ok((encode(&crate::DaemonError::Denied.into())?, true));
     }
-    let mut frame = zeroize::Zeroizing::new(vec![0; MAX_IPC_FRAME_BYTES]);
-    let mut output = io::Cursor::new(&mut frame[..MAX_IPC_FRAME_BYTES - 1]);
+    let limit = if plane == SocketPlane::Operator
+        && matches!(
+            response,
+            DaemonResponse::Ok {
+                payload: ResponsePayload::ApprovalInspect(_)
+            }
+        ) {
+        MAX_INSPECTION_REPLY_BYTES
+    } else {
+        MAX_IPC_FRAME_BYTES
+    };
+    let mut frame = zeroize::Zeroizing::new(vec![0; limit]);
+    let mut output = io::Cursor::new(&mut frame[..limit - 1]);
     if serde_json::to_writer(&mut output, &response).is_err() {
         if plane == SocketPlane::Agent {
             return Ok((encode(&crate::DaemonError::Denied.into())?, true));
