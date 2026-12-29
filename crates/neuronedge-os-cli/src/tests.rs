@@ -1329,6 +1329,10 @@ fn fifo_and_symlink_inputs_are_refused_without_blocking() -> Test {
         .status()?
         .success());
     let (tx, rx) = std::sync::mpsc::channel();
+    assert!(matches!(
+        input::read_bounded(dir.path(), 0),
+        Err(input::InputError::NotRegular)
+    ));
     let path = fifo.clone();
     // A blocking open would wait forever, because nothing writes to the pipe.
     std::thread::spawn(move || tx.send(input::read_bounded(&path, 16)));
@@ -2282,4 +2286,680 @@ fn positional_inspection_and_digest_syntax() {
     };
     assert!(parse(&ZERO.to_oags_string()).is_ok());
     assert!(parse("bad").is_err());
+}
+
+mod replay_tests {
+    use super::*;
+    use neuronedge_os_crypto_traits::Hasher;
+    use neuronedge_os_receipts::{
+        state_roots_ledger, ExportHeadV1, LedgerReceiptEntry, ReceiptEntryV2, ReceiptKindV2,
+        ReceiptSubject,
+    };
+    use neuronedge_os_types::*;
+
+    fn hash(bytes: &[u8]) -> [u8; 32] {
+        FipsHasher.sha256(bytes)
+    }
+
+    fn capture() -> Test<SinkholeCaptureBundleV1> {
+        let mut frames = Vec::new();
+        let mut chain = sinkhole_frames_chain_start(hash);
+        let mut total = 0;
+        for seq in 1..=4 {
+            let action = if seq == 1 {
+                (32u8..=126).map(char::from).collect::<String>()
+            } else if seq == 4 {
+                " ".repeat(8193)
+            } else {
+                "{}".into()
+            };
+            let frame = SinkholeCaptureFrameV1 {
+                capture_seq: seq,
+                observed_at_ms: 42,
+                channel: if seq == 1 {
+                    SinkholeChannel::InferencePrompt
+                } else {
+                    SinkholeChannel::WasmToolCall
+                },
+                tool_or_model: "test".into(),
+                method: "call".into(),
+                side_effecting: match seq {
+                    1 => Some(false),
+                    2 => None,
+                    _ => Some(true),
+                },
+                canonical_action_bytes_utf8: (seq <= 2).then(|| action.clone()),
+                scrubbed: seq == 3,
+                truncated: seq == 4,
+                inspection_report: inspect_action(action.as_bytes(), INSPECTOR_VERSION_V1, hash)
+                    .map_err(err)?,
+                taint_classes: vec![TaintClass::UntrustedWeb],
+                friction_score: 999,
+                synthetic_template_id: "fixture".into(),
+            };
+            let bytes = frame.canonical_bytes().map_err(err)?;
+            chain = sinkhole_frames_chain_step(chain, &bytes, hash);
+            total += bytes.len() as u32;
+            frames.push(frame);
+        }
+        Ok(SinkholeCaptureBundleV1 {
+            frames,
+            manifest: SinkholeCaptureManifestV1 {
+                schema_version: 1,
+                ledger_id: LedgerId::parse(&id("ldg")).map_err(err)?,
+                database_epoch: DatabaseEpoch::parse(&id("ep")).map_err(err)?,
+                tenant_id: TenantId::parse(&id("org")).map_err(err)?,
+                task_id: TaskId::parse(&id("task")).map_err(err)?,
+                session_id: SessionId::parse(&id("sess")).map_err(err)?,
+                engaged_at_ms: 40,
+                closed_at_ms: 43,
+                close_reason: SinkholeCloseReason::RequestCapReached,
+                frame_count: 4,
+                total_capture_bytes: total,
+                frames_chain_hash: chain,
+            },
+        })
+    }
+
+    fn signed_export(
+        f: &Fixture,
+        c: &SinkholeCaptureBundleV1,
+        confirmed: usize,
+    ) -> Test<ReceiptExportPayload> {
+        sign_closure(
+            f,
+            &c.manifest,
+            c.verify(hash).map_err(err)?,
+            confirmed,
+            DefenseSeverity::High,
+        )
+    }
+
+    fn sign_closure(
+        f: &Fixture,
+        m: &SinkholeCaptureManifestV1,
+        digest: Sha256Digest,
+        confirmed: usize,
+        severity: DefenseSeverity,
+    ) -> Test<ReceiptExportPayload> {
+        let mut entries = Vec::<LedgerReceiptEntry>::new();
+        for kind in [
+            DefenseEventKind::CanaryTripped,
+            DefenseEventKind::TaintEscalated,
+            DefenseEventKind::FrictionFreeze,
+            DefenseEventKind::SinkholeClosed,
+        ] {
+            let e = ReceiptEntryV2 {
+                schema_version: 2,
+                seq: entries.len() as u64 + 1,
+                ledger_id: m.ledger_id.clone(),
+                database_epoch: m.database_epoch.clone(),
+                subject: ReceiptSubject::Session {
+                    session_id: m.session_id.clone(),
+                    task_id: m.task_id.clone(),
+                },
+                kind: ReceiptKindV2::DefenseEvent {
+                    kind,
+                    severity: if kind == DefenseEventKind::SinkholeClosed {
+                        severity
+                    } else {
+                        DefenseSeverity::High
+                    },
+                    ttp_id: None,
+                    metadata_digest: if kind == DefenseEventKind::SinkholeClosed {
+                        digest
+                    } else {
+                        ZERO
+                    },
+                },
+                timestamp_ms: TimestampMs::new(43).map_err(err)?,
+                payload_digest: ZERO,
+                consumed_nonce: None,
+                prev_hash: entries.last().map_or(ZERO, LedgerReceiptEntry::entry_hash),
+                entry_hash: ZERO,
+                signer_key_id: String::new(),
+                signature: [0; 64],
+            }
+            .sign(&FipsHasher, &f.writer)
+            .map_err(err)?;
+            entries.push(LedgerReceiptEntry::V2(e));
+        }
+        let (approvals, holds) = state_roots_ledger(&entries[..confirmed], None, &FipsHasher);
+        let cp = ExternalCheckpoint {
+            confirmed_seq: confirmed as u64,
+            head_hash: entries[confirmed - 1].entry_hash(),
+            consumed_approvals_digest: approvals,
+            active_reservations_digest: holds,
+            ..f.checkpoint(1, None, None)?
+        }
+        .sign(None, &FipsHasher, &f.external)
+        .map_err(err)?;
+        let head = ExportHeadV1 {
+            signer_key_id: String::new(),
+            ledger_id: m.ledger_id.clone(),
+            database_epoch: m.database_epoch.clone(),
+            epoch_link: None,
+            first_seq: 1,
+            last_seq: 4,
+            total_entries: 4,
+            head_hash: entries[3].entry_hash(),
+            confirmed_seq: cp.confirmed_seq,
+            confirmed_head_hash: Some(cp.head_hash),
+            checkpoint_digest: Some(cp.canonical_digest(&FipsHasher).map_err(err)?),
+            exported_at_ms: TimestampMs::new(45).map_err(err)?,
+            auditor_nonce_hex: "ab".repeat(32),
+            signature: [0; 64],
+        }
+        .sign(&FipsHasher, &f.writer)
+        .map_err(err)?;
+        Ok(ReceiptExportPayload {
+            schema_version: "neuronedge-os-receipt-export/v2".into(),
+            snapshot_head_seq: Some(4),
+            snapshot_head_hash: Some(head.head_hash.to_oags_string()),
+            export_head: Some(head.into()),
+            entries: entries.into_iter().map(Into::into).collect(),
+            ..f.bundle(4, Some(&cp))
+        })
+    }
+
+    #[test]
+    fn replay_confirmed_capture_and_diagnostic_exits() -> Test {
+        let f = Fixture::new()?;
+        let mut c = capture()?;
+        let p = signed_export(&f, &c, 4)?;
+        let dir = tempfile::tempdir()?;
+        let path = |s: &str| dir.path().join(s);
+        let mut anchor = trust_anchor(&p);
+        anchor.min_confirmed_seq = Some(3);
+        write_anchor(&path("anchor"), serde_json::to_vec(&anchor)?)?;
+        std::fs::write(path("bundle"), serde_json::to_vec(&p)?)?;
+        std::fs::write(path("capture"), serde_json::to_vec(&c)?)?;
+        std::fs::write(path("connectors"), "[]")?;
+        let mut policy = DefensePolicyV1 {
+            friction_freeze_threshold: 10,
+            ..DefensePolicyV1::strict_default()
+        };
+        std::fs::write(path("policy"), serde_json::to_vec(&policy)?)?;
+        let invoke = |extra: &[&str]| {
+            let mut args = vec![
+                OsString::from("cli"),
+                "replay".into(),
+                "--json".into(),
+                "--fail-on-regression".into(),
+            ];
+            for (key, name) in [
+                ("--bundle", "bundle"),
+                ("--trust-anchor", "anchor"),
+                ("--candidate-policy", "policy"),
+                ("--allowed-connectors", "connectors"),
+                ("--capture", "capture"),
+            ] {
+                args.push(key.into());
+                args.push(path(name).into());
+            }
+            args.extend(extra.iter().map(OsString::from));
+            run(args)
+        };
+        let nonce = "ab".repeat(32);
+        let verified = ["--expected-nonce", nonce.as_str()];
+        let output = invoke(&verified);
+        assert_eq!(output.exit_code, 0, "{}", output.stderr);
+        assert_eq!(output.stdout, invoke(&verified).stdout);
+        let r: ForensicReplayReportV1 = serde_json::from_str(&output.stdout)?;
+        assert!(!r.diagnostic_only);
+        assert_eq!(r.schema_version, 1);
+        assert_eq!(r.mode, "offline_deterministic_replay");
+        assert!(!r.ledger_mutated);
+        assert_eq!(
+            r.capture_manifest_digest,
+            Some(c.verify(hash).map_err(err)?)
+        );
+        assert_eq!(r.summary.confirmed_receipts_replayed, 4);
+        assert_eq!(r.summary.capture_frames_replayed, 4);
+        assert_eq!(r.summary.indeterminate_checks, 3);
+        assert_eq!(r.summary.capture_interventions, 7);
+        assert_eq!(r.summary.max_simulated_capture_friction, 21);
+        for finding in &r.findings {
+            assert_eq!(
+                finding.historical_entry_friction,
+                finding.capture_seq.map(|_| 999)
+            );
+            assert!(!finding.atlas_ttp_ids.is_empty());
+        }
+        assert_eq!(r.summary.indeterminate, 3);
+        assert_eq!(r.summary.simulated_capture_friction, 21);
+        assert_eq!(r.summary.earliest_capture_freeze_seq, Some(3));
+        use InspectionSource::*;
+        assert_eq!(
+            r.capture_inspections,
+            [
+                RecomputedVerified,
+                RecomputedVerified,
+                RecordedNotRecomputed,
+                RecordedNotRecomputed
+            ]
+        );
+        use ReplayOutcome::*;
+        assert_eq!(
+            r.findings
+                .iter()
+                .map(|f| (f.capture_seq, f.outcome))
+                .collect::<Vec<_>>(),
+            [
+                (None, Indeterminate),
+                (None, Indeterminate),
+                (Some(1), InspectionBlocked),
+                (Some(2), TargetDenied),
+                (Some(2), Indeterminate),
+                (Some(3), TargetDenied),
+                (Some(3), TaintStepUpRequired),
+                (Some(3), EarlierCaptureFreeze),
+                (Some(4), TargetDenied),
+                (Some(4), TaintStepUpRequired)
+            ]
+        );
+        let diagnostic = invoke(&["--allow-unverified-nonce"]);
+        assert_eq!(diagnostic.exit_code, 5);
+        assert!(
+            serde_json::from_str::<ForensicReplayReportV1>(&diagnostic.stdout)?.diagnostic_only
+        );
+        policy.placeholder_tripwire_enabled = false;
+        policy.placeholder_tripwire_inference_relay = false;
+        policy.pre_approval_inspector_enabled = false;
+        std::fs::write(path("policy"), serde_json::to_vec(&policy)?)?;
+        let regression = invoke(&verified);
+        assert_eq!(regression.exit_code, 5);
+        let changed: ForensicReplayReportV1 = serde_json::from_str(&regression.stdout)?;
+        assert_ne!(changed.replay_input_digest, r.replay_input_digest);
+        assert_eq!(changed.summary.policy_regressions, 2);
+        let reject = |o: CommandOutput| {
+            assert_eq!(o.exit_code, 2);
+            assert!(!o.stderr.is_empty());
+            assert!(o.stdout.is_empty());
+        };
+        reject(invoke(&["--expected-nonce", &"cd".repeat(32)]));
+        std::fs::write(
+            path("bundle"),
+            serde_json::to_vec(&signed_export(&f, &c, 3)?)?,
+        )?;
+        reject(invoke(&["--expected-nonce", &nonce, "--allow-unconfirmed"]));
+        std::fs::write(path("bundle"), serde_json::to_vec(&p)?)?;
+        c.manifest.tenant_id = TenantId::parse(&id("ten")).map_err(err)?;
+        std::fs::write(path("capture"), serde_json::to_vec(&c)?)?;
+        reject(invoke(&verified));
+        c = capture()?;
+        c.frames[0].inspection_report.canonical_digest = ZERO;
+        let mut chain = sinkhole_frames_chain_start(hash);
+        for frame in &c.frames {
+            chain = sinkhole_frames_chain_step(chain, &frame.canonical_bytes().map_err(err)?, hash);
+        }
+        c.manifest.frames_chain_hash = chain;
+        std::fs::write(
+            path("bundle"),
+            serde_json::to_vec(&signed_export(&f, &c, 4)?)?,
+        )?;
+        std::fs::write(path("capture"), serde_json::to_vec(&c)?)?;
+        reject(invoke(&verified));
+        std::fs::write(path("bundle"), serde_json::to_vec(&p)?)?;
+        std::fs::write(path("capture"), serde_json::to_vec(&capture()?)?)?;
+        std::fs::rename(path("policy"), path("real"))?;
+        std::os::unix::fs::symlink(path("real"), path("policy"))?;
+        let refused = invoke(&verified);
+        assert_eq!(refused.exit_code, 1);
+        assert!(refused.stdout.is_empty());
+        assert!(refused.stderr.contains("candidate policy"));
+        Ok(())
+    }
+
+    #[test]
+    fn replay_capture_rejects_broken_chain_count_size_and_sequence() -> Test {
+        let original = capture()?;
+        original.verify(hash).map_err(err)?;
+        for index in 0..5 {
+            let mut bad = original.clone();
+            match index {
+                0 => bad.manifest.frame_count += 1,
+                1 => bad.manifest.total_capture_bytes += 1,
+                2 => bad.frames[1].capture_seq = 1,
+                3 => {
+                    assert_eq!(bad.frames[2].friction_score, 999);
+                    bad.frames[2].friction_score = 998;
+                    let total = bad
+                        .frames
+                        .iter()
+                        .map(|frame| frame.canonical_bytes().map(|v| v.len() as u32))
+                        .sum::<Result<u32, _>>()
+                        .map_err(err)?;
+                    assert_eq!(total, original.manifest.total_capture_bytes);
+                }
+                _ => bad.manifest.frames_chain_hash = ZERO,
+            }
+            assert!(bad.verify(hash).is_err());
+        }
+        let text = serde_json::to_string(&original)?;
+        for field in [
+            "manifest",
+            "frames",
+            "session_id",
+            "inspection_report",
+            "canonical_action_bytes_utf8",
+        ] {
+            let key = format!("\"{field}\":");
+            let wire = serde_json::to_value(&original)?;
+            let value = match field {
+                "manifest" | "frames" => &wire[field],
+                "session_id" => &wire["manifest"][field],
+                _ => &wire["frames"][0][field],
+            };
+            assert!(!value.is_null());
+            let repeated = text.replacen(&key, &format!("{key}{value},{key}"), 1);
+            let error = serde_json::from_str::<SinkholeCaptureBundleV1>(&repeated)
+                .err()
+                .ok_or("duplicate key accepted")?;
+            assert!(
+                error.to_string().starts_with("Duplicate at line "),
+                "{field}: {error}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replay_golden_vectors() -> Test {
+        let c = capture()?;
+        assert_eq!(
+            c.manifest.frames_chain_hash.to_oags_string(),
+            "sha-256:817985c64bdc8229769c238311819ae30c0b7c3eb18cbd1b4c5f58c594b9644a"
+        );
+        assert_eq!(
+            c.verify(hash).map_err(err)?.to_oags_string(),
+            "sha-256:36512b2ba6a11d047a0636718be84114ee9dbafd55e4bcbff42337f849a12432"
+        );
+        assert_eq!(
+            incomplete_digest(&c.manifest.session_id, c.manifest.close_reason, hash)
+                .to_oags_string(),
+            "sha-256:a288be01d528ab0388f88de25a2e9a0bfbbee5d027f96bc3691df7eb76cf683d"
+        );
+        assert_eq!(
+            replay_input_digest(&DefensePolicyV1::strict_default(), None, hash)
+                .map_err(err)?
+                .to_oags_string(),
+            "sha-256:6c6f8f3e13efaf563edf4d38b9ffbab86f91775ff0fd19a84a66106f98339dc6"
+        );
+        Ok(())
+    }
+
+    fn rechain(c: &mut SinkholeCaptureBundleV1) -> Test {
+        let mut chain = sinkhole_frames_chain_start(hash);
+        let mut total = 0;
+        for frame in &c.frames {
+            let bytes = frame.canonical_bytes().map_err(err)?;
+            chain = sinkhole_frames_chain_step(chain, &bytes, hash);
+            total += bytes.len() as u32;
+        }
+        c.manifest.frames_chain_hash = chain;
+        c.manifest.total_capture_bytes = total;
+        Ok(())
+    }
+
+    struct ReplayCase {
+        dir: tempfile::TempDir,
+        signer: Fixture,
+        capture: SinkholeCaptureBundleV1,
+    }
+
+    impl ReplayCase {
+        fn new() -> Test<Self> {
+            let case = Self {
+                dir: tempfile::tempdir()?,
+                signer: Fixture::new()?,
+                capture: capture()?,
+            };
+            case.write("policy", &DefensePolicyV1::strict_default())?;
+            case.write("connectors", &Vec::<String>::new())?;
+            case.export(4, Some(3))?;
+            Ok(case)
+        }
+
+        fn write(&self, name: &str, data: &impl serde::Serialize) -> Test {
+            std::fs::write(self.dir.path().join(name), serde_json::to_vec(data)?)?;
+            Ok(())
+        }
+
+        fn export(&self, confirmed: usize, bound: Option<u64>) -> Test {
+            let bundle = signed_export(&self.signer, &self.capture, confirmed)?;
+            let mut anchor = trust_anchor(&bundle);
+            anchor.min_confirmed_seq = bound;
+            write_anchor(
+                &self.dir.path().join("anchor"),
+                serde_json::to_vec(&anchor)?,
+            )?;
+            self.write("bundle", &bundle)?;
+            self.write("capture", &self.capture)
+        }
+
+        fn invoke(&self, extra: &[&str]) -> CommandOutput {
+            let mut args: Vec<OsString> = [
+                "cli",
+                "replay",
+                "--json",
+                "--fail-on-regression",
+                "--expected-nonce",
+            ]
+            .into_iter()
+            .map(Into::into)
+            .collect();
+            args.push("ab".repeat(32).into());
+            for (flag, name) in [
+                ("--bundle", "bundle"),
+                ("--trust-anchor", "anchor"),
+                ("--candidate-policy", "policy"),
+            ] {
+                args.push(flag.into());
+                args.push(self.dir.path().join(name).into());
+            }
+            for flag in extra {
+                args.push(flag.into());
+                match *flag {
+                    "--capture" => args.push(self.dir.path().join("capture").into()),
+                    "--allowed-connectors" => args.push(self.dir.path().join("connectors").into()),
+                    _ => {}
+                }
+            }
+            run(args)
+        }
+
+        fn report(&self, extra: &[&str], exit: u8) -> Test<ForensicReplayReportV1> {
+            let out = self.invoke(extra);
+            assert_eq!(out.exit_code, exit, "{}", out.stderr);
+            Ok(serde_json::from_str(&out.stdout)?)
+        }
+
+        fn reject(&self, extra: &[&str], code: u8, reason: &str) {
+            let out = self.invoke(extra);
+            assert_eq!(out.exit_code, code, "{}", out.stderr);
+            assert!(out.stdout.is_empty());
+            assert!(out.stderr.contains(reason), "{}", out.stderr);
+        }
+    }
+
+    #[test]
+    fn replay_rejects_tampered_receipt() -> Test {
+        let case = ReplayCase::new()?;
+        let mut bundle = signed_export(&case.signer, &case.capture, 4)?;
+        bundle.entries[0].timestamp_ms += 1;
+        case.write("bundle", &bundle)?;
+        case.reject(&[], 2, "receipt verification failed");
+        Ok(())
+    }
+
+    #[test]
+    fn replay_unconfirmed_suffix_requires_diagnostic_override() -> Test {
+        let case = ReplayCase::new()?;
+        case.export(3, Some(3))?;
+        case.reject(&[], 2, "receipt verification failed");
+        let report = case.report(&["--allow-unconfirmed"], 5)?;
+        assert!(report.diagnostic_only);
+        assert!(!report.verification_flags.confirmed_only);
+        assert_eq!(report.summary.confirmed_receipts_replayed, 3);
+        assert_eq!(report.summary.policy_regressions, 0);
+        assert!(report.capture_manifest_digest.is_none());
+        let mut flags = report.verification_flags;
+        flags.confirmed_only = true;
+        let mut meta = report.bundle_meta;
+        meta.confirmed_seq = 0;
+        assert_eq!(
+            neuronedge_os_policy::replay_forensic_bundle(
+                &[],
+                meta,
+                None,
+                &DefensePolicyV1::strict_default(),
+                None,
+                flags,
+                hash
+            ),
+            Err(neuronedge_os_policy::ReplayError::InvalidPrefix)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn replay_missing_freshness_requires_diagnostic_override() -> Test {
+        let case = ReplayCase::new()?;
+        case.export(4, None)?;
+        case.reject(&[], 2, "missing freshness bound");
+        let report = case.report(&["--allow-stale"], 5)?;
+        assert!(report.diagnostic_only);
+        assert!(!report.verification_flags.freshness_verified);
+        assert_eq!(report.summary.policy_regressions, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn replay_requires_matching_capture_identity_and_high_severity() -> Test {
+        let case = ReplayCase::new()?;
+        for field in [
+            "ledger_id",
+            "database_epoch",
+            "task_id",
+            "session_id",
+            "severity",
+        ] {
+            let mut c = case.capture.clone();
+            let mut severity = DefenseSeverity::High;
+            let other = |prefix: &str| format!("{prefix}_{:032x}", 2);
+            match field {
+                "ledger_id" => {
+                    c.manifest.ledger_id = LedgerId::parse(&other("ldg")).map_err(err)?
+                }
+                "database_epoch" => {
+                    c.manifest.database_epoch = DatabaseEpoch::parse(&other("ep")).map_err(err)?
+                }
+                "task_id" => c.manifest.task_id = TaskId::parse(&other("task")).map_err(err)?,
+                "session_id" => {
+                    c.manifest.session_id = SessionId::parse(&other("sess")).map_err(err)?
+                }
+                _ => severity = DefenseSeverity::Medium,
+            }
+            let digest = c.verify(hash).map_err(err)?;
+            let bundle = sign_closure(&case.signer, &case.capture.manifest, digest, 4, severity)?;
+            case.write("bundle", &bundle)?;
+            case.write("capture", &c)?;
+            case.report(&[], 0)?;
+            case.reject(&["--capture"], 2, "capture verification failed");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replay_rejects_missing_action_and_invalid_recorded_inspections() -> Test {
+        let case = ReplayCase::new()?;
+        for index in [0, 2, 3] {
+            let mut c = case.capture.clone();
+            if index == 0 {
+                c.frames[index].canonical_action_bytes_utf8 = None;
+            } else {
+                c.frames[index].inspection_report.canonical_digest = ZERO;
+            }
+            rechain(&mut c)?;
+            let digest = c.manifest.manifest_digest(hash).map_err(err)?;
+            case.write(
+                "bundle",
+                &sign_closure(&case.signer, &c.manifest, digest, 4, DefenseSeverity::High)?,
+            )?;
+            case.write("capture", &c)?;
+            case.reject(&["--capture"], 2, "capture verification failed");
+        }
+        for time in [39, 40, 43, 44] {
+            let mut c = case.capture.clone();
+            c.frames[1].observed_at_ms = time;
+            rechain(&mut c)?;
+            assert_eq!(c.verify(hash).is_ok(), (40..=43).contains(&time));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replay_redacted_connector_is_indeterminate_without_connector_points() -> Test {
+        let mut case = ReplayCase::new()?;
+        case.capture.frames[2].tool_or_model = "[redacted]".into();
+        rechain(&mut case.capture)?;
+        case.export(4, Some(3))?;
+        let report = case.report(&["--capture", "--allowed-connectors"], 0)?;
+        assert_eq!(report.summary.max_simulated_capture_friction, 18);
+        let outcomes: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.capture_seq == Some(3))
+            .map(|f| f.outcome)
+            .collect();
+        assert_eq!(outcomes[0], ReplayOutcome::Indeterminate);
+        assert!(!outcomes.contains(&ReplayOutcome::TargetDenied));
+        Ok(())
+    }
+
+    #[test]
+    fn replay_commits_to_connector_presence_and_values_and_refuses_bad_inputs() -> Test {
+        let case = ReplayCase::new()?;
+        let args = ["--allowed-connectors"];
+        let absent = case.report(&[], 0)?.replay_input_digest;
+        let empty = case.report(&args, 0)?.replay_input_digest;
+        case.write("connectors", &["test"])?;
+        let named = case.report(&args, 0)?.replay_input_digest;
+        assert_ne!(absent, empty);
+        assert_ne!(empty, named);
+        assert_ne!(absent, named);
+        for bad in [json!([""]), json!(["test", "test"]), json!({})] {
+            case.write("connectors", &bad)?;
+            case.reject(&args, 1, "connector");
+        }
+        std::fs::remove_file(case.dir.path().join("connectors"))?;
+        case.reject(&args, 1, "connector");
+        case.write("policy", &json!({}))?;
+        case.reject(&[], 1, "candidate policy");
+        Ok(())
+    }
+
+    #[test]
+    fn replay_canary_channel_uncertainty_and_disabled_friction() -> Test {
+        let case = ReplayCase::new()?;
+        let policy = DefensePolicyV1 {
+            placeholder_tripwire_inference_relay: false,
+            friction_engine_enabled: false,
+            ..DefensePolicyV1::strict_default()
+        };
+        case.write("policy", &policy)?;
+        let r = case.report(&[], 5)?;
+        assert_eq!(r.summary.policy_regressions, 1);
+        assert_eq!(r.findings[0].receipt_seq, Some(1));
+        assert_eq!(r.findings[0].outcome, ReplayOutcome::Indeterminate);
+        assert_eq!(r.findings[0].atlas_ttp_ids, [AtlasTtpId::AmlT0086]);
+        assert_eq!(r.findings[2].receipt_seq, Some(3));
+        assert_eq!(
+            r.findings[2].outcome,
+            ReplayOutcome::CandidatePolicyRegression
+        );
+        assert_eq!(r.findings[2].atlas_ttp_ids, [AtlasTtpId::AmlT0084]);
+        Ok(())
+    }
 }

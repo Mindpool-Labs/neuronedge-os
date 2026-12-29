@@ -68,20 +68,40 @@ pub enum InputError {
 /// The open neither follows a final symbolic link nor waits for a pipe writer, and the type
 /// check uses the opened descriptor. Replacing the path cannot redirect or block the read.
 pub fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, InputError> {
-    let file = OpenOptions::new()
+    read_file(open_input(path)?, limit)
+}
+
+fn open_input(path: &Path) -> Result<std::fs::File, InputError> {
+    OpenOptions::new()
         .read(true)
         .custom_flags(flags::O_NOFOLLOW | flags::O_NONBLOCK)
         .open(path)
         .map_err(|e| match e.raw_os_error() {
             Some(flags::ELOOP) => InputError::Symlink,
             _ => InputError::Io(e),
-        })?;
-    read_file(file, limit)
+        })
+}
+
+pub(crate) fn read_capture_json<T: DeserializeOwned>(
+    path: &Path,
+    limit: u64,
+) -> Result<T, InputError> {
+    use std::os::unix::fs::MetadataExt;
+    let file = open_input(path)?;
+    let uid = file.metadata()?.uid();
+    if uid != 0 && uid != rustix::process::geteuid().as_raw() {
+        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
+    }
+    decode(&read_file(file, limit)?)
 }
 
 fn read_file(file: std::fs::File, limit: u64) -> Result<Vec<u8>, InputError> {
-    if !file.metadata()?.file_type().is_file() {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
         return Err(InputError::NotRegular);
+    }
+    if metadata.len() > limit {
+        return Err(InputError::TooLarge(limit));
     }
     let mut bytes = Vec::new();
     file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;

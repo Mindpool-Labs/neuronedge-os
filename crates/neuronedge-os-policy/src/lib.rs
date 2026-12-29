@@ -65,5 +65,8 @@ fn valid(s: &str) -> bool {
 #[path = "../../test_sha256.rs"]
 mod test_sha256;
 
+/// Offline replay of authenticated evidence.
+pub mod replay;
 #[cfg(test)]
 mod tests;
+pub use replay::*;

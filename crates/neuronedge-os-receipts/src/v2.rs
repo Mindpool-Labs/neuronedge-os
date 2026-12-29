@@ -748,3 +748,28 @@ pub fn verify_receipt_export(
         exported_at_ms: head.exported_at_ms,
     })
 }
+
+/// Separates prefix challenges from full export challenges.
+pub const PREFIX_ANCHOR_NONCE_DOMAIN: &[u8] = b"neuronedge-os.prefix-anchor.v1\0";
+
+/// Derive a challenge for one exact prefix of the audited export.
+pub fn derive_prefix_anchor_nonce_hex(
+    auditor_nonce_hex: &str,
+    required_prefix_seq: u64,
+    h: &dyn Hasher,
+) -> Result<String, ReceiptError> {
+    if !valid_nonce(auditor_nonce_hex) {
+        return Err(ReceiptError::NonceMismatch);
+    }
+    if !(1..=MAX_SAFE_INT).contains(&required_prefix_seq) {
+        return Err(ReceiptError::Invalid);
+    }
+    let mut input = PREFIX_ANCHOR_NONCE_DOMAIN.to_vec();
+    input.extend_from_slice(alloc::format!("{auditor_nonce_hex}:{required_prefix_seq}").as_bytes());
+    let mut hex = String::with_capacity(64);
+    use core::fmt::Write;
+    for byte in h.sha256(&input) {
+        write!(hex, "{byte:02x}").map_err(|_| ReceiptError::Invalid)?;
+    }
+    Ok(hex)
+}

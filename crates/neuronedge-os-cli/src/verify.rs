@@ -196,12 +196,12 @@ impl VerifyReport {
     }
 }
 
-struct Bundle {
-    ledger: LedgerId,
-    epoch: DatabaseEpoch,
+pub(super) struct Bundle {
+    pub(super) ledger: LedgerId,
+    pub(super) epoch: DatabaseEpoch,
     writer_key: [u8; 32],
     checkpoint_key: [u8; 32],
-    entries: Vec<LedgerReceiptEntry>,
+    pub(super) entries: Vec<LedgerReceiptEntry>,
     checkpoint: Option<ExternalCheckpoint>,
     previous: Option<CheckpointAnchor>,
     epoch_link: Option<EpochLink>,
@@ -493,6 +493,19 @@ fn verify_with(
     nonce: Option<&str>,
     allow_unverified: bool,
 ) -> VerifyReport {
+    verify_and_retain(fips, p, trust, nonce, allow_unverified, &mut None)
+}
+
+// Keep exactly the decoded entries that passed authentication for offline replay.
+pub(super) fn verify_and_retain(
+    fips: FipsStatus,
+    p: &ReceiptExportPayload,
+    trust: Trust<'_>,
+    nonce: Option<&str>,
+    allow_unverified: bool,
+    verified: &mut Option<Bundle>,
+) -> VerifyReport {
+    *verified = None;
     let invalid = |why: String| VerifyReport::new(fips, trust, Outcome::Invalid, Some(why));
     if p.has_more {
         return invalid(
@@ -656,7 +669,7 @@ fn verify_with(
     if accepted && matches!(trust, Trust::UnpinnedConsistencyCheck) {
         status = Outcome::UnpinnedSelfConsistent;
     }
-    VerifyReport {
+    let report = VerifyReport {
         nonce_checked: p.export_head.is_some() && nonce.is_some(),
         verified_head_seq: core.verified_head_seq,
         confirmed_checkpoint_seq: core.confirmed_checkpoint_seq,
@@ -676,7 +689,14 @@ fn verify_with(
         writer_public_key_hex: Some(p.writer_public_key_hex.clone()),
         checkpoint_public_key_hex: Some(p.checkpoint_public_key_hex.clone()),
         ..VerifyReport::new(fips, trust, status, why.map(Into::into))
+    };
+    if matches!(
+        status,
+        Outcome::Verified | Outcome::VerifiedWithUnconfirmedSuffix
+    ) {
+        *verified = Some(b);
     }
+    report
 }
 
 /// Load a trust anchor file.

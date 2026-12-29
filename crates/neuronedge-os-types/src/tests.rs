@@ -234,6 +234,8 @@ fn defense_enum_wire_and_serde_round_trips() {
         TaintEscalated => "taint_escalated",
         FrictionFreeze => "friction_freeze",
         DefensePolicyChanged => "defense_policy_changed",
+        SinkholeEngaged => "sinkhole_engaged",
+        SinkholeClosed => "sinkhole_closed",
     ]);
     check!(DefenseSeverity, [Info => "info", Low => "low", Medium => "medium", High => "high", Critical => "critical"]);
     check!(OperatorErrorCode, [
@@ -1263,6 +1265,15 @@ fn finding_kind_constraints() -> Result<(), Error> {
             );
         }
     }
+    for kind in [SinkholeEngaged, SinkholeClosed] {
+        value.kind = kind;
+        for id in AtlasTtpId::ALL {
+            value.atlas_ttp_id = Some(id);
+            assert_eq!(value.validate(), Err(Error::Invalid), "{kind:?} {id:?}");
+        }
+        value.atlas_ttp_id = None;
+        assert_eq!(value.validate(), Err(Error::Invalid));
+    }
     value.kind = TaintEscalated;
     value.atlas_ttp_id = Some(AmlT0051001);
     value.taint_classes.clear();
@@ -1307,5 +1318,120 @@ fn inspection_prefix_boundary() -> Result<(), Error> {
         report.verify_against(&action, test_sha256),
         Err(Error::Invalid)
     );
+    Ok(())
+}
+
+#[test]
+fn sinkhole_bounds_and_closed_wire_values() -> Result<(), Error> {
+    let defaults = SinkholeBoundsV1::default();
+    assert_eq!(
+        (
+            defaults.max_ttl_ms,
+            defaults.max_requests,
+            defaults.max_capture_bytes
+        ),
+        (120_000, 32, 524_288)
+    );
+    let valid = serde_json::to_string(&defaults).map_err(|_| Error::Invalid)?;
+    for invalid in [
+        valid.replace("120000", "4999"),
+        valid.replace("120000", "300001"),
+        valid.replace("524288", "16383"),
+        valid.replace("524288", "1048577"),
+        valid.replace(":32", ":65"),
+        valid.replace(":32", ":0"),
+        valid.replace(":1,", ":2,"),
+        valid.replace('{', "{\"other\":0,"),
+        valid.replace('{', "{\"schema_version\":1,"),
+    ] {
+        assert!(
+            serde_json::from_str::<SinkholeBoundsV1>(&invalid).is_err(),
+            "{invalid}"
+        );
+    }
+    for (max_ttl_ms, max_requests, max_capture_bytes) in [(5000, 1, 16384), (300000, 64, 1048576)] {
+        SinkholeBoundsV1 {
+            max_ttl_ms,
+            max_requests,
+            max_capture_bytes,
+            ..defaults
+        }
+        .validate()?;
+    }
+    assert_eq!(
+        ContainmentMode::parse("sinkhole_observe")?,
+        ContainmentMode::SinkholeObserve
+    );
+    assert!(ContainmentMode::parse("observe").is_err());
+    for kind in [
+        DefenseEventKind::SinkholeEngaged,
+        DefenseEventKind::SinkholeClosed,
+    ] {
+        assert_eq!(DefenseEventKind::parse(kind.wire())?, kind);
+        assert_eq!(kind.default_atlas_ttp(), Some(AtlasTtpId::AmlT0084));
+    }
+    Ok(())
+}
+
+#[test]
+fn capture_frame_canonical_limits_and_strict_decode() -> Result<(), Error> {
+    let mut frame = SinkholeCaptureFrameV1 {
+        capture_seq: 1,
+        observed_at_ms: MAX_SAFE_INT,
+        channel: SinkholeChannel::WasmToolCall,
+        tool_or_model: "service/v1".into(),
+        method: "GET".into(),
+        side_effecting: Some(false),
+        canonical_action_bytes_utf8: Some("{}".into()),
+        scrubbed: false,
+        truncated: false,
+        inspection_report: inspect_action(b"{}", INSPECTOR_VERSION_V1, |_| [1; 32])?,
+        taint_classes: vec![TaintClass::CrossSessionArtifact, TaintClass::UntrustedWeb],
+        friction_score: 0,
+        synthetic_template_id: "reply_1".into(),
+    };
+    let text = String::from_utf8(frame.canonical_bytes()?).map_err(|_| Error::Invalid)?;
+    assert!(text.starts_with("{\"canonical_action_bytes_utf8\":"));
+    assert_eq!(
+        serde_json::from_str::<SinkholeCaptureFrameV1>(&text).map_err(|_| Error::Invalid)?,
+        frame
+    );
+    for bad in [
+        text.replace("\"capture_seq\":1", "\"capture_seq\":0"),
+        text.replace("\"method\":", "\"method\":\"GET\",\"method\":"),
+        text.replace("\"byte_len\":", "\"byte_len\":2,\"byte_len\":"),
+        text.replace("reply_1", "Bad"),
+        text.replace("service/v1", "[redacted]"),
+        text.replace("untrusted_web", "cross_session_artifact"),
+        text.replace("9007199254740991", "9007199254740992"),
+    ] {
+        assert!(serde_json::from_str::<SinkholeCaptureFrameV1>(&bad).is_err());
+    }
+    let mut truncated = frame.clone();
+    truncated.truncated = true;
+    assert_eq!(truncated.validate(), Err(Error::Invalid));
+    truncated.canonical_action_bytes_utf8 = None;
+    truncated.inspection_report = scan(&vec![b' '; 8192])?;
+    assert_eq!(truncated.validate(), Err(Error::Invalid));
+    truncated.inspection_report = scan(&vec![b' '; 8193])?;
+    truncated.validate()?;
+    truncated.canonical_action_bytes_utf8 = Some("{}".into());
+    assert_eq!(truncated.validate(), Err(Error::Invalid));
+    frame.scrubbed = true;
+    assert!(frame.validate().is_err());
+    frame.canonical_action_bytes_utf8 = None;
+    frame.tool_or_model = "[redacted]".into();
+    frame.validate()?;
+    frame.scrubbed = false;
+    frame.tool_or_model = "a".into();
+    frame.canonical_action_bytes_utf8 = Some("é".repeat(4097));
+    assert!(frame.validate().is_err());
+    frame.canonical_action_bytes_utf8 = Some(String::new());
+    let room = MAX_SINKHOLE_FRAME_BYTES - frame.canonical_bytes()?.len();
+    let exact = "\0".repeat(room / 6) + &"a".repeat(room % 6);
+    frame.canonical_action_bytes_utf8 = Some(exact.clone());
+    assert_eq!(frame.canonical_bytes()?.len(), MAX_SINKHOLE_FRAME_BYTES);
+    frame.canonical_action_bytes_utf8 = Some(exact + "b");
+    assert_eq!(frame.validate(), Err(Error::Limit));
     Ok(())
 }

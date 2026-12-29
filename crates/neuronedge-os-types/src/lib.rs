@@ -55,5 +55,8 @@ fn lower_hex(s: &str) -> bool {
         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// Bounded observation evidence and offline replay records.
+pub mod replay;
 #[cfg(test)]
 mod tests;
+pub use replay::*;

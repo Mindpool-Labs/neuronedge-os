@@ -1471,6 +1471,7 @@ dependencies = [
  "neuronedge-os-sandbox",
  "neuronedge-os-types",
  "neuronedge-osd",
+ "rustix",
  "serde",
  "serde_json",
  "task-runtime-core",
@@ -1692,6 +1693,7 @@ name = "neuronedge-os-policy"
 version = "0.1.0"
 dependencies = [
  "neuronedge-os-crypto-traits",
+ "neuronedge-os-receipts",
  "neuronedge-os-types",
 ]
 
@@ -1723,6 +1725,7 @@ dependencies = [
 name = "neuronedge-os-receipts"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
  "neuronedge-os-crypto-traits",
  "neuronedge-os-types",
  "serde_json",

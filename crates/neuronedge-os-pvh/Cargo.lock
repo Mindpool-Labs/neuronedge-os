@@ -592,6 +592,7 @@ name = "neuronedge-os-policy"
 version = "0.1.0"
 dependencies = [
  "neuronedge-os-crypto-traits",
+ "neuronedge-os-receipts",
  "neuronedge-os-types",
 ]
 

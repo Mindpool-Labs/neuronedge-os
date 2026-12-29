@@ -51,6 +51,16 @@ impl DefenseTelemetryEmitter {
         })
     }
     pub(in crate::daemon) fn offer(&self, d: &NeuronEdgeOsDaemon, entry: &ReceiptEntryV2) {
+        use neuronedge_os_types::DefenseEventKind::{SinkholeClosed, SinkholeEngaged};
+        if matches!(
+            entry.kind,
+            ReceiptKindV2::DefenseEvent {
+                kind: SinkholeClosed | SinkholeEngaged,
+                ..
+            }
+        ) {
+            return;
+        }
         let (Some(t), Some(tx)) = (&self.tenant, &self.sender) else {
             return;
         };
@@ -148,4 +158,83 @@ fn random_id() -> Result<DefenseEventId, DaemonError> {
     let mut bytes = [0; 16];
     FipsCsprng.fill_bytes(&mut bytes).map_err(|_| Denied)?;
     DefenseEventId::parse(&format!("dfe_{}", hex::encode(bytes))).map_err(|_| Denied)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn opted_in_sinkhole_events_send_nothing_and_do_not_count_as_drops(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::tests::{config, open_test_session, session_daemon, task_id, ORG};
+    use neuronedge_os_types::{DatabaseEpoch, LedgerId, TimestampMs};
+    use task_runtime_adapters::{
+        fakes::transport::ScriptedTransport,
+        reference::coordinator::{CoordinatorConfig, HttpCoordinatorClient},
+        transport::Origin,
+    };
+    let dir = tempfile::tempdir()?;
+    let tenant = TenantId::parse(ORG).map_err(|_| "tenant")?;
+    let mut cfg = config(dir.path());
+    cfg.defense_telemetry_opt_in_tenant = Some(tenant.clone());
+    let d = session_daemon(cfg, dir.path(), &[0], &[13]);
+    let session_id = open_test_session(&d, 0, 1).await;
+    let rt = d.runtime();
+    let transport = Arc::new(ScriptedTransport::new(vec![]));
+    rt.attach_coordinator(Arc::new(HttpCoordinatorClient::new(
+        CoordinatorConfig {
+            coordinator_id: "coord".into(),
+            origin: Origin::parse("https://coord.example.com")?,
+            keyid: "test".into(),
+            timeout_ms: 1000,
+        },
+        &[41; 32],
+        Some(transport.clone()),
+    )?))
+    .map_err(|_| "attach coordinator")?;
+    assert!(rt.defense_telemetry_opt_in());
+    let (ledger, epoch) = rt.hardware_identity().map_err(|_| "identity")?;
+    let emitter = DefenseTelemetryEmitter::new(Some(tenant))?;
+    let drops = emitter.drops.clone();
+    let zero = Sha256Digest::from_bytes([0; 32]);
+    for (seq, kind) in [
+        (1, DefenseEventKind::SinkholeEngaged),
+        (2, DefenseEventKind::SinkholeClosed),
+    ] {
+        emitter.offer(
+            &d,
+            &ReceiptEntryV2 {
+                schema_version: 2,
+                seq,
+                ledger_id: LedgerId::parse(&ledger).map_err(|_| "ledger")?,
+                database_epoch: DatabaseEpoch::parse(&epoch).map_err(|_| "epoch")?,
+                subject: ReceiptSubject::Session {
+                    session_id: session_id.clone(),
+                    task_id: TaskId::parse(task_id(1).as_str()).map_err(|_| "task")?,
+                },
+                kind: ReceiptKindV2::DefenseEvent {
+                    kind,
+                    severity: DefenseSeverity::High,
+                    ttp_id: None,
+                    metadata_digest: zero,
+                },
+                timestamp_ms: TimestampMs::new(42).map_err(|_| "time")?,
+                payload_digest: zero,
+                consumed_nonce: None,
+                prev_hash: zero,
+                entry_hash: zero,
+                signer_key_id: "writer".into(),
+                signature: [0; 64],
+            },
+        );
+    }
+    // Wait for all producers and the delivery thread to release the counter.
+    drop(emitter);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while Arc::strong_count(&drops) != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert_eq!(transport.requests().len(), 0);
+    assert_eq!(drops.load(Ordering::Relaxed), 0);
+    Ok(())
 }

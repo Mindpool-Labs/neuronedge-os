@@ -13,3 +13,4 @@ workspace = true
 [dependencies]
 neuronedge-os-types.workspace = true
 neuronedge-os-crypto-traits.workspace = true
+neuronedge-os-receipts.workspace = true

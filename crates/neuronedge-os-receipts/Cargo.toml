@@ -16,3 +16,4 @@ neuronedge-os-crypto-traits.workspace = true
 
 [dev-dependencies]
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
+ed25519-dalek = { version = "2.2.0", default-features = false }

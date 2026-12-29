@@ -43,6 +43,10 @@ pub enum DefenseEventKind {
     FrictionFreeze,
     /// Defense policy changed.
     DefensePolicyChanged,
+    /// A bounded observation session started.
+    SinkholeEngaged,
+    /// A bounded observation session ended.
+    SinkholeClosed,
 }
 
 impl DefenseEventKind {
@@ -54,6 +58,8 @@ impl DefenseEventKind {
             Self::TaintEscalated => "taint_escalated",
             Self::FrictionFreeze => "friction_freeze",
             Self::DefensePolicyChanged => "defense_policy_changed",
+            Self::SinkholeEngaged => "sinkhole_engaged",
+            Self::SinkholeClosed => "sinkhole_closed",
         }
     }
 
@@ -65,6 +71,8 @@ impl DefenseEventKind {
             "taint_escalated" => Ok(Self::TaintEscalated),
             "friction_freeze" => Ok(Self::FrictionFreeze),
             "defense_policy_changed" => Ok(Self::DefensePolicyChanged),
+            "sinkhole_engaged" => Ok(Self::SinkholeEngaged),
+            "sinkhole_closed" => Ok(Self::SinkholeClosed),
             _ => Err(Error::Invalid),
         }
     }
@@ -662,7 +670,9 @@ impl DefenseEventKind {
         match self {
             Self::CanaryTripped => Some(AtlasTtpId::AmlT0086),
             Self::TaintEscalated => Some(AtlasTtpId::AmlT0051001),
-            Self::FrictionFreeze => Some(AtlasTtpId::AmlT0084),
+            Self::FrictionFreeze | Self::SinkholeEngaged | Self::SinkholeClosed => {
+                Some(AtlasTtpId::AmlT0084)
+            }
             Self::SessionContained | Self::DefensePolicyChanged => None,
         }
     }
@@ -855,6 +865,7 @@ impl DefenseFindingV1 {
                 matches!(self.atlas_ttp_id, Some(AmlT0084 | AmlT0054))
             }
             DefenseEventKind::DefensePolicyChanged => true,
+            DefenseEventKind::SinkholeEngaged | DefenseEventKind::SinkholeClosed => false,
         }
     }
 

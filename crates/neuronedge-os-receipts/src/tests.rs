@@ -2043,3 +2043,157 @@ fn empty_export_requires_empty_evidence_and_no_prior_anchor_or_link() -> Test {
     );
     Ok(())
 }
+
+#[test]
+fn export_head_v1_cross_language_golden_vectors() -> Test {
+    use ed25519_dalek::{Signer, SigningKey};
+    fn hex_literal<const N: usize>(value: &str) -> Result<[u8; N], ReceiptError> {
+        if value.len() != N * 2 || !value.is_ascii() {
+            return Err(ReceiptError::Invalid);
+        }
+        let mut bytes = [0; N];
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&value[2 * i..2 * i + 2], 16)
+                .map_err(|_| ReceiptError::Invalid)?;
+        }
+        Ok(bytes)
+    }
+    let key = SigningKey::from_bytes(&[0x42; 32]);
+    let public = ed25519_dalek::VerifyingKey::from_bytes(&hex_literal(
+        "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12",
+    )?)
+    .map_err(|_| ReceiptError::Invalid)?;
+    assert_eq!(key.verifying_key(), public);
+    let nonce = "ab".repeat(32);
+    assert_eq!(
+        derive_prefix_anchor_nonce_hex(&nonce, 12345, &Hash)?,
+        "63b69ca50cb51bb2947860fd34896ce73824770c8168007141b66bc8739b07d0"
+    );
+    for valid in [1, MAX_SAFE_INT] {
+        assert_eq!(
+            derive_prefix_anchor_nonce_hex(&nonce, valid, &Hash)?.len(),
+            64
+        );
+    }
+    for invalid in [0, MAX_SAFE_INT + 1] {
+        assert!(derive_prefix_anchor_nonce_hex(&nonce, invalid, &Hash).is_err());
+    }
+    for invalid in ["ab", &nonce.to_uppercase(), &"g".repeat(64)] {
+        assert!(derive_prefix_anchor_nonce_hex(invalid, 1, &Hash).is_err());
+    }
+    let digest = |byte| Sha256Digest::from_bytes([byte; 32]);
+    for (n, c, restored, expected, signature_hex) in [
+        (
+            0u64,
+            0u64,
+            false,
+            "d83e9f74ebdb027e099a8215b2b2fd53cf50bdb81a588bfe1b777a158e75b68d",
+            "922ecfc64ab5858673f4665b17e37e1ca5eb1cd8049c8449117b781bb5ae9a9e692c59d91d138760f6321eca5e19ed2420d82dd1ef0288776e8fb1b1420ce70a",
+        ),
+        (
+            0u64,
+            0u64,
+            true,
+            "e591f2d98f77abfe962b818624ce5d002306f9147e92a71579741bb85b9aaebd",
+            "5481bda0d309cd92e81e51f5c8cf3b96194aeafdd8d3c9385c636ad8f201d3e50d346572844a99d93808481055dea2c212cca7c416836d66e36fec7541d3800a",
+        ),
+        (
+            3u64,
+            0u64,
+            false,
+            "75c061b4475e2785f9f306d4495cdc9b72b6efac09e52c25794be1cb5e0ac7c6",
+            "28e6de1a954bfe5a723300d84268c9adf9339539cec57b06b5fa0b70ad2e2952edc6d1bbfc9d24638af1f03b91b5621e15c174237ec6f7630786727aae47300a",
+        ),
+        (
+            5u64,
+            3u64,
+            false,
+            "7f5b20d0d8ed387bfa414b0e8088e674a24768d1f51167e8687c3f3ce75ebb1c",
+            "c2c3d338715811f6685d77977cb9797023fffd549c0a899b6555468ee37b3e83c064fd4e1d0dca1c88b5a2749d665e03f994fd802b02df90fadbcee3d2522b09",
+        ),
+        (
+            5u64,
+            5u64,
+            false,
+            "0f5c308906ad5b5cc2b01d6b5c730bd8f2307b3f8779cf1b406c7d180acf1916",
+            "9e9f75ff1e10616409053ad7bac07beefe3fad7e96f1633df7afb1d600f44349c1bffe9d2ab0322eb6b52c6e4f5ca526cc81d397b253503cb0f8e9dd1a05a50f",
+        ),
+        (
+            9007199254740991u64,
+            0u64,
+            false,
+            "e23195f2b04d6ed43c9e7f600c3a99c75c906b4c71f6bceda194286b417272ee",
+            "d66c21471b976305afcc932fea76a1f229d69416a326b2128273ce359591d117280f98b1273b6c54a4b0f2d4287e6ac40814c11792c76cd9d803f034f1b79702",
+        ),
+    ] {
+        let mut head = ExportHeadV1 {
+            signer_key_id: "writer".into(),
+            ledger_id: LedgerId::parse(&format!("ldg_{}", "1".repeat(32)))?,
+            database_epoch: DatabaseEpoch::parse(&format!("ep_{}", "2".repeat(32)))?,
+            epoch_link: restored.then_some(EpochLink {
+                previous_epoch: DatabaseEpoch::parse(&format!("ep_{}", "1".repeat(32)))?,
+                previous_confirmed_seq: 7,
+                previous_head_hash: digest(7),
+            }),
+            first_seq: u64::from(n > 0),
+            last_seq: n,
+            total_entries: n,
+            head_hash: digest(n.min(5) as u8),
+            confirmed_seq: c,
+            confirmed_head_hash: (c > 0).then(|| digest(c as u8)),
+            checkpoint_digest: (c > 0).then(|| digest(9)),
+            exported_at_ms: TimestampMs::new(if n == MAX_SAFE_INT { n } else { 42 })?,
+            auditor_nonce_hex: nonce.clone(),
+            signature: [0; 64],
+        };
+        let hash = head.compute_digest(&Hash)?;
+        assert_eq!(hash.to_oags_string(), format!("sha-256:{expected}"));
+        head.signature = key.sign(hash.as_bytes()).to_bytes();
+        let signature=hex_literal(signature_hex)?;
+        assert_eq!(head.signature, signature);
+        public.verify_strict(
+                head.compute_digest(&Hash)?.as_bytes(),
+                &signature.into(),
+            )
+            .map_err(|_| ReceiptError::Signature)?;
+        if n == MAX_SAFE_INT {
+            head.last_seq += 1;
+            head.total_entries += 1;
+            assert!(head.compute_digest(&Hash).is_err());
+            assert!(TimestampMs::new(MAX_SAFE_INT + 1).is_err());
+        }
+    }
+    let db_head = ExportHeadV1 {
+        signer_key_id: "writer".into(),
+        ledger_id: LedgerId::parse(&format!("ldg_{}", "1".repeat(32)))?,
+        database_epoch: DatabaseEpoch::parse(&format!("db_{}", "2".repeat(32)))?,
+        epoch_link: Some(EpochLink {
+            previous_epoch: DatabaseEpoch::parse(&format!("db_{}", "1".repeat(32)))?,
+            previous_confirmed_seq: 7,
+            previous_head_hash: digest(7),
+        }),
+        first_seq: 0,
+        last_seq: 0,
+        total_entries: 0,
+        head_hash: digest(0),
+        confirmed_seq: 0,
+        confirmed_head_hash: None,
+        checkpoint_digest: None,
+        exported_at_ms: TimestampMs::new(42)?,
+        auditor_nonce_hex: nonce,
+        signature: [0; 64],
+    };
+    let db_hash = db_head.compute_digest(&Hash)?;
+    assert_eq!(
+        db_hash.to_oags_string(),
+        "sha-256:09be9205803f4cd2bcd5eb60036d6bd1147a63dfd52323a5649362ff819c6cff"
+    );
+    let db_sig = hex_literal::<64>(
+        "948c1be71ae3fb3c3cbf89c04c887210d19f9142117b72982d7868653548a1c34c3596a1cddaf81217d276a2916967f3aa375bdf3ffaa7588219a944675bb408",
+    )?;
+    assert_eq!(key.sign(db_hash.as_bytes()).to_bytes(), db_sig);
+    public
+        .verify_strict(db_hash.as_bytes(), &db_sig.into())
+        .map_err(|_| ReceiptError::Signature)?;
+    Ok(())
+}

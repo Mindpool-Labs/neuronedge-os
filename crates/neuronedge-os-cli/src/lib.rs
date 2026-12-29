@@ -1,6 +1,6 @@
 //! NeuronEdge OS operator and auditor CLI.
 //!
-//! `verify-receipt`, `bench` and `status --local` run without a daemon. Every other command speaks
+//! `replay`, `verify-receipt`, `bench` and `status --local` run without a daemon. Every other command speaks
 //! the `neuronedge-osd` Unix socket protocol.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -9,6 +9,7 @@ pub mod client;
 pub mod input;
 mod operator;
 mod render;
+mod replay;
 use operator::{ApprovalCommand, ReceiptCommand};
 pub mod verify;
 
@@ -32,6 +33,8 @@ pub const EXIT_EVIDENCE_REJECTED: u8 = 2;
 pub const EXIT_UNCONFIRMED_SUFFIX: u8 = 3;
 /// `--unpinned-consistency-check` passed. The evidence is not authenticated.
 pub const EXIT_UNPINNED: u8 = 4;
+/// Candidate policy regressed or verification was diagnostic only.
+pub const EXIT_POLICY_REGRESSION: u8 = 5;
 /// Command line usage error (`EX_USAGE`), distinct from rejected evidence.
 pub const EXIT_USAGE: u8 = 64;
 /// Largest accepted hardware-key assertion file (64 KiB).
@@ -53,6 +56,12 @@ pub struct CommandOutput {
 /// Command failure outside receipt verification.
 #[derive(Debug, thiserror::Error)]
 pub enum CliError {
+    /// Replay could not authenticate its evidence.
+    #[error("replay refused: {0}")]
+    ReplayEvidence(&'static str),
+    /// Replay could not load its configuration.
+    #[error("replay failed: {0}")]
+    ReplayInput(&'static str),
     /// A bundle could not be saved.
     #[error("cannot save receipt export: {0}")]
     Save(#[from] std::io::Error),
@@ -119,6 +128,8 @@ pub enum CliError {
 impl CliError {
     fn code(&self) -> &str {
         match self {
+            Self::ReplayEvidence(_) => "replay_evidence_rejected",
+            Self::ReplayInput(_) => "replay_input_invalid",
             Self::Save(_) => "save_failed",
             Self::TruncatedInspection => "payload_truncated",
             Self::StaleInspection => "stale_inspection",
@@ -154,6 +165,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Replay a confirmed receipt prefix offline against a candidate policy.
+    Replay(replay::ReplayArgs),
     /// Stop a task and revoke its session.
     Contain {
         #[command(flatten)]
@@ -524,6 +537,7 @@ fn utc_timestamp(s: &str) -> Result<String, &'static str> {
 impl Command {
     fn json(&self) -> bool {
         match self {
+            Self::Replay(args) => args.json,
             Self::Model {
                 command: ModelCommand::Status { connection },
             }
@@ -669,6 +683,7 @@ where
         }
     };
     let json = command.json();
+    let replay = matches!(command, Command::Replay(_));
     match execute(command, json) {
         Ok((stdout, exit_code)) => CommandOutput {
             stdout,
@@ -676,7 +691,7 @@ where
             exit_code,
         },
         Err(e) => CommandOutput {
-            stdout: if json {
+            stdout: if json && !replay {
                 let body = serde_json::json!({
                     "error": { "code": e.code(), "message": e.to_string() }
                 });
@@ -685,7 +700,11 @@ where
                 String::new()
             },
             stderr: format!("error: {}\n", render::safe(&e.to_string())),
-            exit_code: EXIT_FAILURE,
+            exit_code: if matches!(e, CliError::ReplayEvidence(_)) {
+                EXIT_EVIDENCE_REJECTED
+            } else {
+                EXIT_FAILURE
+            },
         },
     }
 }
@@ -823,6 +842,7 @@ fn set_capability(
 
 fn execute(command: Command, json: bool) -> Result<(String, u8), CliError> {
     let text = match command {
+        Command::Replay(args) => return replay::run(args),
         Command::Contain {
             daemon,
             owner,
