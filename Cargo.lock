@@ -2622,7 +2622,7 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 [[package]]
 name = "task-runtime-adapters"
 version = "0.0.0"
-source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=b0b59f2c8b92de7c21fba4b12ece96f0ae39453a#b0b59f2c8b92de7c21fba4b12ece96f0ae39453a"
+source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=bd652a42e08c581abb9fd0824b4d52975cd30d45#bd652a42e08c581abb9fd0824b4d52975cd30d45"
 dependencies = [
  "async-trait",
  "hex",
@@ -2648,7 +2648,7 @@ dependencies = [
 [[package]]
 name = "task-runtime-core"
 version = "0.0.0"
-source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=b0b59f2c8b92de7c21fba4b12ece96f0ae39453a#b0b59f2c8b92de7c21fba4b12ece96f0ae39453a"
+source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=bd652a42e08c581abb9fd0824b4d52975cd30d45#bd652a42e08c581abb9fd0824b4d52975cd30d45"
 dependencies = [
  "aws-lc-rs",
  "crypto-bigint",
@@ -2668,7 +2668,7 @@ dependencies = [
 [[package]]
 name = "task-runtime-runtime"
 version = "0.0.0"
-source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=b0b59f2c8b92de7c21fba4b12ece96f0ae39453a#b0b59f2c8b92de7c21fba4b12ece96f0ae39453a"
+source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=bd652a42e08c581abb9fd0824b4d52975cd30d45#bd652a42e08c581abb9fd0824b4d52975cd30d45"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -2683,6 +2683,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "subtle",
  "task-runtime-adapters",
  "task-runtime-core",
  "task-runtime-store",
@@ -2697,7 +2698,7 @@ dependencies = [
 [[package]]
 name = "task-runtime-store"
 version = "0.0.0"
-source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=b0b59f2c8b92de7c21fba4b12ece96f0ae39453a#b0b59f2c8b92de7c21fba4b12ece96f0ae39453a"
+source = "git+https://github.com/Mindpool-Labs/task-runtime?rev=bd652a42e08c581abb9fd0824b4d52975cd30d45#bd652a42e08c581abb9fd0824b4d52975cd30d45"
 dependencies = [
  "hex",
  "neuronedge-os-crypto-fips",

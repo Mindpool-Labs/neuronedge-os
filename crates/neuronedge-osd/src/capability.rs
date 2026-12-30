@@ -70,7 +70,16 @@ pub struct CapabilityHost {
     motion: Option<MotionStop>,
     pub(crate) pending: Arc<crate::daemon::PendingTaint>,
 }
+// Keep at most the most recent accepted envelope per pinned actuator.
+#[derive(Clone)]
+pub(crate) struct MotionRecord {
+    pub action: task_runtime_core::ids::Id,
+    pub confirmed_offset: Arc<std::sync::OnceLock<u64>>,
+    pub open: EnvelopeOpenV1,
+    pub stop: Arc<std::sync::OnceLock<(SignedMotionCommandV1, u64)>>,
+}
 struct MotionStop {
+    records: Mutex<BTreeMap<String, MotionRecord>>,
     runtime: task_runtime_runtime::runtime::Runtime,
     reader: Arc<task_runtime_store::Store>,
     // The receiver keeps its tenant binding alive until motion ends.
@@ -172,7 +181,10 @@ impl CapabilityHost {
             let state = self.state.lock().map_err(|_| Denied)?;
             Arc::downgrade(state.activation.as_ref().ok_or(Denied)?)
         };
+        let stop = Arc::new(std::sync::OnceLock::new());
         let endpoint = Arc::new(ApprovedReceiver {
+            start: tokio::time::Instant::now(),
+            stop: stop.clone(),
             fault_reported: Default::default(),
             pending: self.pending.clone(),
             task: task.to_string(),
@@ -180,10 +192,42 @@ impl CapabilityHost {
             owner,
             receiver,
         });
-        Ok(motion
+        let signed = motion
             .runtime
             .open_motion_envelope(task, action, endpoint, key)
-            .await?)
+            .await?;
+        motion
+            .records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                signed.payload.actuator_id.clone(),
+                MotionRecord {
+                    action: action.clone(),
+                    confirmed_offset: Default::default(),
+                    open: signed.payload.clone(),
+                    stop,
+                },
+            );
+        Ok(signed)
+    }
+
+    pub(crate) fn motion_record(
+        &self,
+        actuator: &str,
+        envelope: &str,
+    ) -> Result<MotionRecord, ReasonCode> {
+        let denied = ReasonCode::AuthorityDenied;
+        self.motion
+            .as_ref()
+            .ok_or(denied)?
+            .records
+            .lock()
+            .map_err(|_| denied)?
+            .get(actuator)
+            .filter(|record| record.open.envelope_id == envelope)
+            .cloned()
+            .ok_or(denied)
     }
     /// Check the live registry on each browser operation.
     pub fn live_gate(&self) -> LivePackGate {
@@ -218,6 +262,7 @@ impl CapabilityHost {
             runtime,
             reader,
             owners: Default::default(),
+            records: Default::default(),
         });
     }
     /// Create a registry with installation trust roots and durable counter storage.
@@ -687,6 +732,8 @@ use task_runtime_core::{
 use task_runtime_runtime::motion::SimReceiver;
 
 struct ApprovedReceiver {
+    start: tokio::time::Instant,
+    stop: Arc<std::sync::OnceLock<(SignedMotionCommandV1, u64)>>,
     // The runtime may retransmit one terminal stop until acknowledgement.
     fault_reported: std::sync::Mutex<bool>,
     pending: Arc<crate::daemon::PendingTaint>,
@@ -722,7 +769,10 @@ impl SimReceiver for ApprovedReceiver {
         self.receiver.open(open).await
     }
     fn stop(&self, c: &SignedEnvelope<SignedMotionCommandV1>) {
+        let elapsed = self.start.elapsed();
         self.receiver.stop(c);
+        self.stop
+            .get_or_init(|| (c.payload.clone(), elapsed.as_millis() as u64));
         self.pending.motion_stop(
             &self.owner,
             &self.task,

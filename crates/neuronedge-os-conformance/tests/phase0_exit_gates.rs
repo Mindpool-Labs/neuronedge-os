@@ -1691,6 +1691,7 @@ async fn gate7_p01_import_requires_online_authority() {
             if request.path().starts_with("/v1/coordination/items?") {
                 let body = json!({"ok":true,"data":{"items":[self.item],"last_seq":1,"poll_after_seconds":5},"meta":{}});
                 return Ok(HttpResponse {
+                    reconnect_sync: false,
                     status: 200,
                     body: serde_json::to_vec(&body).unwrap(),
                 });

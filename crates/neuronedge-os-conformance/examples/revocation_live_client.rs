@@ -75,6 +75,7 @@ impl HttpTransport for LoopbackHttpTransport {
             .ok_or(TransportError::Transport)?;
         let body_bytes = raw[split + 4..].to_vec();
         Ok(HttpResponse {
+            reconnect_sync: false,
             status,
             body: body_bytes,
         })

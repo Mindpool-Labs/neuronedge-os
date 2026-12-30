@@ -646,7 +646,36 @@ pub(super) fn alias_task(s: &SessionId) -> Option<TaskId> {
 }
 
 impl NeuronEdgeOsDaemon {
-    async fn sweep(&self, only: Option<&TenantId>) -> Result<(), RevocationPollError> {
+    /// Drain opted-in directives before the runtime polls and attempts signed
+    /// completion. A missing digest keeps the fence closed until the next poll.
+    pub async fn coordinate_once(
+        &self,
+        principal: &task_runtime_runtime::runtime::Principal,
+    ) -> Duration {
+        let Ok(service) = self.runtime.coordinator() else {
+            return Duration::from_secs(2);
+        };
+        if self.runtime.reconnect_fence_closed() {
+            self.poll_relay(None, 0).await;
+        }
+        // A successful runtime poll also flushes projections.
+        if let Err(error) = service.poll_once(principal).await {
+            tracing::warn!(reason=%error.reason_code, "coordinator poll failed");
+            if let Err(error) = service.flush_projections(principal).await {
+                tracing::warn!(reason=%error.reason_code, "projection flush failed");
+            }
+        }
+        Duration::from_secs(
+            self.reporting
+                .as_ref()
+                .map_or(2, |r| r.client.delay(self.runtime.reconnect_fence_closed())),
+        )
+    }
+
+    async fn poll_revocation_relay(
+        &self,
+        only: Option<&TenantId>,
+    ) -> Result<(), RevocationPollError> {
         let client = self
             .relay
             .client
@@ -709,7 +738,7 @@ impl NeuronEdgeOsDaemon {
         Ok(())
     }
     async fn poll_relay(&self, only: Option<&TenantId>, previous: u64) -> Duration {
-        self.relay_delay(self.sweep(only).await, previous)
+        self.relay_delay(self.poll_revocation_relay(only).await, previous)
     }
     fn relay_delay(&self, result: Result<(), RevocationPollError>, previous: u64) -> Duration {
         let base = self.relay.interval;
@@ -787,6 +816,13 @@ impl NeuronEdgeOsDaemon {
 
 #[cfg(test)]
 impl NeuronEdgeOsDaemon {
+    pub(crate) fn has_tenant_cutoff(&self, tenant: &TenantId, at: u64) -> bool {
+        self.sessions.lock().is_ok_and(|s| {
+            s.tenant_cutoff_epoch_ms
+                .get(tenant)
+                .is_some_and(|v| *v >= at)
+        })
+    }
     #[allow(dead_code)]
     pub(crate) async fn hold_revocation_drain(
         &self,

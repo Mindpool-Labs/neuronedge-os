@@ -17,6 +17,7 @@ use task_runtime_adapters::{
     reference::*,
     traits::*,
 };
+use task_runtime_core::coordinator::{PinnedSyncAttestationKey, ReconnectSyncConfig};
 use task_runtime_core::{profile::InstanceIdentity, reason::ReasonCode, roles::Role};
 use task_runtime_runtime::{runtime::Adapters, EnrolledHardwareKey, HardwareKeyAlgorithm};
 use DaemonError::Denied;
@@ -115,7 +116,123 @@ impl Settings {
         {
             return Err(Denied);
         }
+        if let Some(c) = &self.coordinator {
+            self.sync_config = c
+                .reconnect_sync
+                .as_ref()
+                .map(|sync| self.prepare_sync(sync, &c.key_id, used))
+                .transpose()?;
+        }
         Ok(())
+    }
+
+    fn prepare_sync(
+        &self,
+        sync: &SyncSettings,
+        transport_id: &str,
+        mut used: BTreeSet<[u8; 32]>,
+    ) -> Result<ReconnectSyncConfig, DaemonError> {
+        if self.installation_id.as_deref() != Some(sync.installation_id.as_str())
+            || !self
+                .revocation_opt_in_tenants
+                .iter()
+                .any(|tenant| tenant == &sync.tenant_id)
+            || !identifier(&sync.installation_id, 128)
+            || sync.coordinator_sync_attestation_keys.is_empty()
+            || sync.revoked_sync_attestation_kids.iter().any(|kid| {
+                !identifier(kid, 128)
+                    || !sync
+                        .coordinator_sync_attestation_keys
+                        .iter()
+                        .any(|key| key.kid == *kid)
+            })
+            || sync.revoked_sync_attestation_kids.len()
+                == sync.coordinator_sync_attestation_keys.len()
+        {
+            return Err(Denied);
+        }
+        let roots = self
+            .pack_roots
+            .iter()
+            .chain(self.wasm_lane.iter().flat_map(|w| &w.compiler_roots));
+        let mut ids = BTreeSet::from([
+            transport_id,
+            self.writer_key_id.as_str(),
+            self.checkpoint_key_id.as_str(),
+        ]);
+        ids.extend(self.hardware_keys.iter().map(|k| k.credential_id.as_str()));
+        ids.extend(self.pinned_sim_actuators.keys().map(String::as_str));
+        ids.extend(self.pins.keys().map(|(_, kid)| kid.as_str()));
+        used.extend(self.pins.values().copied());
+        used.extend(
+            self.pinned_sim_actuators
+                .values()
+                .map(|a| a.receiver_pubkey_ed25519),
+        );
+        let mut other_role_keys = Vec::new();
+        for (kid, value) in roots {
+            ids.insert(kid);
+            let mut public_key = [0; 32];
+            hex::decode_to_slice(value, &mut public_key).map_err(|_| Denied)?;
+            other_role_keys.push(PinnedSyncAttestationKey {
+                kid: kid.clone(),
+                public_key,
+            });
+        }
+        let mut keys = Vec::new();
+        for pin in &sync.coordinator_sync_attestation_keys {
+            let mut public_key = [0; 32];
+            hex::decode_to_slice(&pin.pubkey_hex, &mut public_key).map_err(|_| Denied)?;
+            neuronedge_os_crypto_fips::primitives::validate_ed25519_public_key(&public_key)
+                .map_err(|_| Denied)?;
+            if !identifier(&pin.kid, 128)
+                || hex::encode(public_key) != pin.pubkey_hex
+                || !ids.insert(&pin.kid)
+                || !used.insert(public_key)
+            {
+                return Err(Denied);
+            }
+            keys.push(PinnedSyncAttestationKey {
+                kid: pin.kid.clone(),
+                public_key,
+            });
+        }
+        // Runtime checks live transport, receipt, hardware and receiver keys at attachment.
+        Ok(ReconnectSyncConfig {
+            tenant_id: sync.tenant_id.as_str().to_owned(),
+            installation_id: sync.installation_id.clone(),
+            coordinator_sync_attestation_keys: keys,
+            revoked_sync_attestation_kids: sync.revoked_sync_attestation_kids.clone(),
+            revocation_keys: Vec::new(),
+            other_role_keys,
+        })
+    }
+
+    // Read the final host pins before startup. A different tenant's key must
+    // never authorize a directive for this installation.
+    pub(crate) fn take_sync_config(&mut self) -> Result<Option<ReconnectSyncConfig>, DaemonError> {
+        let Some(mut sync) = self.sync_config.take() else {
+            return Ok(None);
+        };
+        for ((tenant, kid), key) in &self.pins {
+            if sync
+                .coordinator_sync_attestation_keys
+                .iter()
+                .any(|pin| pin.kid == *kid || pin.public_key == *key)
+            {
+                return Err(Denied);
+            }
+            let pins = if tenant.as_str() == sync.tenant_id {
+                &mut sync.revocation_keys
+            } else {
+                &mut sync.other_role_keys
+            };
+            pins.push(PinnedSyncAttestationKey {
+                kid: kid.clone(),
+                public_key: *key,
+            });
+        }
+        Ok(Some(sync))
     }
 }
 
@@ -264,6 +381,8 @@ pub(crate) struct Settings {
     pub revocation_authority_keys: Vec<RevocationAuthorityKeyConfig>,
     #[serde(skip)]
     pub pins: Pins,
+    #[serde(skip)]
+    sync_config: Option<ReconnectSyncConfig>,
     #[serde(default)]
     pub advisory_summarizer: AdvisorySettings,
     #[serde(default)]
@@ -376,11 +495,29 @@ pub(crate) struct Scope {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Coordinator {
+    #[serde(default)]
+    pub allow_legacy_unsigned_reconnect: bool,
+    pub reconnect_sync: Option<SyncSettings>,
     pub coordinator_id: String,
     pub origin: String,
     pub key_id: String,
     pub seed: PathBuf,
     pub timeout_ms: u64,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SyncSettings {
+    tenant_id: TenantId,
+    installation_id: String,
+    coordinator_sync_attestation_keys: Vec<SyncKey>,
+    #[serde(default)]
+    revoked_sync_attestation_kids: BTreeSet<String>,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SyncKey {
+    kid: String,
+    pubkey_hex: String,
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -496,6 +633,8 @@ impl NeuronEdgeOsDaemonConfig {
             bindings: Vec::new(),
             #[cfg(test)]
             test_transport: None,
+            #[cfg(test)]
+            coordinator_transport: None,
             inference_router: None,
             edge_workspace: None,
             workflows: Default::default(),
@@ -597,7 +736,54 @@ impl PolicySource for LocalPolicy {
         self.0.current(org).await
     }
 }
-struct LocalProfiles(profile_source::FileProfileSource);
+pub(crate) fn bind_host_keys(
+    sync: &mut ReconnectSyncConfig,
+    sources: &Path,
+    lane: Option<&neuronedge_os_lane_wasm::WasmLaneSupervisor>,
+) -> Result<(), DaemonError> {
+    // Only the daemon can complete revocation containment.
+    sync.other_role_keys.append(&mut sync.revocation_keys);
+    if let Some(lane) = lane {
+        for (kid, public_key) in lane.compiler_roots() {
+            let pin = PinnedSyncAttestationKey {
+                kid: kid.clone(),
+                public_key: *public_key,
+            };
+            if !sync.other_role_keys.contains(&pin) {
+                sync.other_role_keys.push(pin);
+            }
+        }
+    }
+    let path = sources.join("trust.json");
+    if path.symlink_metadata().is_ok() || path.try_exists()? {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        trusted_file(&path)?.read_to_end(&mut bytes)?;
+        let trust = task_runtime_core::profile::load_trust_source(&bytes).map_err(|_| Denied)?;
+        check_publishers(&trust, &sync.coordinator_sync_attestation_keys).map_err(|_| Denied)?;
+    }
+    Ok(())
+}
+
+fn check_publishers(
+    trust: &task_runtime_core::profile::TrustSource,
+    keys: &[PinnedSyncAttestationKey],
+) -> Result<(), ReasonCode> {
+    if trust.publishers.iter().any(|publisher| {
+        keys.iter().any(|key| {
+            publisher.publisher == key.kid
+                || publisher.ed25519_public_key_hex == hex::encode(key.public_key)
+        })
+    }) {
+        return Err(ReasonCode::AuthorityDenied);
+    }
+    Ok(())
+}
+
+struct LocalProfiles(
+    profile_source::FileProfileSource,
+    Vec<PinnedSyncAttestationKey>,
+);
 #[async_trait::async_trait]
 impl ExecutionProfileSource for LocalProfiles {
     fn capabilities(&self) -> Capabilities {
@@ -623,7 +809,9 @@ impl ExecutionProfileSource for LocalProfiles {
     }
     async fn trust_source(&self) -> Result<task_runtime_core::profile::TrustSource, ReasonCode> {
         check_source(&self.0.trust_path)?;
-        self.0.trust_source().await
+        let trust = self.0.trust_source().await?;
+        check_publishers(&trust, &self.1)?;
+        Ok(trust)
     }
 }
 struct LocalRevocations(revocation::FileRevocationSource);
@@ -720,7 +908,11 @@ impl IdentitySource for LocalRoles {
         Ok(map)
     }
 }
-pub(crate) fn adapters(dir: &Path, identity: Arc<LocalRoles>) -> Result<Adapters, DaemonError> {
+pub(crate) fn adapters(
+    dir: &Path,
+    identity: Arc<LocalRoles>,
+    sync: Option<&ReconnectSyncConfig>,
+) -> Result<Adapters, DaemonError> {
     Ok(Adapters {
         identity,
         policy: Arc::new(LocalPolicy(policy::FilePolicySource {
@@ -730,10 +922,14 @@ pub(crate) fn adapters(dir: &Path, identity: Arc<LocalRoles>) -> Result<Adapters
             path: dir.join("revocation.json"),
         })),
         secrets: Arc::new(Disabled),
-        profile_source: Arc::new(LocalProfiles(profile_source::FileProfileSource {
-            profiles_dir: dir.join("profiles"),
-            trust_path: dir.join("trust.json"),
-        })),
+        profile_source: Arc::new(LocalProfiles(
+            profile_source::FileProfileSource {
+                profiles_dir: dir.join("profiles"),
+                trust_path: dir.join("trust.json"),
+            },
+            sync.map(|s| s.coordinator_sync_attestation_keys.clone())
+                .unwrap_or_default(),
+        )),
         lifecycle: Arc::new(LocalLifecycle(lifecycle::FileLifecycleStatus {
             path: dir.join("lifecycle.json"),
         })),

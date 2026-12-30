@@ -286,6 +286,7 @@ impl HttpTransport for Coordinator {
             json!({"decision":"allow","retryable":false,"reason_code":"decision","valid_until":null})
         };
         Ok(HttpResponse {
+            reconnect_sync: false,
             status: 200,
             body: serde_json::to_vec(&json!({"ok":true,"data":data,"meta":{}})).unwrap(),
         })

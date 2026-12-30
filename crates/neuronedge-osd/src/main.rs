@@ -72,7 +72,7 @@ fn main() -> Result<(), DaemonError> {
             let mut quit = signal(SignalKind::quit())?;
             let server = DualSocketServer::bind(&args.operator_socket, &args.agent_socket)?;
             let ticker = tokio::spawn(tick(daemon.runtime().clone()));
-            let coordinator = tokio::spawn(coordinate(daemon.runtime().clone()));
+            let coordinator = tokio::spawn(coordinate(daemon.clone()));
             server
                 .serve(daemon.clone(), async move {
                     tokio::select! {
@@ -108,20 +108,14 @@ async fn tick(runtime: task_runtime_runtime::runtime::Runtime) {
 }
 
 // Remote timeouts must never delay local lease expiry.
-async fn coordinate(runtime: task_runtime_runtime::runtime::Runtime) {
-    let Ok(service) = runtime.coordinator() else {
+async fn coordinate(daemon: Arc<NeuronEdgeOsDaemon>) {
+    if daemon.runtime().coordinator().is_err() {
         return;
-    };
+    }
     let p = task_runtime_runtime::runtime::Principal {
         uid: rustix::process::geteuid().as_raw(),
     };
     loop {
-        if let Err(e) = service.poll_once(&p).await {
-            tracing::warn!(reason=%e.reason_code,"coordinator poll failed");
-        }
-        if let Err(e) = service.flush_projections(&p).await {
-            tracing::warn!(reason=%e.reason_code,"projection flush failed");
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        tokio::time::sleep(daemon.coordinate_once(&p).await).await;
     }
 }

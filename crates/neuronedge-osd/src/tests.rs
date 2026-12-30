@@ -618,6 +618,7 @@ pub(super) async fn exercise_with_lane(
         transport::{HttpResponse, Origin},
     };
     let allowed = HttpResponse {
+        reconnect_sync: false,
         status: 200,
         body: br#"{"ok":true,"data":{"decision":"allow","reason_code":"ok","retryable":false}}"#
             .to_vec(),
@@ -1241,7 +1242,7 @@ async fn local_sources_recheck_permissions_on_every_read() {
     use task_runtime_core::reason::ReasonCode::AuthorityDenied;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let a = config::adapters(root, config(root).settings.roles().unwrap()).unwrap();
+    let a = config::adapters(root, config(root).settings.roles().unwrap(), None).unwrap();
     fs::create_dir_all(root.join("profiles").join(PROFILE_ID)).unwrap();
     fs::create_dir(root.join("policies")).unwrap();
     for path in [
@@ -2632,6 +2633,8 @@ mod anchor_tests {
         let seed = root.join("coordinator-key");
         private(&seed, &[41; 32]);
         cfg.settings.coordinator = Some(config::Coordinator {
+            allow_legacy_unsigned_reconnect: false,
+            reconnect_sync: None,
             coordinator_id: "coord".into(),
             origin: "https://coord.example.com".into(),
             key_id: "test".into(),
@@ -2718,5 +2721,860 @@ mod anchor_tests {
             .await
             .unwrap_err();
         assert_eq!(err.reason_code, ReasonCode::DependencyUnavailable);
+    }
+}
+
+mod reconnect {
+    use super::*;
+    use task_runtime_adapters::{
+        fakes::coordinator::success,
+        transport::{HttpRequest, HttpResponse, HttpTransport, TransportError},
+    };
+    use task_runtime_core::coordinator::{
+        ReconnectSyncReply, ReconnectSyncRequest, SyncAttestation,
+    };
+
+    fn settings(root: &Path) -> Value {
+        config(root);
+        let mut v: Value = serde_json::from_slice(&fs::read(root.join("config")).unwrap()).unwrap();
+        private(&root.join("transport"), &[41; 32]);
+        v["installation_id"] = json!("node");
+        v["revocation_authority_keys"] =
+            json!([{"tenant_id":ORG,"key_id":"relay","public_key_hex":public(46)}]);
+        v["revocation_opt_in_tenants"] = json!([ORG]);
+        v["coordinator"] = json!({
+            "coordinator_id":"coord", "origin":"https://coord.example.com",
+            "key_id":"transport", "seed":root.join("transport"), "timeout_ms":1000,
+            "reconnect_sync":{
+                "tenant_id":ORG, "installation_id":"node",
+                "coordinator_sync_attestation_keys":[{"kid":"sync","pubkey_hex":public(42)}]
+            }
+        });
+        v
+    }
+    fn parse(v: &Value) -> Result<NeuronEdgeOsDaemonConfig, DaemonError> {
+        NeuronEdgeOsDaemonConfig::from_json(&serde_json::to_vec(v).unwrap())
+    }
+    #[test]
+    fn reconnect_sync_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = settings(dir.path());
+        assert!(parse(&v).is_ok());
+        v["revocation_authority_keys"] =
+            json!([{"tenant_id":ORG,"key_id":"relay","public_key_hex":public(43)}]);
+        assert!(parse(&v).is_ok());
+        for bad in [
+            format!("02{}", "00".repeat(31)),
+            format!("{}7f", "ff".repeat(31)),
+            "00".repeat(32),
+            format!("01{}", "00".repeat(31)),
+            public(43),
+            public(7),
+            public(8),
+        ] {
+            let mut bad_config = v.clone();
+            bad_config["coordinator"]["reconnect_sync"]["coordinator_sync_attestation_keys"][0]
+                ["pubkey_hex"] = json!(bad);
+            assert!(parse(&bad_config).is_err());
+        }
+        for (kid, n) in [
+            ("sync", 44),
+            ("different", 42),
+            ("transport", 45),
+            ("relay", 46),
+            ("writer", 47),
+            ("customer", 48),
+        ] {
+            let mut bad = v.clone();
+            bad["coordinator"]["reconnect_sync"]["coordinator_sync_attestation_keys"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"kid":kid,"pubkey_hex":public(n)}));
+            assert!(parse(&bad).is_err());
+        }
+        v["installation_id"] = json!("another");
+        assert!(parse(&v).is_err());
+    }
+
+    #[test]
+    fn reconnect_sync_checks_all_pins_but_trusts_only_local_authorities() {
+        let dir = tempfile::tempdir().unwrap();
+        let v = settings(dir.path());
+        let other = TenantId::parse("org_00000000000000000000000000000002").unwrap();
+        for (kid, n, allowed) in [
+            ("foreign", 42, false),
+            ("sync", 44, false),
+            ("foreign", 44, true),
+        ] {
+            let mut cfg = parse(&v).unwrap();
+            let pin = |n| SigningKey::from_bytes(&[n; 32]).verifying_key().to_bytes();
+            cfg.settings
+                .pins
+                .insert((other.clone(), kid.into()), pin(n));
+            cfg.settings
+                .pins
+                .insert((TenantId::parse(ORG).unwrap(), "local".into()), pin(45));
+            let result = cfg.settings.take_sync_config();
+            assert_eq!(result.is_ok(), allowed);
+            if allowed {
+                let mut sync = result.unwrap().unwrap();
+                let keys = &sync.revocation_keys;
+                assert_eq!(keys.len(), 2);
+                assert!(keys
+                    .iter()
+                    .any(|k| k.kid == "local" && k.public_key == pin(45)));
+                assert!(keys
+                    .iter()
+                    .any(|k| k.kid == "relay" && k.public_key == pin(46)));
+                config::bind_host_keys(&mut sync, dir.path(), None).unwrap();
+                assert!(sync.revocation_keys.is_empty());
+                for ((_, kid), key) in &cfg.settings.pins {
+                    assert!(sync
+                        .other_role_keys
+                        .iter()
+                        .any(|p| p.kid == *kid && p.public_key == *key));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reject_invalid_revoked_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = settings(dir.path());
+        for kid in ["typo", "sync"] {
+            v["coordinator"]["reconnect_sync"]["revoked_sync_attestation_kids"] = json!([kid]);
+            assert!(parse(&v).is_err(), "{kid}");
+        }
+    }
+
+    #[test]
+    fn reject_publisher_overlap() {
+        for n in [42, 43] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = parse(&settings(dir.path())).unwrap();
+            cfg.confinement_policy.allowed_fds = (0..256).collect();
+            private(&dir.path().join("trust.json"), &serde_json::to_vec(&json!({
+                "id":"trust","version":1,"publishers":[{"publisher":"publisher","ed25519_public_key_hex":public(n)}]
+            })).unwrap());
+            assert_eq!(
+                NeuronEdgeOsDaemon::build(cfg, |_, _, _| {}).is_ok(),
+                n != 42
+            );
+        }
+    }
+
+    #[test]
+    fn reject_public_lane_overlap() {
+        use neuronedge_os_lane_wasm::*;
+        for n in [42, 43] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = parse(&settings(dir.path())).unwrap();
+            cfg.confinement_policy.allowed_fds = (0..256).collect();
+            cfg.lane_a = Some(Arc::new(
+                WasmLaneSupervisor::new(
+                    std::env::current_exe().unwrap(),
+                    [(
+                        "compiler".into(),
+                        SigningKey::from_bytes(&[n; 32]).verifying_key().to_bytes(),
+                    )]
+                    .into(),
+                    WasmLanePolicy {
+                        max_concurrent_executions: 1,
+                        max_concurrent_per_tenant: 1,
+                        max_revoked_sessions_per_tenant: 1,
+                        wasm_module_root: Some(dir.path().into()),
+                        allowed_modules_by_tenant: Default::default(),
+                        limits: ExecutionLimits {
+                            fuel: 1,
+                            memory_bytes: 65536,
+                            output_bytes: 1,
+                            wall_ms: 1,
+                        },
+                        max_host_calls: 1,
+                        max_host_call_bytes: 1,
+                    },
+                )
+                .unwrap(),
+            ));
+            assert_eq!(
+                NeuronEdgeOsDaemon::build(cfg, |_, _, _| {}).is_ok(),
+                n != 42
+            );
+        }
+    }
+
+    mod reporting {
+        use super::*;
+        use task_runtime_core::{
+            coordinator::{EventPhase, HaltReason, MotionEnvelopeEvent, SensorOutcome, StoreScope},
+            reason::ReasonCode,
+        };
+        use task_runtime_core::{
+            ed25519::SigningKey,
+            motion::*,
+            records::grant::{BudgetValue, BudgetValues},
+        };
+        use task_runtime_runtime::grant_hardware_challenge;
+        fn key(n: u8) -> SigningKey {
+            SigningKey::from_bytes(&[n; 32])
+        }
+        fn pins() -> PinnedSimActuatorConfig {
+            PinnedSimActuatorConfig {
+                robot_id: "bot".into(),
+                isolated_sim_domain_id: "sim://private".into(),
+                direct_control_socket: "control.sock".into(),
+                receiver_pubkey_ed25519: key(2).verifying_key().to_bytes(),
+                authorized_publisher_id: "bridge".into(),
+                coordinate_frame_id: "map".into(),
+                sim_hard_linear_mm_s: 600,
+                sim_hard_angular_mrad_s: 500,
+                sim_t_stop_max_ms: 100,
+                sim_footprint_radius_mm: 10,
+                sim_min_pose_uncertainty_mm: 5,
+                link_margin_ms: 50,
+            }
+        }
+        pub fn action() -> Value {
+            json!({"robot_id":"bot","operation":"patrol_velocity_envelope","max_linear_mm_s":500,"max_angular_mrad_s":500,"geofence_mm":{"min_x_mm":-5000,"max_x_mm":5000,"min_y_mm":-5000,"max_y_mm":5000},"t_stop_max_ms":100,"max_hold_ms":500,"envelope_ttl_ms":60000,"max_setpoints":32})
+        }
+        fn input() -> Value {
+            let mut v = action();
+            for k in ["operation", "max_setpoints", "envelope_ttl_ms"] {
+                v.as_object_mut().unwrap().remove(k);
+            }
+            v["schema_version"] = json!("1.0");
+            v["pose_uncertainty_mm"] = json!(5);
+            v["pose_max_age_ms"] = json!(100);
+            v["max_envelope_ttl_ms"] = json!(60000);
+            v
+        }
+
+        struct Receiver;
+        #[async_trait::async_trait]
+        impl task_runtime_runtime::motion::SimReceiver for Receiver {
+            fn isolated_sim_domain_id(&self) -> &str {
+                "sim://private"
+            }
+            fn direct_control_socket(&self) -> &str {
+                "control.sock"
+            }
+            async fn challenge(
+                &self,
+                nonce: &str,
+            ) -> Result<SignedEnvelope<ReceiverChallengeV1>, ReasonCode> {
+                SignedEnvelope::sign(
+                    ReceiverChallengeV1 {
+                        host_request_nonce_hex: nonce.into(),
+                        receiver_session_id: "receiver".into(),
+                        receiver_nonce_hex: "01".repeat(32),
+                        actuator_id: pins().actuator_id(),
+                        boot_generation: "1".into(),
+                        challenge_ttl_ms: 1000,
+                    },
+                    &key(2),
+                )
+            }
+            async fn open(
+                &self,
+                o: SignedEnvelope<EnvelopeOpenV1>,
+            ) -> Result<SignedEnvelope<EnvelopeOpenAckV1>, ReasonCode> {
+                let o = o.payload;
+                SignedEnvelope::sign(
+                    EnvelopeOpenAckV1 {
+                        receiver_session_id: o.receiver_session_id,
+                        receiver_nonce_hex: o.receiver_nonce_hex,
+                        envelope_id: o.envelope_id,
+                        attempt_id: o.attempt_id,
+                        actuator_id: o.actuator_id,
+                        accepted: true,
+                        opened_offset_ms: 0,
+                    },
+                    &key(2),
+                )
+            }
+
+            fn stop(&self, _: &SignedEnvelope<SignedMotionCommandV1>) {}
+        }
+
+        struct Reports;
+        #[async_trait::async_trait]
+        impl HttpTransport for Reports {
+            async fn send(&self, r: HttpRequest) -> Result<HttpResponse, TransportError> {
+                let body: Value = serde_json::from_slice(r.body().unwrap()).unwrap();
+                if r.path() == "/v1/coordination/safe-state-acks" {
+                    let ack = &body["acks"][0];
+                    assert_eq!(ack["grant_accepted"], true);
+                    assert_eq!(ack["recorded_at_ms"], at(NOW).unix_ms());
+                    assert_eq!(ack["observed_stationary"], true);
+                    return success(json!({}));
+                }
+                assert_eq!(r.path(), "/v1/coordination/projections");
+                let event = &body["events"][0];
+                match event["kind"].as_str().unwrap() {
+                    "edge_motion_envelope_event" => assert_eq!(
+                        event["payload"]["event_phase"],
+                        if event["event_id"] == format!("evt_{:032x}", 1) {
+                            "envelope_opened"
+                        } else {
+                            "envelope_closed"
+                        }
+                    ),
+                    "edge_sensor_ingest_event" => assert_eq!(event["payload"]["frame_seq"], 1),
+                    "edge_audit_storage_halt_event" => {
+                        assert_eq!(event["payload"]["available_bytes_bucket"], "lt_1m")
+                    }
+                    kind => unreachable!("unexpected event {kind}"),
+                }
+                success(json!({"results":[]}))
+            }
+        }
+
+        #[tokio::test]
+        async fn daemon_reports_settled_motion_and_edge_events() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut cfg = parse(&settings(root)).unwrap();
+            cfg.confinement_policy.allowed_fds = (0..256).collect();
+            cfg.coordinator_transport = Some(|| Arc::new(Reports));
+            cfg.pinned_sim_actuators.insert("bot".into(), pins());
+            let method = "motion_envelope.patrol_velocity_envelope";
+            let target = "motion://bot/robots/bot/cmd_vel";
+            let d = NeuronEdgeOsDaemon::build(cfg, |store, adapters, c| {
+                configure_workflow(root, store, adapters, c, Script::Accept);
+                let profile = "prof_00000000000000000000000000000004";
+                accept_profile(
+                    root,
+                    store,
+                    profile,
+                    "profiles/linux-aarch64-edge-motion-1.json",
+                    2,
+                );
+                c.workflow_profiles
+                    .insert(EDGE_MOTION_WORKFLOW.into(), (id(profile), "1.0.0".into()));
+                c.workflows.push(
+                    serde_json::from_slice(
+                        &fs::read(fixture(&format!("workflows/{EDGE_MOTION_WORKFLOW}-1.json")))
+                            .unwrap(),
+                    )
+                    .unwrap(),
+                );
+                let path = root.join("policies").join(format!("{ORG}.json"));
+                let mut policy: task_runtime_core::records::policy::PolicyRecord =
+                    serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                let rule = json!({
+                    "rule_id":"motion","adapter_id":EDGE_MOTION_ADAPTER,
+                    "methods":[method],"targets":[target],"approval":"not_required",
+                    "budget_mode":"hard_cap","retry_reuses_approval":false
+                });
+                policy.rules.push(serde_json::from_value(rule).unwrap());
+                policy.policy_digest = policy.digest().unwrap();
+                private(&path, &serde_json::to_vec(&policy).unwrap());
+            })
+            .unwrap();
+            let pack = "cap-actuation-ros";
+            let host = d.capability_host();
+            host.register(
+                named_manifest(pack, 1, false),
+                b"artifact",
+                true,
+                true,
+                true,
+            )
+            .unwrap();
+            host.enable(
+                pack,
+                Some(&proof(9, "approve", host.challenge(pack).unwrap().0, 1)),
+            )
+            .unwrap();
+            let mut create = create_request(1);
+            create.workflow_id = EDGE_MOTION_WORKFLOW.into();
+            create.input = serde_json::to_vec(&input()).unwrap();
+            let rt = d.runtime();
+            let issuer = Principal { uid: 90001 };
+            rt.create_task(&issuer, create).await.unwrap();
+            let mut g = grant_request(1, 1);
+            g.audience = EDGE_MOTION_ADAPTER.into();
+            g.actions = vec![method.into()];
+            g.targets = vec![target.into()];
+            g.required_approval_class = "none".into();
+            g.budget_limits = BudgetValues::new(
+                ["operations", "motion_setpoints"]
+                    .map(|u| BudgetValue {
+                        unit: u.into(),
+                        amount: 50,
+                    })
+                    .to_vec(),
+            )
+            .unwrap();
+            let policy = FilePolicySource {
+                dir: root.join("policies"),
+            }
+            .current(&g.org_id)
+            .await
+            .unwrap();
+            let (l, e) = rt.hardware_identity().unwrap();
+            let ch = grant_hardware_challenge(&g, &policy.policy_digest, &l, &e, "motion").unwrap();
+            rt.issue_grant_with_hardware_key(
+                &Principal { uid: 90002 },
+                g,
+                "motion",
+                &proof(8, "issue", ch, 1),
+            )
+            .await
+            .unwrap();
+            let started = rt.start_task(&issuer, &task_id(1)).await.unwrap();
+            started.run.abort();
+            let _ = started.run.await;
+            let a = rt
+                .propose_action(&task_id(1), 1, action(), EDGE_MOTION_ADAPTER, "motion")
+                .await
+                .unwrap();
+
+            let open = host
+                .open_motion_envelope(&a.task_id, &a.action_id, Arc::new(Receiver), key(1))
+                .await
+                .unwrap()
+                .payload;
+            let mut event = MotionEnvelopeEvent {
+                event_phase: EventPhase::EnvelopeOpened,
+                envelope_id: open.envelope_id.clone(),
+                actuator_id: open.actuator_id.clone(),
+                stop_reason: None,
+                observed_stationary: None,
+                setpoint_count: 0,
+                observed_offset_ms: None,
+            };
+            let time = at(NOW).unix_ms();
+            let stop = rt
+                .request_stop_envelope(&a.task_id, StopReason::Cancelled)
+                .unwrap()
+                .payload;
+            let mut ack = SafeStopAckV1 {
+                receiver_session_id: open.receiver_session_id,
+                receiver_nonce_hex: open.receiver_nonce_hex,
+                envelope_id: open.envelope_id,
+                attempt_id: open.attempt_id,
+                task_id: open.task_id,
+                run_epoch: open.run_epoch,
+                actuator_id: open.actuator_id,
+                stop_seq: stop.seq,
+                stop_reason: StopReason::Cancelled,
+                stop_accepted: true,
+                observed_stationary: true,
+                observed_linear_mm_s: 0,
+                observed_angular_mrad_s: 0,
+                observed_offset_ms: 1,
+            };
+            let signed = SignedEnvelope::sign(ack.clone(), &key(2)).unwrap();
+            let outcome = SensorOutcome::ConfirmedStationary;
+            assert_eq!(
+                d.report_safe_stop(&stop, &signed, true, outcome, time)
+                    .await,
+                Err(ReasonCode::AuthorityDenied)
+            );
+            let receipt = rt
+                .settle_motion_envelope(&a.task_id, Some(&signed))
+                .await
+                .unwrap();
+            assert_eq!(receipt.observed_at.unix_ms(), time);
+            for (grant, at) in [(false, time), (true, time + 1)] {
+                assert_eq!(
+                    d.report_safe_stop(&stop, &signed, grant, outcome, at).await,
+                    Err(ReasonCode::AuthorityDenied)
+                );
+            }
+            for offset in [2, open.envelope_deadline_offset_ms + 1] {
+                ack.observed_offset_ms = offset;
+                let other = SignedEnvelope::sign(ack.clone(), &key(2)).unwrap();
+                assert_eq!(
+                    d.report_safe_stop(&stop, &other, true, outcome, time).await,
+                    Err(ReasonCode::AuthorityDenied)
+                );
+            }
+            d.report_safe_stop(&stop, &signed, true, outcome, time)
+                .await
+                .unwrap();
+            d.report_motion(1, time, event.clone()).await.unwrap();
+            event.event_phase = EventPhase::EnvelopeClosed;
+            event.stop_reason = stop.stop_reason;
+            event.observed_stationary = Some(true);
+            event.observed_offset_ms = Some(1);
+            d.report_motion(2, time, event).await.unwrap();
+            let observation=serde_json::from_value(json!({"schema_version":1,"frame_seq":1,"recorded_at_ms":time,"modality":"vision_frame","zone_id":4,"alert_class":"zone_intrusion","severity":"warning","confidence_bps":7500})).unwrap();
+            d.report_sensor(3, &observation).await.unwrap();
+            d.report_audit_storage(
+                4,
+                time,
+                HaltReason::AuditStorageExhausted,
+                StoreScope::ExternalCheckpoint,
+                10,
+                1,
+            )
+            .await
+            .unwrap();
+        }
+    }
+    struct Complete(Option<RevocationDirectiveV1>);
+    #[async_trait::async_trait]
+    impl HttpTransport for Complete {
+        async fn send(&self, r: HttpRequest) -> Result<HttpResponse, TransportError> {
+            if r.path().starts_with("/v1/coordination/items") {
+                let mut response = success(
+                    json!({"items":[],"last_seq":0,"poll_after_seconds":if self.0.is_some(){7}else{1}}),
+                )?;
+                response.reconnect_sync = true;
+                return Ok(response);
+            }
+            if r.path()
+                .starts_with("/v1/coordination/revocation-directives")
+            {
+                return success(
+                    json!({"schema_version":1,"directives":[self.0.as_ref().unwrap()],"has_more":false,"poll_after_seconds":30}),
+                );
+            }
+            assert_eq!(r.path(), "/v1/coordination/reconnect-sync");
+            let request: ReconnectSyncRequest = serde_json::from_slice(r.body().unwrap()).unwrap();
+            let attestation = SyncAttestation {
+                alg: "ed25519".into(),
+                kid: "sync".into(),
+                tenant_id: ORG.into(),
+                installation_id: request.installation_id,
+                reconnect_nonce: request.reconnect_nonce,
+                feed_cursor: request.last_feed_cursor,
+                feed_head_digest: request.last_feed_head_digest,
+                active_directive_digests: self
+                    .0
+                    .iter()
+                    .map(directive_digest)
+                    .map(|d| d.to_oags_string())
+                    .collect(),
+                completed_at_ms: 100,
+                valid_until_ms: 60100,
+            };
+            let sig = SigningKey::from_bytes(&[42; 32]).sign(&attestation.signing_bytes().unwrap());
+            success(json!(ReconnectSyncReply::Completed {
+                schema_version: 1,
+                attestation,
+                sig_b64url: url_encode(&sig.to_bytes())
+            }))
+        }
+    }
+
+    struct WaitForFeed;
+    #[async_trait::async_trait]
+    impl HttpTransport for WaitForFeed {
+        async fn send(&self, r: HttpRequest) -> Result<HttpResponse, TransportError> {
+            if r.path()
+                .starts_with("/v1/coordination/revocation-directives")
+            {
+                return success(json!({
+                    "directives": [],
+                    "next_after_epoch": 0,
+                    "poll_after_seconds": 30
+                }));
+            }
+            if r.path().starts_with("/v1/coordination/items") {
+                return Complete(None).send(r).await;
+            }
+            assert_eq!(r.path(), "/v1/coordination/reconnect-sync");
+            let request: ReconnectSyncRequest = serde_json::from_slice(r.body().unwrap()).unwrap();
+            success(json!(ReconnectSyncReply::SyncRequired {
+                schema_version: 1,
+                installation_id: request.installation_id,
+                reconnect_nonce: request.reconnect_nonce,
+                poll_after_seconds: 13,
+                required_feed_cursor: request.last_feed_cursor,
+                required_feed_head_digest: request.last_feed_head_digest,
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_required_honors_longer_delay() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut cfg = parse(&settings(root)).unwrap();
+        cfg.confinement_policy.allowed_fds = (0..256).collect();
+        cfg.coordinator_transport = Some(|| Arc::new(WaitForFeed));
+        let d = session_daemon(cfg, root, &[], &[]);
+        private(
+            &root.join("role-map.toml"),
+            format!(
+                "[[entries]]\nuid=90006\nroles=[\"coordinator_adapter\"]\norg_ids=[\"{ORG}\"]\n"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(
+            d.coordinate_once(&Principal { uid: 90006 }).await.as_secs(),
+            13
+        );
+        assert!(d.runtime().reconnect_fence_closed());
+        // Open-fence steady-state polling caps at 2s (half of 4s motion health limit).
+        let reporting = d.reporting.as_ref().unwrap();
+        assert_eq!(reporting.client.delay(false), 2);
+        // Huge SyncRequired poll_after_seconds clamps to 60s.
+        reporting
+            .client
+            .poll_delay
+            .store(u64::MAX, std::sync::atomic::Ordering::Release);
+        assert_eq!(reporting.client.delay(true), 60);
+        assert_eq!(reporting.client.delay(false), 2);
+        // Startup rejects reconnect_sync when top-level installation_id or revocation opt-in is missing.
+        let mut missing_inst = settings(root);
+        missing_inst
+            .as_object_mut()
+            .unwrap()
+            .remove("installation_id");
+        assert!(parse(&missing_inst).is_err());
+        let mut missing_opt_in = settings(root);
+        missing_opt_in["revocation_opt_in_tenants"] = json!([]);
+        assert!(parse(&missing_opt_in).is_err());
+    }
+
+    fn directive_digest(d: &RevocationDirectiveV1) -> Sha256Digest {
+        Sha256Digest::from_bytes(FipsHasher.sha256(&d.signing_payload().unwrap()))
+    }
+
+    #[tokio::test]
+    async fn advertising_coordinator_requires_explicit_legacy_mode() {
+        use task_runtime_adapters::traits::CoordinatorClient;
+        for legacy in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut v = settings(dir.path());
+            v["coordinator"]
+                .as_object_mut()
+                .unwrap()
+                .remove("reconnect_sync");
+            if legacy {
+                v["coordinator"]["allow_legacy_unsigned_reconnect"] = json!(true);
+            }
+            let cfg = parse(&v).unwrap();
+            let client = coordinator::Client::new(
+                cfg.settings.coordinator.as_ref().unwrap(),
+                &cfg.settings.pins,
+                Some(Arc::new(Complete(None))),
+            )
+            .unwrap();
+            let page = client.poll(0, 20).await;
+            assert!(client.supports_reconnect_sync());
+            if legacy {
+                assert!(page.is_ok());
+            } else {
+                assert_eq!(
+                    page.unwrap_err(),
+                    task_runtime_core::reason::ReasonCode::CoordinatorRefused
+                );
+            }
+            assert_eq!(client.delay(false), if legacy { 1 } else { 2 });
+            assert_eq!(client.delay(true), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn reconnect_waits_for_daemon_containment() {
+        use neuronedge_os_egress::{CredentialSlot, SecretBindingMeta};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut v = settings(root);
+        v["installation_id"] = json!("node");
+        v["revocation_authority_keys"] =
+            json!([{"tenant_id":ORG,"key_id":"site","public_key_hex":public(43)}]);
+        v["revocation_opt_in_tenants"] = json!([ORG]);
+        let mut cfg = parse(&v).unwrap();
+        cfg.confinement_policy.allowed_fds = (0..256).collect();
+        let tenant = TenantId::parse(ORG).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let mut directive = RevocationDirectiveV1 {
+            schema_version: 1,
+            directive_id: format!("rdir_{:032x}", 1),
+            tenant_id: tenant.clone(),
+            revocation_epoch: 1,
+            scope: RevocationScopeV1::TenantAllActiveSessions {},
+            target_installation_id: None,
+            issued_at_ms: now,
+            expires_at_ms: now + 3600000,
+            reason_code: RevocationReasonCode::IncidentContainment,
+            authority_key_id: "site".into(),
+            signature_hex: String::new(),
+        };
+        directive.signature_hex = hex::encode(
+            SigningKey::from_bytes(&[43; 32])
+                .sign(&directive.signing_payload().unwrap())
+                .to_bytes(),
+        );
+        let digest = directive_digest(&directive);
+        static ACTIVE: std::sync::OnceLock<RevocationDirectiveV1> = std::sync::OnceLock::new();
+        ACTIVE.set(directive).unwrap();
+        cfg.coordinator_transport = Some(|| Arc::new(Complete(ACTIVE.get().cloned())));
+        let engine = Arc::new(test_engine(Default::default()));
+        cfg.inference_router = Some(Arc::new(InferenceRouter::new(
+            Some(engine.clone()),
+            None,
+            None,
+        )));
+        let d = session_daemon(cfg, root, &[1], &[13]);
+        let mut map = fs::read_to_string(root.join("role-map.toml")).unwrap();
+        map += &format!(
+            "[[entries]]\nuid=90006\nroles=[\"coordinator_adapter\"]\norg_ids=[\"{ORG}\"]\n"
+        );
+        private(&root.join("role-map.toml"), map.as_bytes());
+        let rt = d.runtime();
+        rt.create_task(&Principal { uid: 90001 }, create_request(1))
+            .await
+            .unwrap();
+        let started = rt
+            .start_task(&Principal { uid: 90001 }, &task_id(1))
+            .await
+            .unwrap();
+        started.run.abort();
+        let _ = started.run.await;
+        let task = TaskId::parse(task_id(1).as_str()).unwrap();
+        let ResponsePayload::SessionOpened { session_id, .. } = d
+            .test_registration(
+                1,
+                DaemonRequest::OpenSession {
+                    tenant_id: tenant.clone(),
+                    task_id: task.clone(),
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        let meta = SecretBindingMeta {
+            tenant_id: tenant.clone(),
+            session_id: session_id.clone(),
+            grant_id: GrantId::parse(&format!("grt_{:032x}", 1)).unwrap(),
+            connector_id: "api".into(),
+            operation_name: "send".into(),
+            credential_slot: CredentialSlot::AuthorizationBearer,
+            credential_scope: neuronedge_os_policy::CredentialScope::Reusable,
+            credential_version: 1,
+            expires_at_ms: TimestampMs::new(4_000_000_000_000).unwrap(),
+        };
+        use neuronedge_os_egress::tripwire::TripwireOutcome;
+        engine
+            .infer(&tenant, 1, &session_id, "Hello", 1, false, &false.into())
+            .unwrap();
+        assert!(engine.has_session(&tenant, 1, &session_id));
+        let placeholder = d.issue_placeholder(meta.clone(), None).unwrap();
+        let scan = || {
+            d.secret_vault()
+                .tripwire()
+                .unwrap()
+                .scan_outbound(
+                    &tenant,
+                    &session_id,
+                    None,
+                    "api",
+                    &[placeholder.as_str().as_bytes()],
+                )
+                .unwrap()
+        };
+        assert!(matches!(scan(), TripwireOutcome::OwnLiveMatch(_)));
+        let p = Principal { uid: 90006 };
+        let unavailable = task_runtime_core::reason::ReasonCode::CoordinatorUnavailable;
+        assert_eq!(
+            rt.coordinator()
+                .unwrap()
+                .poll_once(&p)
+                .await
+                .unwrap_err()
+                .reason_code,
+            unavailable
+        );
+        assert_eq!(
+            rt.reconnect_sync().await.unwrap_err().reason_code,
+            unavailable
+        );
+        assert!(rt.reconnect_fence_closed());
+        let row = || {
+            d.reader
+                .get_applied_revocation_directive(&tenant, &digest)
+                .unwrap()
+        };
+        assert!(row().is_none());
+        assert!(d.admit_lane_b(&tenant, &session_id).is_ok());
+        assert!(!rt.is_task_quarantined(&task_id(1)).unwrap());
+        // A send in progress must prevent both the durable claim and fence
+        // from completing, even with a valid signed attestation.
+        let fence = d.egress_broker().containment_fence();
+        let guard = fence
+            .try_acquire_send_guard(&tenant, Some(&task), Some(&session_id))
+            .unwrap();
+        assert_eq!(d.coordinate_once(&p).await.as_secs(), 7);
+        assert!(rt.reconnect_fence_closed());
+        let draining = row().unwrap();
+        assert_eq!(draining.status, "applying");
+        assert!(draining.receipt_seq.is_none());
+        drop(guard);
+        // Once the fence opens, steady-state polling caps at 2s (half of 4s motion health limit).
+        assert_eq!(d.coordinate_once(&p).await.as_secs(), 2);
+        assert!(!engine.has_session(&tenant, 1, &session_id));
+        let record = row().unwrap();
+        assert_eq!(record.status, "applied");
+        assert!(record.receipt_seq.is_some());
+        assert!(d.has_tenant_cutoff(&tenant, now));
+        assert!(rt.is_task_quarantined(&task_id(1)).unwrap());
+        assert!(d
+            .egress_broker()
+            .containment_fence()
+            .is_fenced(&tenant, None, Some(&session_id)));
+        assert!(d.admit_lane_b(&tenant, &session_id).is_err());
+        assert!(matches!(scan(), TripwireOutcome::ForeignOrRetiredMatch(_)));
+        assert!(d.issue_placeholder(meta, None).is_err());
+        assert!(!rt.reconnect_fence_closed());
+    }
+
+    #[tokio::test]
+    async fn reconnect_sync_completion() {
+        for revoked in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut v = settings(root);
+            if revoked {
+                v["coordinator"]["reconnect_sync"]["coordinator_sync_attestation_keys"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"kid":"backup","pubkey_hex":public(44)}));
+                v["coordinator"]["reconnect_sync"]["revoked_sync_attestation_kids"] =
+                    json!(["sync"]);
+            }
+            let mut cfg = parse(&v).unwrap();
+            cfg.confinement_policy.allowed_fds = (0..256).collect();
+            cfg.coordinator_transport = Some(|| Arc::new(Complete(None)));
+            let d = session_daemon(cfg, root, &[], &[]);
+            private(&root.join("role-map.toml"),format!("[[entries]]\nuid=90006\nroles=[\"coordinator_adapter\"]\norg_ids=[\"{ORG}\"]\n").as_bytes());
+            let rt = d.runtime();
+            assert!(rt.reconnect_fence_closed());
+            let result = rt
+                .coordinator()
+                .unwrap()
+                .poll_once(&Principal { uid: 90006 })
+                .await;
+            assert_eq!(result.is_err(), revoked, "{result:?}");
+            assert_eq!(rt.reconnect_fence_closed(), revoked);
+        }
+    }
+
+    #[test]
+    fn reconnect_sync_live_key_overlap() {
+        for n in [30, 31, 41, 42] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut v = settings(dir.path());
+            v["coordinator"]["reconnect_sync"]["coordinator_sync_attestation_keys"][0]
+                ["pubkey_hex"] = json!(public(n));
+            let mut cfg = parse(&v).unwrap();
+            cfg.confinement_policy.allowed_fds = (0..256).collect();
+            assert_eq!(
+                NeuronEdgeOsDaemon::build(cfg, |_, _, _| {}).is_ok(),
+                n == 42
+            );
+        }
     }
 }

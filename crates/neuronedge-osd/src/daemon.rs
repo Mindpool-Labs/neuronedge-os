@@ -161,6 +161,9 @@ pub struct NeuronEdgeOsDaemonConfig {
     pub(crate) bindings: Vec<EgressBinding>,
     #[cfg(test)]
     pub(crate) test_transport: Option<TestTransport>,
+    #[cfg(test)]
+    pub(crate) coordinator_transport:
+        Option<fn() -> Arc<dyn task_runtime_adapters::transport::HttpTransport>>,
     /// Trust anchors used in addition to connector pins.
     pub tls_roots: rustls::RootCertStore,
 }
@@ -316,6 +319,7 @@ pub struct DaemonState {
     >,
     revocation_apply_lock: tokio::sync::Mutex<()>,
     relay: revocation::Relay,
+    pub(crate) reporting: Option<crate::coordinator::Reporting>,
     advisory: advisory::Advisory,
     sinkholes: sinkhole::SinkholeRouter,
     #[cfg(target_os = "linux")]
@@ -470,6 +474,7 @@ impl NeuronEdgeOsDaemon {
             Some(confine()?)
         };
         let mut s = config.settings;
+        let mut sync_config = s.take_sync_config()?;
         let mut inference_router = match (config.inference_router, s.local_model.take()) {
             (Some(_), Some(_)) => return Err(Denied),
             (None, Some(model)) => Some(model.load()?),
@@ -507,7 +512,10 @@ impl NeuronEdgeOsDaemon {
             return Err(Denied);
         }
         let sources = config::protected_directory(&s.sources_dir)?;
-        let mut adapters = config::adapters(&sources, roles)?;
+        if let Some(sync) = &mut sync_config {
+            config::bind_host_keys(sync, &sources, config.lane_a.as_deref())?;
+        }
+        let mut adapters = config::adapters(&sources, roles, sync_config.as_ref())?;
         let harness_command = match config.edge_workspace {
             Some(workspace) if !config.pinned_sim_actuators.is_empty() => {
                 adapters.workspace = workspace.adapter;
@@ -702,6 +710,11 @@ impl NeuronEdgeOsDaemon {
                 return Err(Denied);
             }
         }
+        let receivers = runtime_config
+            .pinned_sim_actuators
+            .values()
+            .map(|pin| (pin.actuator_id(), pin.receiver_pubkey_ed25519))
+            .collect();
         let runtime = Runtime::new(store, adapters, runtime_config, lock)?;
         runtime
             .enable_export_head_anchor_opt_in(config.export_head_anchor_opt_in_tenant.clone())?;
@@ -721,10 +734,29 @@ impl NeuronEdgeOsDaemon {
         let client = s
             .coordinator
             .as_ref()
-            .map(|c| Client::new(c, &s.pins).map(Arc::new))
+            .map(|c| {
+                Client::new(
+                    c,
+                    &s.pins,
+                    #[cfg(test)]
+                    config.coordinator_transport.map(|f| f()),
+                )
+                .map(Arc::new)
+            })
             .transpose()?;
+        let reporting = client.as_ref().map(|client| crate::coordinator::Reporting {
+            client: client.clone(),
+            installation: sync_config
+                .as_ref()
+                .map(|sync| sync.installation_id.clone())
+                .or_else(|| s.installation_id.clone()),
+            receivers,
+        });
         if let Some(c) = &client {
             runtime.attach_coordinator(c.clone())?;
+            if let Some(sync) = sync_config {
+                runtime.enable_reconnect_sync(sync)?;
+            }
         }
         let relay = revocation::Relay::new(
             client,
@@ -742,6 +774,7 @@ impl NeuronEdgeOsDaemon {
                 open_pause: Default::default(),
                 revocation_apply_lock: Default::default(),
                 relay,
+                reporting,
                 advisory: advisory::Advisory::new(s.advisory_summarizer),
                 sinkholes,
                 #[cfg(target_os = "linux")]

@@ -281,6 +281,11 @@ impl WasmLaneSupervisor {
         let (i, o, e) = (c.stdin.take(), c.stdout.take(), c.stderr.take());
         Ok((WorkerChild::Direct(c), i, o, e, Some(dir)))
     }
+    /// Public compiler pins for host key-role checks at startup.
+    pub fn compiler_roots(&self) -> &TrustRoots {
+        &self.roots
+    }
+
     /// Use a trusted absolute worker path and trusted compiler roots.
     pub fn new(
         worker: PathBuf,

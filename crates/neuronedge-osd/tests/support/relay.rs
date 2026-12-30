@@ -336,6 +336,7 @@ async fn relay_pagination() {
             "has_more":more,"poll_after_seconds":30
         }});
         Ok(HttpResponse {
+            reconnect_sync: false,
             status: 200,
             body: serde_json::to_vec(&body).unwrap(),
         })
@@ -345,10 +346,12 @@ async fn relay_pagination() {
         page(vec![directive(21, all())], false),
         page(vec![], true),
         Ok(HttpResponse {
+            reconnect_sync: false,
             status: 404,
             body: vec![],
         }),
         Ok(HttpResponse {
+            reconnect_sync: false,
             status: 429,
             body: vec![],
         }),
@@ -1139,7 +1142,7 @@ async fn relay_wrap() {
     );
     mint(&d, 1).await;
     let page = |directives: Vec<Directive>, more| {
-        Ok(HttpResponse{status:200,body:serde_json::to_vec(&json!({"ok":true,"data":{"schema_version":1,"directives":directives,"has_more":more,"poll_after_seconds":30}})).unwrap()})
+        Ok(HttpResponse{reconnect_sync:false,status:200,body:serde_json::to_vec(&json!({"ok":true,"data":{"schema_version":1,"directives":directives,"has_more":more,"poll_after_seconds":30}})).unwrap()})
     };
     let mut pages = Vec::new();
     for i in 0..5 {
@@ -1265,7 +1268,7 @@ async fn offline_retry() {
         transport::{HttpResponse, Origin},
     };
     let empty = || {
-        Ok(HttpResponse{status:200,body:serde_json::to_vec(&json!({"ok":true,"data":{"schema_version":1,"directives":[],"has_more":false,"poll_after_seconds":30}})).unwrap()})
+        Ok(HttpResponse{reconnect_sync:false,status:200,body:serde_json::to_vec(&json!({"ok":true,"data":{"schema_version":1,"directives":[],"has_more":false,"poll_after_seconds":30}})).unwrap()})
     };
     let client = HttpCoordinatorClient::new(
         CoordinatorConfig {
