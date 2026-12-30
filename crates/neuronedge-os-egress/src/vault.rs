@@ -441,6 +441,29 @@ impl SecretVault {
         });
         Ok(key)
     }
+    /// Retire every tenant binding and outstanding lease from memory.
+    pub fn revoke_tenant(&self, t: &TenantId) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.entries.retain(|b| {
+            if &b.meta.tenant_id == t {
+                b.bytes.revoke();
+                false
+            } else {
+                true
+            }
+        });
+        state.decoy_sessions.retain(|(tenant, s)| {
+            if tenant == t {
+                if let Some(tw) = &self.tripwire {
+                    tw.retire_session(t, s);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        state.failures.retain(|(tenant, _), _| tenant != t);
+    }
     /// Revoke even outstanding leases.
     pub fn revoke_session(&self, t: &TenantId, s: &SessionId) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());

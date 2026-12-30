@@ -12,6 +12,14 @@ fn inspection_digest(s: &str) -> Result<neuronedge_os_types::InspectionDigestV1,
 
 #[derive(Subcommand)]
 pub(super) enum ApprovalCommand {
+    /// Generate a local advisory for a pending request.
+    Summarize {
+        #[command(flatten)]
+        daemon: Daemon,
+        approval_id: String,
+        #[arg(long,value_parser=inspection_digest)]
+        expected_inspection_digest: Option<neuronedge_os_types::InspectionDigestV1>,
+    },
     List {
         #[command(flatten)]
         daemon: Daemon,
@@ -98,6 +106,47 @@ fn policy(path: &Path) -> Result<DefensePolicyV1, CliError> {
 
 pub(super) fn defense(cmd: DefenseCommand, json: bool) -> Result<(String, u8), CliError> {
     let response = match cmd {
+        DefenseCommand::RevocationKey { command } => return revocation::init(command),
+        DefenseCommand::SignRevocation(args) => return revocation::sign(args),
+        DefenseCommand::ApplyRevocation {
+            daemon,
+            tenant_id,
+            file,
+        } => {
+            let tenant_id = tenant(&tenant_id)?;
+            let directive: neuronedge_os_types::RevocationDirectiveV1 = input::read_json(
+                &file,
+                neuronedge_os_types::MAX_REVOCATION_DIRECTIVE_BYTES as u64,
+            )
+            .map_err(|_| CliError::Revocation)?;
+            if directive.tenant_id != tenant_id {
+                return Err(CliError::Revocation);
+            }
+            let r = call_daemon(
+                &daemon,
+                &DaemonRequest::ApplyRevocationDirective {
+                    tenant_id,
+                    directive,
+                },
+            )?;
+            if !matches!(r, ResponsePayload::Revocation { .. }) {
+                return Err(ResponseMismatch);
+            }
+            r
+        }
+        DefenseCommand::SyncRevocations { daemon, tenant_id } => {
+            let r = call_daemon(
+                &daemon,
+                &DaemonRequest::SyncRevocations {
+                    tenant_id: tenant(&tenant_id)?,
+                },
+            )?;
+            if !matches!(&r,ResponsePayload::RevocationsSynced{status} if matches!(status.as_str(),"active"|"unsupported"|"degraded"|"starting"))
+            {
+                return Err(ResponseMismatch);
+            }
+            r
+        }
         DefenseCommand::Sinkhole { command } => return sinkhole(command, json),
         DefenseCommand::Status {
             daemon,
@@ -221,7 +270,15 @@ pub(super) fn defense(cmd: DefenseCommand, json: bool) -> Result<(String, u8), C
             }
         },
     };
-    Ok((emit(json, &response, render::operator)?, 0))
+    use neuronedge_osd::ipc::RevocationApplyStatus::{AlreadyApplied, Applied};
+    let exit = match &response {
+        ResponsePayload::Revocation { status } => {
+            u8::from(!matches!(status, Applied | AlreadyApplied))
+        }
+        ResponsePayload::RevocationsSynced { status } => u8::from(status != "active"),
+        _ => 0,
+    };
+    Ok((emit(json, &response, render::operator)?, exit))
 }
 
 pub(super) fn contain(
@@ -263,6 +320,24 @@ pub(super) fn contain(
 pub(super) fn approval(cmd: ApprovalCommand, json: bool) -> Result<(String, u8), CliError> {
     use ApprovalCommand::*;
     let response = match cmd {
+        Summarize {
+            daemon,
+            approval_id,
+            expected_inspection_digest,
+        } => {
+            let r = call_daemon(
+                &daemon,
+                &DaemonRequest::ApprovalAdvisorySummarize {
+                    approval_id: approval_id.clone(),
+                    expected_inspection_digest,
+                },
+            )?;
+            if !matches!(&r,ResponsePayload::ApprovalAdvisorySummary(a) if a.approval_id==approval_id && a.validate().is_ok() && expected_inspection_digest.is_none_or(|v|v==a.bound_inspection_digest))
+            {
+                return Err(ResponseMismatch);
+            }
+            r
+        }
         List { daemon, org_id } => {
             let r = call_daemon(
                 &daemon,

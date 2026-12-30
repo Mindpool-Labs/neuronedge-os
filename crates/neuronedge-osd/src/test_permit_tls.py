@@ -19,12 +19,12 @@ build = subprocess.run(
     cwd=root, check=True, stdout=subprocess.PIPE, text=True,
 )
 args = ["rustc", "--edition=2021", "-Dwarnings"]
-if sys.argv[1:] == ["--sinkhole"]:
+if sys.argv[1:] in (["--sinkhole"], ["--revocation"]):
     subprocess.run(["cargo", "build", *config, "--locked", "-p", "neuronedge-os-honeypot", "-p", "neuronedge-osd"], cwd=root, check=True)
     args.extend(["--cfg", "sinkhole_scenarios"])
     os.environ["TEST_PACK_DIR"] = str(Path(os.environ["NEURONEDGE_OS_TEST_CLI"]).resolve().parent)
 needed = set("""
-    async_trait hex neuronedge_os_crypto_fips neuronedge_os_crypto_traits neuronedge_os_egress
+    curve25519_dalek async_trait hex neuronedge_os_crypto_fips neuronedge_os_crypto_traits neuronedge_os_egress
     neuronedge_os_policy neuronedge_os_receipts neuronedge_os_sandbox neuronedge_os_types rcgen
     nix rustix rustls serde serde_json toml subtle task_runtime_adapters task_runtime_core
     task_runtime_runtime task_runtime_store tempfile thiserror tokio tokio_rustls
@@ -70,6 +70,9 @@ with tempfile.TemporaryDirectory() as tmp:
                                "-o", lib] + flags, check=True, env=env)
         args.extend(["--extern", f"{name}={lib}"])
     subprocess.run(args + ["--test", src / "permit_tls.rs", "-o", exe], check=True, env=env)
+    if sys.argv[1:] == ["--revocation"]:
+        subprocess.run([exe, "defense_control_plane::relay::", "--nocapture", "--test-threads=1"], check=True)
+        sys.exit(0)
     if sys.argv[1:] == ["--sinkhole"]:
         subprocess.run([exe, "defense_control_plane::sinkhole::", "--nocapture", "--test-threads=1"], check=True)
         sys.exit(0)

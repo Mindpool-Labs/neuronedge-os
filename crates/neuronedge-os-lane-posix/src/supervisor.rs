@@ -149,6 +149,33 @@ impl RevocationRegistry {
         }
         Ok(())
     }
+    /// Stop all registered workers, including sessionless handles.
+    pub async fn revoke_tenant(&self, tenant: &TenantId) -> Result<()> {
+        let running = {
+            let mut all = self.tenants.lock().unwrap_or_else(|e| e.into_inner());
+            let r = all.entry(tenant.clone()).or_default();
+            r.blocked_until = Some(Instant::now() + Duration::from_secs(3600));
+            r.active
+                .values()
+                .filter_map(Weak::upgrade)
+                .collect::<Vec<_>>()
+        };
+        for e in &running {
+            e.cancelled.store(true, Ordering::SeqCst);
+            e.kill();
+        }
+        let mut result = Ok(());
+        for e in running {
+            drop(e.in_flight.write().await);
+            if let Err(err) = tokio::task::spawn_blocking(move || e.cleanup())
+                .await
+                .unwrap_or(Err(Stopped))
+            {
+                result = Err(err);
+            }
+        }
+        result
+    }
     /// Revoke current and future work in this tenant session.
     pub async fn revoke_session(&self, tenant: &TenantId, id: &SessionId) -> Result<()> {
         self.revoke(tenant, Some(id), None).await

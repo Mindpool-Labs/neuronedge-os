@@ -15,7 +15,10 @@ use neuronedge_os_sandbox::{
     self as sandbox, ConfinementPolicy, ConfinementReport, PlatformPosture,
 };
 use neuronedge_os_types::{OperatorErrorCode, SessionId, TaskId, TenantId};
+mod advisory;
 mod containment;
+mod revocation;
+use std::collections::BTreeSet;
 pub(crate) mod defense;
 mod sinkhole;
 pub(crate) use defense::PendingTaint;
@@ -196,6 +199,9 @@ impl NeuronEdgeOsDaemonConfig {
 }
 type SessionKey = (TenantId, SessionId);
 struct Owner {
+    // Only trusted lane admission may interpret a session identifier as a task alias.
+    lane_task: Option<TaskId>,
+    opened_at_ms: Option<u64>,
     uid: u32,
     in_flight: usize,
 }
@@ -205,6 +211,10 @@ struct Tombstone {
 }
 #[derive(Default)]
 struct Sessions {
+    quarantined_tasks: BTreeSet<(TenantId, TaskId)>,
+    tenant_cutoff_epoch_ms: BTreeMap<TenantId, u64>,
+    halted_tenants: BTreeSet<TenantId>,
+    opened: BTreeMap<SessionKey, Option<u64>>,
     active_session_tasks: BTreeMap<SessionKey, TaskId>,
     active_task_sessions: BTreeMap<TaskId, SessionKey>,
     closing: std::collections::BTreeSet<SessionKey>,
@@ -215,6 +225,23 @@ struct Sessions {
 }
 
 impl Sessions {
+    fn check_admission(
+        &self,
+        t: &TenantId,
+        k: &TaskId,
+        created: Option<u64>,
+    ) -> Result<(), DaemonError> {
+        if self.halted_tenants.contains(t)
+            || self.quarantined_tasks.contains(&(t.clone(), k.clone()))
+            || self
+                .tenant_cutoff_epoch_ms
+                .get(t)
+                .is_some_and(|cutoff| created.is_none_or(|v| v <= *cutoff))
+        {
+            return Err(DaemonError::Operator(OperatorErrorCode::SessionContained));
+        }
+        Ok(())
+    }
     // Only an authorization failure may skip cleanup. A full quota still
     // requires both lanes and the vault to cancel existing work.
     fn revoke(&mut self, key: SessionKey, uid: u32, admin: bool) -> Result<bool, DaemonError> {
@@ -261,6 +288,7 @@ impl Drop for Admission<'_> {
 }
 
 /// Running authority. Each request uses the current role map.
+#[derive(Clone)]
 pub struct NeuronEdgeOsDaemon {
     /// Trusted Wasm supervisor. Disabled by default.
     pub lane_a: Option<Arc<neuronedge_os_lane_wasm::WasmLaneSupervisor>>,
@@ -279,6 +307,16 @@ impl std::ops::Deref for NeuronEdgeOsDaemon {
 /// Authority state shared with deferred containment work.
 #[doc(hidden)]
 pub struct DaemonState {
+    #[cfg(test)]
+    open_pause: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+    revocation_apply_lock: tokio::sync::Mutex<()>,
+    relay: revocation::Relay,
+    advisory: advisory::Advisory,
     sinkholes: sinkhole::SinkholeRouter,
     #[cfg(target_os = "linux")]
     launcher: Option<(
@@ -313,7 +351,7 @@ pub struct DaemonState {
     pub(crate) writer: (String, [u8; 32]),
     pub(crate) checkpoint: (String, [u8; 32]),
     // Opened under the same state lock before Runtime takes ownership of the writer.
-    // This handle only uses Store::read after startup.
+    // Directive claims and completion also use this handle for short writer transactions.
     pub(crate) reader: Arc<Store>,
 }
 impl fmt::Debug for DaemonState {
@@ -431,7 +469,13 @@ impl NeuronEdgeOsDaemon {
                 .map_err(|_| Denied)?
                 .public_key(),
         );
-        if writer.0 == checkpoint.0 || writer.1 == checkpoint.1 || enrolled.is_empty() {
+        if s.pins
+            .values()
+            .any(|k| k == &writer.1 || k == &checkpoint.1)
+            || writer.0 == checkpoint.0
+            || writer.1 == checkpoint.1
+            || enrolled.is_empty()
+        {
             return Err(Denied);
         }
         let sources = config::protected_directory(&s.sources_dir)?;
@@ -644,14 +688,31 @@ impl NeuronEdgeOsDaemon {
             .coordinator
             .as_ref()
             .map_or(ANCHOR_DEADLINE, |c| anchor_deadline(c.timeout_ms));
-        if let Some(c) = s.coordinator {
-            runtime.attach_coordinator(Arc::new(Client::new(&c)?))?
+        let client = s
+            .coordinator
+            .as_ref()
+            .map(|c| Client::new(c, &s.pins).map(Arc::new))
+            .transpose()?;
+        if let Some(c) = &client {
+            runtime.attach_coordinator(c.clone())?;
         }
+        let relay = revocation::Relay::new(
+            client,
+            s.revocation_opt_in_tenants,
+            s.installation_id,
+            s.revocation_relay_poll_interval_secs.unwrap_or(30),
+            s.pins,
+        );
         let mut daemon = Self {
             lane_a: config.lane_a,
             lane_b: config.lane_b,
             inference_router,
             shared: Arc::new(DaemonState {
+                #[cfg(test)]
+                open_pause: Default::default(),
+                revocation_apply_lock: Default::default(),
+                relay,
+                advisory: advisory::Advisory::new(s.advisory_summarizer),
                 sinkholes,
                 #[cfg(target_os = "linux")]
                 launcher,
@@ -718,6 +779,8 @@ impl NeuronEdgeOsDaemon {
                                 }
                             }
                         }
+                        daemon.restore_revocation_barriers()?;
+                        daemon.recover_revocations().await?;
                         daemon.enforce_friction(None)?;
                         daemon.release_prior_workspaces(&path).await?;
                         daemon.runtime.recover().await?;
@@ -728,6 +791,7 @@ impl NeuronEdgeOsDaemon {
                 .map_err(|_| Denied)
         })??;
         lookup.bind(&daemon)?;
+        daemon.start_relay();
         Ok(daemon)
     }
     /// Strict local authority.
@@ -771,7 +835,10 @@ impl NeuronEdgeOsDaemon {
         // then removes every placeholder issued before that point.
         let sessions = self.sessions.lock().map_err(|_| Denied)?;
         let key = (meta.tenant_id.clone(), meta.session_id.clone());
-        if sessions.revoked.contains_key(&key) || sessions.closing.contains(&key) {
+        if sessions.halted_tenants.contains(&key.0)
+            || sessions.revoked.contains_key(&key)
+            || sessions.closing.contains(&key)
+        {
             return Err(Denied);
         }
         match secret {
@@ -810,11 +877,30 @@ impl NeuronEdgeOsDaemon {
         tenant: &TenantId,
         session: &SessionId,
     ) -> Result<Admission<'_>, DaemonError> {
-        self.try_admit(
-            &(tenant.clone(), session.clone()),
-            rustix::process::geteuid().as_raw(),
-        )?
-        .ok_or(Denied)
+        let key = (tenant.clone(), session.clone());
+        let known = {
+            let state = self.sessions.lock().map_err(|_| Denied)?;
+            state
+                .active_session_tasks
+                .get(&key)
+                .map(|task| (task.clone(), state.owners.get(&key).map(|o| o.uid)))
+        };
+        let (task, owner) = match known {
+            Some(pair) => pair,
+            None => (revocation::alias_task(session).ok_or(Denied)?, None),
+        };
+        let created = self
+            .reader
+            .task_created_at_ms(&Id::parse(task.as_str()).map_err(|_| Denied)?)?
+            .and_then(|ms| ms.try_into().ok());
+        let admission = self
+            .try_admit_scoped(
+                &key,
+                owner.unwrap_or_else(|| rustix::process::geteuid().as_raw()),
+                Some((&task, created)),
+            )?
+            .ok_or(Denied)?;
+        Ok(admission)
     }
 
     async fn admit(&self, key: SessionKey, uid: u32) -> Result<Admission<'_>, DaemonError> {
@@ -835,13 +921,32 @@ impl NeuronEdgeOsDaemon {
     }
 
     fn try_admit(&self, key: &SessionKey, uid: u32) -> Result<Option<Admission<'_>>, DaemonError> {
+        self.try_admit_scoped(key, uid, None)
+    }
+
+    fn try_admit_scoped(
+        &self,
+        key: &SessionKey,
+        uid: u32,
+        lane: Option<(&TaskId, Option<u64>)>,
+    ) -> Result<Option<Admission<'_>>, DaemonError> {
         let mut sessions = self.session_state()?;
-        if sessions.revoked.contains_key(key) || sessions.closing.contains(key) {
+        if let Some((task, created)) = lane {
+            sessions.check_admission(&key.0, task, created)?;
+        }
+        if sessions.halted_tenants.contains(&key.0)
+            || sessions.revoked.contains_key(key)
+            || sessions.closing.contains(key)
+        {
             return Err(Denied);
         }
         if let Some(owner) = sessions.owners.get_mut(key) {
             if owner.uid != uid {
                 return Err(Denied);
+            }
+            if let Some((task, created)) = lane {
+                owner.lane_task = Some(task.clone());
+                owner.opened_at_ms = created;
             }
             owner.in_flight += 1;
         } else {
@@ -850,9 +955,19 @@ impl NeuronEdgeOsDaemon {
             {
                 return Ok(None);
             }
-            sessions
-                .owners
-                .insert(key.clone(), Owner { uid, in_flight: 1 });
+            let opened_at_ms = lane.map_or_else(
+                || sessions.opened.get(key).copied().flatten(),
+                |(_, created)| created,
+            );
+            sessions.owners.insert(
+                key.clone(),
+                Owner {
+                    lane_task: lane.map(|(task, _)| task.clone()),
+                    uid,
+                    in_flight: 1,
+                    opened_at_ms,
+                },
+            );
         }
         Ok(Some(Admission {
             daemon: self,
@@ -938,6 +1053,12 @@ impl NeuronEdgeOsDaemon {
             return Err(Denied);
         }
         let allowed = match &req {
+            ApplyRevocationDirective {
+                tenant_id,
+                directive,
+            } => !agent && admin && scoped(tenant_id) && directive.tenant_id == *tenant_id,
+            SyncRevocations { tenant_id } => !agent && admin && scoped(tenant_id),
+            ApprovalAdvisorySummarize { .. } => !agent && peer.roles.contains(&Role::Approver),
             DefenseStatus { tenant_id, .. } => !agent && (admin || audit) && scoped(tenant_id),
             DefensePolicyTighten { tenant_id, .. }
             | DefensePolicyChallenge { tenant_id, .. }
@@ -1037,6 +1158,26 @@ impl NeuronEdgeOsDaemon {
         };
         let id = |s: &str| Id::parse(s).map_err(|_| Denied);
         match req {
+            ApplyRevocationDirective {
+                tenant_id,
+                directive,
+            } => Ok(ResponsePayload::Revocation {
+                status: self
+                    .apply_revocation_directive(
+                        &tenant_id,
+                        &directive,
+                        revocation::Source::LocalOfflineImport,
+                    )
+                    .await?,
+            }),
+            SyncRevocations { tenant_id } => self.sync_revocations(&tenant_id).await,
+            ApprovalAdvisorySummarize {
+                approval_id,
+                expected_inspection_digest,
+            } => {
+                self.summarize(&p, approval_id, expected_inspection_digest)
+                    .await
+            }
             EngageSinkhole {
                 tenant_id,
                 task_id,
@@ -1129,9 +1270,14 @@ impl NeuronEdgeOsDaemon {
                 ))
             }
             OpenSession { tenant_id, task_id } => {
+                let created = self
+                    .reader
+                    .task_created_at_ms(&id(task_id.as_str())?)?
+                    .and_then(|v| v.try_into().ok());
                 let fence = self.broker.containment_fence();
                 let retry = {
                     let sessions = self.session_state()?;
+                    sessions.check_admission(&tenant_id, &task_id, created)?;
                     if sessions.active_task_sessions.contains_key(&task_id)
                         || fence.is_fenced(&tenant_id, Some(&task_id), None)
                     {
@@ -1150,10 +1296,16 @@ impl NeuronEdgeOsDaemon {
                     .runtime
                     .open_session(&p, &tenant_id, &task_id, boot)
                     .await?;
-                if fence.is_fenced(&tenant_id, Some(&task_id), Some(&s.session_id)) {
-                    return Err(Denied);
+                #[cfg(test)]
+                {
+                    let pause = self.open_pause.lock().map_err(|_| Denied)?.take();
+                    if let Some((ready, go)) = pause {
+                        let _ = ready.send(());
+                        let _ = go.await;
+                    }
                 }
                 let mut sessions = self.sessions.lock().map_err(|_| Denied)?;
+                sessions.check_admission(&tenant_id, &task_id, created)?;
                 let key = (tenant_id.clone(), s.session_id.clone());
                 if sessions.revoked.contains_key(&key)
                     || fence.is_fenced(&tenant_id, Some(&task_id), Some(&s.session_id))
@@ -1166,6 +1318,17 @@ impl NeuronEdgeOsDaemon {
                 sessions
                     .active_task_sessions
                     .insert(task_id.clone(), key.clone());
+                let opened_at_ms = s.opened_at_ms.try_into().ok();
+                sessions.opened.insert(key.clone(), opened_at_ms);
+                sessions.owners.insert(
+                    key.clone(),
+                    Owner {
+                        lane_task: None,
+                        uid: p.uid,
+                        in_flight: 0,
+                        opened_at_ms,
+                    },
+                );
                 sessions.active_session_tasks.insert(key, task_id.clone());
                 Ok(ResponsePayload::SessionOpened {
                     tenant_id,
@@ -1214,6 +1377,7 @@ impl NeuronEdgeOsDaemon {
                 result?;
                 sessions.owners.remove(&key);
                 sessions.owners.remove(&alias_key);
+                sessions.opened.remove(&key);
                 if let Some(task) = sessions.active_session_tasks.remove(&key) {
                     sessions.active_task_sessions.remove(&task);
                     if detached.is_err() {
@@ -1390,6 +1554,15 @@ impl NeuronEdgeOsDaemon {
                 {
                     return Err(DaemonError::Operator(OperatorErrorCode::SessionContained));
                 }
+                let created = self
+                    .reader
+                    .task_created_at_ms(&task_key)?
+                    .and_then(|v| v.try_into().ok());
+                self.session_state()?.check_admission(
+                    &TenantId::parse(task.org_id.as_str()).map_err(|_| Denied)?,
+                    &TaskId::parse(&task_id).map_err(|_| Denied)?,
+                    created,
+                )?;
                 let started = self.runtime.start_task(&p, &task_key).await?;
                 Ok(ResponsePayload::TaskStarted {
                     task_id,
@@ -1523,6 +1696,7 @@ impl NeuronEdgeOsDaemon {
                 let (ledger_id, database_epoch) = self.runtime.hardware_identity()?;
                 let r = self.verified_report()?;
                 Ok(ResponsePayload::Status(StatusPayload {
+                    revocation_relay_status: self.relay.status().into(),
                     receipt_writer_key_id: self.writer.0.clone(),
                     receipt_writer_public_key_hex: hex::encode(self.writer.1),
                     lane_a_available: self.lane_a.as_ref().is_some_and(|l| l.available()),
@@ -1758,7 +1932,9 @@ fn harness_quota_preserves_administrator_tombstones() -> Result<(), DaemonError>
         sessions.owners.insert(
             key(i)?,
             Owner {
+                lane_task: None,
                 uid: 12,
+                opened_at_ms: None,
                 in_flight: 1,
             },
         );

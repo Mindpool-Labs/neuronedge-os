@@ -185,6 +185,7 @@ pub(crate) fn local(s: &LocalStatus) -> String {
 pub(crate) fn status(s: &StatusPayload) -> String {
     lines(&[
         ("Source", "daemon".into()),
+        ("Revocation relay", s.revocation_relay_status.clone()),
         ("Lane A available", yes(s.lane_a_available)),
         ("Lane B available", yes(s.lane_b_available)),
         ("Inference threads", s.infer_threads.to_string()),
@@ -313,6 +314,26 @@ pub(crate) fn bench(b: &crate::Benchmark) -> String {
 pub(crate) fn operator(payload: &neuronedge_osd::ipc::ResponsePayload) -> String {
     use neuronedge_osd::ipc::ResponsePayload::*;
     match payload {
+        Revocation { status } => lines(&[("Revocation", format!("{status:?}"))]),
+        RevocationsSynced { status } => lines(&[("Revocation relay", status.clone())]),
+        ApprovalAdvisorySummary(a) => {
+            let mut out = format!("{}\n", neuronedge_os_types::ADVISORY_SUMMARY_BANNER);
+            out.push_str(&lines(&[
+                ("Approval", a.approval_id.clone()),
+                ("Inspection", a.bound_inspection_digest.to_oags_string()),
+                ("Taint", a.bound_taint_set_digest.clone()),
+                ("Model", a.model_sha256.to_oags_string()),
+                (
+                    "Warnings",
+                    format!("{:?}", a.deterministic_baseline_warnings),
+                ),
+                ("Signal", a.advisory_risk_signal.wire().into()),
+            ]));
+            for code in &a.advisory_concern_codes {
+                let _ = writeln!(out, "{}  {}", code.wire(), code.trusted_description());
+            }
+            out
+        }
         SinkholeEngaged(p) => lines(&[
             ("Session", p.session_id.as_str().into()),
             (

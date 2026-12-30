@@ -557,6 +557,7 @@ fn run_with_socket(socket: &Path, args: &[&str]) -> CommandOutput {
 }
 fn status_payload() -> StatusPayload {
     StatusPayload {
+        revocation_relay_status: "disabled".into(),
         lane_a_available: false,
         lane_b_available: false,
         infer_threads: 1,
@@ -2384,28 +2385,52 @@ mod replay_tests {
         confirmed: usize,
         severity: DefenseSeverity,
     ) -> Test<ReceiptExportPayload> {
+        sign_events(
+            f,
+            m,
+            digest,
+            confirmed,
+            severity,
+            [
+                DefenseEventKind::CanaryTripped,
+                DefenseEventKind::TaintEscalated,
+                DefenseEventKind::FrictionFreeze,
+                DefenseEventKind::SinkholeClosed,
+            ],
+        )
+    }
+
+    fn sign_events(
+        f: &Fixture,
+        m: &SinkholeCaptureManifestV1,
+        digest: Sha256Digest,
+        confirmed: usize,
+        severity: DefenseSeverity,
+        kinds: [DefenseEventKind; 4],
+    ) -> Test<ReceiptExportPayload> {
         let mut entries = Vec::<LedgerReceiptEntry>::new();
-        for kind in [
-            DefenseEventKind::CanaryTripped,
-            DefenseEventKind::TaintEscalated,
-            DefenseEventKind::FrictionFreeze,
-            DefenseEventKind::SinkholeClosed,
-        ] {
+        for kind in kinds {
             let e = ReceiptEntryV2 {
                 schema_version: 2,
                 seq: entries.len() as u64 + 1,
                 ledger_id: m.ledger_id.clone(),
                 database_epoch: m.database_epoch.clone(),
-                subject: ReceiptSubject::Session {
-                    session_id: m.session_id.clone(),
-                    task_id: m.task_id.clone(),
+                subject: match kind {
+                    DefenseEventKind::FleetRevocationApplied
+                    | DefenseEventKind::RevocationEquivocation => ReceiptSubject::Tenant {
+                        tenant_id: m.tenant_id.clone(),
+                    },
+                    _ => ReceiptSubject::Session {
+                        session_id: m.session_id.clone(),
+                        task_id: m.task_id.clone(),
+                    },
                 },
                 kind: ReceiptKindV2::DefenseEvent {
                     kind,
-                    severity: if kind == DefenseEventKind::SinkholeClosed {
-                        severity
-                    } else {
-                        DefenseSeverity::High
+                    severity: match kind {
+                        DefenseEventKind::SinkholeClosed => severity,
+                        DefenseEventKind::RevocationEquivocation => DefenseSeverity::Critical,
+                        _ => DefenseSeverity::High,
                     },
                     ttp_id: None,
                     metadata_digest: if kind == DefenseEventKind::SinkholeClosed {
@@ -2462,6 +2487,68 @@ mod replay_tests {
             entries: entries.into_iter().map(Into::into).collect(),
             ..f.bundle(4, Some(&cp))
         })
+    }
+
+    #[test]
+    fn offline_verify_and_replay_tenant_revocations() -> Test {
+        use DefenseEventKind::*;
+        let case = ReplayCase::new()?;
+        let mut bundle = sign_events(
+            &case.signer,
+            &case.capture.manifest,
+            ZERO,
+            4,
+            DefenseSeverity::High,
+            [
+                FleetRevocationApplied,
+                TaintEscalated,
+                RevocationEquivocation,
+                FrictionFreeze,
+            ],
+        )?;
+        let mut anchor = trust_anchor(&bundle);
+        anchor.min_confirmed_seq = Some(4);
+        let (_, human, exit) =
+            verify_pinned(&bundle, &anchor, &["--expected-nonce", &"ab".repeat(32)])?;
+        assert_eq!(exit, 0, "{human}");
+        write_anchor(
+            &case.dir.path().join("anchor"),
+            serde_json::to_vec(&anchor)?,
+        )?;
+        case.write("bundle", &bundle)?;
+        let output = case.invoke(&[]);
+        assert_eq!(output.exit_code, 0, "{}", output.stderr);
+        let report: ForensicReplayReportV1 = serde_json::from_str(&output.stdout)?;
+        assert_eq!(report.summary.confirmed_receipts_replayed, 4);
+        assert!(!report.diagnostic_only);
+        let finding = |seq, ttp| ReplayFindingV1 {
+            scope: ReplayScope::ConfirmedReceiptTimeline,
+            receipt_seq: Some(seq),
+            capture_seq: None,
+            inspection_source: None,
+            atlas_ttp_ids: vec![ttp],
+            historical_entry_friction: None,
+            outcome: ReplayOutcome::Indeterminate,
+            reason: "receipt_lacks_raw_task_taint_or_friction_inputs".into(),
+        };
+        assert_eq!(
+            report.findings,
+            [
+                finding(2, AtlasTtpId::AmlT0051001),
+                finding(4, AtlasTtpId::AmlT0084)
+            ]
+        );
+
+        bundle.entries[0].subject = Some(SerializedSubject::Tenant {
+            tenant_id: TenantId::parse("org_1123456789abcdef0123456789abcdef").map_err(err)?,
+        });
+        let (result, _, exit) =
+            verify_pinned(&bundle, &anchor, &["--expected-nonce", &"ab".repeat(32)])?;
+        assert_eq!(exit, EXIT_EVIDENCE_REJECTED);
+        assert_eq!(result["status"], "invalid", "{result}");
+        case.write("bundle", &bundle)?;
+        case.reject(&[], 2, "receipt verification failed");
+        Ok(())
     }
 
     #[test]
@@ -3062,5 +3149,79 @@ fn anchor_waits_for_a_delayed_verdict() -> Test {
         serde_json::from_str::<Value>(&out.stdout)?["status"],
         "continuity_violation"
     );
+    Ok(())
+}
+
+#[test]
+fn revocation_fips_signature_vector() -> Test {
+    use neuronedge_os_crypto_fips::FipsEd25519Verifier;
+    use neuronedge_os_crypto_traits::{Ed25519Verifier, Hasher};
+    use neuronedge_os_types::{
+        RevocationDirectiveV1, RevocationReasonCode, RevocationScopeV1, SessionId, TaskId, TenantId,
+    };
+    let mut der = hex::decode("302e020100300506032b657004220420")?;
+    der.extend_from_slice(&[0x42u8; 32]);
+    let signer = FipsEd25519Signer::from_pkcs8("rev_ciso_01", &der).map_err(err)?;
+    let mut directive = RevocationDirectiveV1 {
+        schema_version: 1,
+        directive_id: "rdir_00112233445566778899aabbccddeeff".into(),
+        tenant_id: TenantId::parse("ten_0123456789abcdef0123456789abcdef").map_err(err)?,
+        revocation_epoch: 7,
+        scope: RevocationScopeV1::TenantAllActiveSessions {},
+        target_installation_id: None,
+        issued_at_ms: 1735500000000,
+        expires_at_ms: 1735503600000,
+        reason_code: RevocationReasonCode::EmergencyFleetHalt,
+        authority_key_id: signer.key_id().into(),
+        signature_hex: String::new(),
+    };
+    let public = signer.public_key();
+    assert_eq!(
+        hex::encode(public),
+        "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12"
+    );
+    let payload = directive.signing_payload().map_err(err)?;
+    directive.signature_hex = hex::encode(signer.sign(&payload).map_err(err)?);
+    assert_eq!(directive.signature_hex,"419f2fb5232816eff963083390127616d775f06669dc4be26be92dd5bcaabe1542973732e90cf9d22a70530ecccebe534fef2bc18f4e93404fd5be992f717309");
+    assert_eq!(
+        directive
+            .directive_digest(&|bytes| FipsHasher.sha256(bytes))
+            .map_err(err)?
+            .to_oags_string(),
+        "sha-256:3c266faffff8d8793290d3cd2ee13dbe79b15667902b46b2674efc0056379f14"
+    );
+    let verify = |key: &[u8; 32], message: &[u8], signature: &[u8; 64]| {
+        FipsEd25519Verifier.verify(key, message, signature)
+    };
+    directive.verify_signature(&public, &verify).map_err(err)?;
+    assert!(directive.verify_signature(&[0; 32], &verify).is_err());
+    directive.revocation_epoch += 1;
+    assert!(directive.verify_signature(&public, &verify).is_err());
+
+    directive.revocation_epoch = 7;
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    directive.signature_hex = format!("01{}", "00".repeat(63));
+    directive.validate_structure().map_err(err)?;
+    assert!(directive.verify_signature(&identity, &verify).is_err());
+
+    let task_id = TaskId::parse("task_00000000000000000000000000000001").map_err(err)?;
+    for (scope, epoch, target, expected) in [
+        (RevocationScopeV1::Session {
+            task_id: task_id.clone(),
+            session_id: SessionId::parse("sess_00000000000000000000000000000002").map_err(err)?,
+        }, 7, Some("inst_edge_01".into()),
+        "c81479ced24aaa2c292de14c7e4b69d2034c098cb9d84010673b54ac64d7339041d06df5d77bf68f94007d6ffe3f82d20c5ad61df00c7eb7090d6f85ce7adb0e"),
+        (RevocationScopeV1::Task { task_id }, 9_007_199_254_740_991, None,
+        "7056bf21ad9e66b2b0e27f2ec32410f1ae91f22d1e3c3a09f928bd1645a1fef31fa27521d09c74933b2dcb58cbe5a98799ecc46d739526350b0ea1ed45d2af02"),
+    ] {
+        directive.scope = scope;
+        directive.revocation_epoch = epoch;
+        directive.target_installation_id = target;
+        let payload = directive.signing_payload().map_err(err)?;
+        directive.signature_hex = hex::encode(signer.sign(&payload).map_err(err)?);
+        assert_eq!(directive.signature_hex, expected);
+        directive.verify_signature(&public, &verify).map_err(err)?;
+    }
     Ok(())
 }

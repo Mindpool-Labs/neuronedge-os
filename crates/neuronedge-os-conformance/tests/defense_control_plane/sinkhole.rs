@@ -8,7 +8,7 @@ use neuronedge_os_types::{
 use std::os::unix::fs::PermissionsExt;
 use task_runtime_core::ed25519::{Signer, SigningKey};
 const PACK: &str = "cap-defense-honeypot";
-fn settings(root: &Path) -> NeuronEdgeOsDaemonConfig {
+pub(super) fn settings(root: &Path) -> NeuronEdgeOsDaemonConfig {
     let _ = config(root);
     let mut v: Value = serde_json::from_slice(&fs::read(root.join("config")).unwrap()).unwrap();
     for n in ["forensics", "external"] {
@@ -53,7 +53,7 @@ fn enabled(root: &Path) -> Arc<NeuronEdgeOsDaemon> {
     enable(&d);
     d
 }
-fn enable(d: &NeuronEdgeOsDaemon) {
+pub(super) fn enable(d: &NeuronEdgeOsDaemon) {
     let host = d.capability_host();
     let _ = host.challenge(PACK).unwrap().0;
     assert!(host.enable(PACK, None).is_err());
@@ -99,7 +99,7 @@ fn escalate(n: u32, s: &SessionId) -> DaemonRequest {
         reason: "stop".into(),
     }
 }
-async fn observe(d: &NeuronEdgeOsDaemon, n: u32, s: &SessionId, b: SinkholeBoundsV1) {
+pub(super) async fn observe(d: &NeuronEdgeOsDaemon, n: u32, s: &SessionId, b: SinkholeBoundsV1) {
     let mut r = engage(n, s);
     if let DaemonRequest::EngageSinkhole { bounds, .. } = &mut r {
         *bounds = Some(b)

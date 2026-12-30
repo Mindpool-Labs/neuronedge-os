@@ -75,6 +75,12 @@ pub type LocalInferResult = InferPayload;
 
 /// Each model has its own session namespace.
 pub struct LocalInferenceEngine {
+    advisory_slot: Mutex<()>,
+    pub(crate) advisory_circuit_broken: AtomicBool,
+    #[cfg(test)]
+    pub(crate) fail_advisory_wipe: AtomicBool,
+    #[cfg(test)]
+    pub(crate) advisory_wipes: AtomicUsize,
     model: Arc<LlamaModel>,
     model_sha256: Sha256Digest,
     pinned: bool,
@@ -94,7 +100,135 @@ impl std::fmt::Debug for LocalInferenceEngine {
 fn valid(prompt: &str, count: u32) -> bool {
     (1..=MAX_INFER_PROMPT_BYTES).contains(&prompt.len()) && (1..=MAX_NEW_TOKENS).contains(&count)
 }
+struct AdvisoryArena<'a>(SessionKvCache, &'a LocalInferenceEngine);
+impl Drop for AdvisoryArena<'_> {
+    fn drop(&mut self) {
+        self.0.wipe();
+        let clean = self.0.assert_zeroed_backing();
+        #[cfg(test)]
+        let clean = clean && !self.1.fail_advisory_wipe.load(Ordering::Acquire);
+        if !clean {
+            self.1
+                .advisory_circuit_broken
+                .store(true, Ordering::Release);
+            assert!(clean, "advisory arena wipe failed");
+        }
+        #[cfg(test)]
+        self.1.advisory_wipes.fetch_add(1, Ordering::Release);
+    }
+}
 impl LocalInferenceEngine {
+    /// Count the complete prompt including the initial token.
+    pub fn tokenize_len(&self, prompt: &str) -> Result<usize, DaemonError> {
+        Ok(Zeroizing::new(
+            self.model
+                .tokenizer()
+                .encode(prompt, true)
+                .map_err(|_| Denied)?,
+        )
+        .len())
+    }
+    pub(crate) fn sequence_limit(&self) -> usize {
+        self.config.max_seq_len
+    }
+    /// Evaluate a complete prompt in a fresh arena outside the agent session index.
+    pub fn infer_advisory_isolated(
+        &self,
+        prompt: &str,
+        max_new_tokens: u32,
+        cancel: Arc<AtomicBool>,
+        max_duration: Duration,
+    ) -> Result<(Zeroizing<String>, Sha256Digest), DaemonError> {
+        use neuronedge_os_crypto_traits::Csprng;
+        let _slot = self.advisory_slot.try_lock().map_err(|_| Denied)?;
+        if self.advisory_circuit_broken.load(Ordering::Acquire) {
+            return Err(Denied);
+        }
+        let start = Instant::now();
+        if prompt.len() > neuronedge_os_types::MAX_ADVISORY_PROMPT_BYTES
+            || !(1..=128).contains(&max_new_tokens)
+        {
+            return Err(Denied);
+        }
+        let mut random = [0; 16];
+        neuronedge_os_crypto_fips::FipsCsprng
+            .fill_bytes(&mut random)
+            .map_err(|_| Denied)?;
+        let t = TenantId::parse(&format!("ten_{}", hex::encode(random))).map_err(|_| Denied)?;
+        let s = SessionId::parse(&format!("sess_{}", hex::encode(random))).map_err(|_| Denied)?;
+        let mut arena = AdvisoryArena(
+            self.model
+                .new_session(t.clone(), s.clone(), self.config.max_kv_bytes_per_session)
+                .map_err(|_| Denied)?,
+            self,
+        );
+        let kv = &mut arena.0;
+        let tokens = Zeroizing::new(
+            self.model
+                .tokenizer()
+                .encode(prompt, true)
+                .map_err(|_| Denied)?,
+        );
+        if tokens.len() + max_new_tokens as usize > self.config.max_seq_len.min(kv.max_seq_len()) {
+            return Err(Denied);
+        }
+        let mut eval = |id| {
+            if cancel.load(Ordering::Acquire) || start.elapsed() >= max_duration {
+                return Err(Denied);
+            }
+            #[cfg(test)]
+            if let Some(hook) = &self.on_token {
+                hook(&cancel);
+            }
+            let logits = self
+                .model
+                .eval_token(&t, &s, id, kv.seq_len(), kv)
+                .map_err(|_| Denied)?;
+            neuronedge_os_infer::model::argmax(logits).map_err(|_| Denied)
+        };
+        let mut next = None;
+        for &id in tokens.iter() {
+            next = Some(eval(id)?);
+        }
+        let mut id = next.ok_or(Denied)?;
+        let mut ids = Zeroizing::new(Vec::with_capacity(max_new_tokens as usize));
+        for _ in 0..max_new_tokens {
+            if cancel.load(Ordering::Acquire) || start.elapsed() >= max_duration {
+                return Err(Denied);
+            }
+            if id == self.model.tokenizer().eos() {
+                return Ok((
+                    Zeroizing::new(
+                        self.model
+                            .tokenizer()
+                            .decode(&ids, false)
+                            .map_err(|_| Denied)?,
+                    ),
+                    self.model_sha256,
+                ));
+            }
+            ids.push(id);
+            id = eval(id)?;
+        }
+        // A prefix at the generation limit is not a complete advisory.
+        Err(Denied)
+    }
+    /// Wipe all live agent arenas for this tenant, including idle entries.
+    pub fn drain_tenant(&self, t: &TenantId) -> bool {
+        let sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .filter(|(tenant, _, _)| tenant == t)
+            .map(|(_, _, s)| s.clone())
+            .collect::<Vec<_>>();
+        let mut ok = true;
+        for s in sessions {
+            ok &= self.drain_for_admin(t, &s);
+        }
+        ok
+    }
     /// Effective CPU thread count after clamping.
     pub fn infer_threads(&self) -> usize {
         self.model.threads()
@@ -117,6 +251,12 @@ impl LocalInferenceEngine {
             ),
         );
         Ok(Self {
+            advisory_slot: Mutex::new(()),
+            advisory_circuit_broken: Default::default(),
+            #[cfg(test)]
+            fail_advisory_wipe: Default::default(),
+            #[cfg(test)]
+            advisory_wipes: Default::default(),
             model,
             model_sha256,
             pinned,

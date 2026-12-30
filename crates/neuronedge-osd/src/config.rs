@@ -2,6 +2,7 @@
 use crate::{DaemonError, NeuronEdgeOsDaemonConfig};
 use neuronedge_os_crypto_traits::SecretBytes;
 use neuronedge_os_sandbox::{ConfinementPolicy, CredentialMode};
+use neuronedge_os_types::TenantId;
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -19,6 +20,108 @@ use task_runtime_adapters::{
 use task_runtime_core::{profile::InstanceIdentity, reason::ReasonCode, roles::Role};
 use task_runtime_runtime::{runtime::Adapters, EnrolledHardwareKey, HardwareKeyAlgorithm};
 use DaemonError::Denied;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RevocationAuthorityKeyConfig {
+    pub tenant_id: TenantId,
+    pub key_id: String,
+    pub public_key_hex: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct AdvisorySettings {
+    pub enabled: bool,
+    pub max_duration_secs: u64,
+    pub max_output_tokens: u32,
+}
+impl Default for AdvisorySettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_duration_secs: 10,
+            max_output_tokens: 128,
+        }
+    }
+}
+pub(crate) type Pins = BTreeMap<(TenantId, String), [u8; 32]>;
+fn identifier(s: &str, max: usize) -> bool {
+    (1..=max).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+}
+impl Settings {
+    fn validate_extensions(&mut self) -> Result<(), DaemonError> {
+        let a = &mut self.advisory_summarizer;
+        a.max_duration_secs = a.max_duration_secs.clamp(1, 15);
+        a.max_output_tokens = a.max_output_tokens.clamp(32, 128);
+        if a.enabled
+            && self
+                .local_model
+                .as_ref()
+                .is_none_or(|m| m.max_seq_len < a.max_output_tokens as usize + 512)
+            || self
+                .installation_id
+                .as_ref()
+                .is_some_and(|v| !identifier(v, 128))
+            || self.coordinator.is_some()
+                && !self.revocation_opt_in_tenants.is_empty()
+                && self.installation_id.is_none()
+            || !(10..=300).contains(&self.revocation_relay_poll_interval_secs.unwrap_or(30))
+        {
+            return Err(Denied);
+        }
+        let mut used = BTreeSet::new();
+        for key in self
+            .pack_roots
+            .values()
+            .chain(
+                self.wasm_lane
+                    .iter()
+                    .flat_map(|w| w.compiler_roots.values()),
+            )
+            .chain(
+                self.hardware_keys
+                    .iter()
+                    .filter(|k| k.algorithm == "ed25519")
+                    .map(|k| &k.public_key_hex),
+            )
+        {
+            let mut bytes = [0; 32];
+            hex::decode_to_slice(key, &mut bytes).map_err(|_| Denied)?;
+            used.insert(bytes);
+        }
+        for k in &self.revocation_authority_keys {
+            let mut bytes = [0; 32];
+            hex::decode_to_slice(&k.public_key_hex, &mut bytes).map_err(|_| Denied)?;
+            let point = curve25519_dalek::edwards::CompressedEdwardsY(bytes)
+                .decompress()
+                .ok_or(Denied)?;
+            if point.is_small_order()
+                || point.compress().to_bytes() != bytes
+                || !identifier(&k.key_id, 64)
+                || hex::encode(bytes) != k.public_key_hex
+                || task_runtime_core::ed25519::VerifyingKey::from_bytes(&bytes).is_err()
+                || !used.insert(bytes)
+                || self
+                    .pins
+                    .insert((k.tenant_id.clone(), k.key_id.clone()), bytes)
+                    .is_some()
+            {
+                return Err(Denied);
+            }
+        }
+        if self
+            .revocation_opt_in_tenants
+            .iter()
+            .any(|t| !self.pins.keys().any(|(tenant, _)| tenant == t))
+        {
+            return Err(Denied);
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -155,6 +258,18 @@ pub(crate) fn anchor_interval(seconds: Option<u64>) -> Result<std::time::Duratio
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Settings {
+    #[serde(default)]
+    pub revocation_opt_in_tenants: BTreeSet<TenantId>,
+    #[serde(default)]
+    pub installation_id: Option<String>,
+    #[serde(default)]
+    pub revocation_relay_poll_interval_secs: Option<u64>,
+    #[serde(default)]
+    pub revocation_authority_keys: Vec<RevocationAuthorityKeyConfig>,
+    #[serde(skip)]
+    pub pins: Pins,
+    #[serde(default)]
+    pub advisory_summarizer: AdvisorySettings,
     #[serde(default)]
     pub export_head_anchor_opt_in_tenant: Option<neuronedge_os_types::TenantId>,
     #[serde(default)]
@@ -336,6 +451,7 @@ impl NeuronEdgeOsDaemonConfig {
         Self::from_settings(serde_json::from_slice(bytes).map_err(|_| Denied)?)
     }
     fn from_settings(mut settings: Settings) -> Result<Self, DaemonError> {
+        settings.validate_extensions()?;
         anchor_interval(settings.export_head_anchor_interval_secs)?;
         if !(1..=2).contains(&settings.max_per_tenant_sinkholes)
             || !(1..=4).contains(&settings.max_concurrent_sinkholes)

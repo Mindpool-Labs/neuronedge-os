@@ -6,6 +6,8 @@ use tokio::{
 };
 
 pub(super) struct Pack {
+    #[cfg(test)]
+    pub(super) killed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(target_os = "linux")]
     input: Sender,
     #[cfg(target_os = "linux")]
@@ -32,6 +34,8 @@ impl NeuronEdgeOsDaemon {
             let (input, output, status) = launcher.spawn()?;
             status.set_nonblocking(true)?;
             Ok(Pack {
+                #[cfg(test)]
+                killed: Default::default(),
                 input: Sender::from_owned_fd(input.into())?,
                 output: BufReader::new(Receiver::from_owned_fd(output.into())?),
                 status: tokio::net::UnixStream::from_std(status)?,
@@ -47,7 +51,10 @@ impl NeuronEdgeOsDaemon {
             if !self.sinkholes.supported() || hash(&bytes) != *pin.as_bytes() {
                 return Err(Denied);
             }
-            Ok(Pack {})
+            Ok(Pack {
+                #[cfg(test)]
+                killed: Default::default(),
+            })
         }
     }
 }
@@ -61,6 +68,9 @@ impl Pack {
             })
             .await;
         }
+        #[cfg(test)]
+        self.killed
+            .store(true, std::sync::atomic::Ordering::Release);
     }
     pub(super) async fn query(
         &mut self,

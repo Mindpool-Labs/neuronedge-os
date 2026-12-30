@@ -10,6 +10,7 @@ pub mod input;
 mod operator;
 mod render;
 mod replay;
+mod revocation;
 use operator::{ApprovalCommand, ReceiptCommand};
 pub mod verify;
 
@@ -56,6 +57,9 @@ pub struct CommandOutput {
 /// Command failure outside receipt verification.
 #[derive(Debug, thiserror::Error)]
 pub enum CliError {
+    /// Refused a malformed directive or an unsafe key file.
+    #[error("invalid revocation parameters or file")]
+    Revocation,
     /// Replay could not authenticate its evidence.
     #[error("replay refused: {0}")]
     ReplayEvidence(&'static str),
@@ -128,6 +132,7 @@ pub enum CliError {
 impl CliError {
     fn code(&self) -> &str {
         match self {
+            Self::Revocation => "invalid_revocation",
             Self::ReplayEvidence(_) => "replay_evidence_rejected",
             Self::ReplayInput(_) => "replay_input_invalid",
             Self::Save(_) => "save_failed",
@@ -321,6 +326,29 @@ enum Command {
 
 #[derive(Subcommand)]
 enum DefenseCommand {
+    /// Create a private customer authority key.
+    RevocationKey {
+        #[command(subcommand)]
+        command: revocation::KeyCommand,
+    },
+    /// Sign an offline directive.
+    SignRevocation(revocation::Sign),
+    /// Apply a signed directive on this host.
+    ApplyRevocation {
+        #[command(flatten)]
+        daemon: Daemon,
+        #[arg(long)]
+        tenant_id: String,
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Poll the relay for a tenant.
+    SyncRevocations {
+        #[command(flatten)]
+        daemon: Daemon,
+        #[arg(long)]
+        tenant_id: String,
+    },
     /// Manage a bounded observation.
     Sinkhole {
         #[command(subcommand)]
@@ -613,7 +641,8 @@ impl Command {
             Self::Contain { daemon, .. }
             | Self::Approval {
                 command:
-                    ApprovalCommand::List { daemon, .. }
+                    ApprovalCommand::Summarize { daemon, .. }
+                    | ApprovalCommand::List { daemon, .. }
                     | ApprovalCommand::Inspect { daemon, .. }
                     | ApprovalCommand::Approve { daemon, .. }
                     | ApprovalCommand::Deny { daemon, .. },
@@ -634,6 +663,14 @@ impl Command {
                     | CapabilityCommand::Disable { daemon, .. },
             } => daemon.format.json,
             Self::Defense {
+                command: DefenseCommand::RevocationKey { .. } | DefenseCommand::SignRevocation(_),
+            } => false,
+            Self::Defense {
+                command:
+                    DefenseCommand::ApplyRevocation { daemon, .. }
+                    | DefenseCommand::SyncRevocations { daemon, .. },
+            }
+            | Self::Defense {
                 command:
                     DefenseCommand::Sinkhole {
                         command:
@@ -819,6 +856,12 @@ fn read_nonce(path: &Path) -> Result<String, CliError> {
 /// Describe a daemon error code. The peer's own text could carry submitted secrets.
 fn refusal(code: &str) -> CliError {
     let (code, message) = match code {
+        "revocation_expired" => ("revocation_expired", "directive expired"),
+        "revocation_future_clock_skew" => (
+            "revocation_future_clock_skew",
+            "directive issue time is in the future",
+        ),
+        "advisory_unavailable" => ("advisory_unavailable", "local advisory unavailable"),
         "session_contained" => ("session_contained", "session contained"),
         "checkpoint_unavailable" => ("checkpoint_unavailable", "checkpoint unavailable"),
         "stale_inspection" => ("stale_inspection", "inspect the action again"),
@@ -865,6 +908,10 @@ fn call(
 ) -> Result<ResponsePayload, CliError> {
     // Allow the relay's 60-second exchange deadline plus IPC overhead.
     let timeout = match request {
+        DaemonRequest::ApprovalAdvisorySummarize { .. } => std::time::Duration::from_secs(20),
+        DaemonRequest::ApplyRevocationDirective { .. } | DaemonRequest::SyncRevocations { .. } => {
+            std::time::Duration::from_secs(610)
+        }
         DaemonRequest::Infer { .. } => std::time::Duration::from_secs(65),
         DaemonRequest::AnchorReceiptHead { .. } => client::ANCHOR_TIMEOUT,
         _ => client::DEFAULT_TIMEOUT,

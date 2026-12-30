@@ -21,9 +21,16 @@ use task_runtime_core::{
 use ReasonCode::AuthorityDenied;
 pub(crate) struct Client(HttpCoordinatorClient);
 impl Client {
-    pub fn new(c: &Coordinator) -> Result<Self, DaemonError> {
+    pub fn new(c: &Coordinator, pins: &crate::config::Pins) -> Result<Self, DaemonError> {
         let deny = |_| DaemonError::Denied;
         let key = seed(&c.seed)?;
+        use neuronedge_os_crypto_traits::Ed25519Signer;
+        let pk = task_runtime_core::ed25519::import_seed("coordinator", key.as_slice())
+            .map_err(|_| DaemonError::Denied)?
+            .public_key();
+        if pins.values().any(|k| k == &pk) {
+            return Err(DaemonError::Denied);
+        }
         let config = CoordinatorConfig {
             coordinator_id: c.coordinator_id.clone(),
             origin: Origin::parse(&c.origin).map_err(deny)?,
@@ -92,6 +99,13 @@ pub(crate) fn projection(batch: &ProjectionBatch) -> Result<ProjectionBatch, Rea
 }
 #[async_trait::async_trait]
 impl CoordinatorClient for Client {
+    async fn poll_revocation_directives(
+        &self,
+        after_epoch: u64,
+        limit: u32,
+    ) -> Result<RevocationDirectiveFeedPage, RevocationPollError> {
+        self.0.poll_revocation_directives(after_epoch, limit).await
+    }
     fn authenticated_exchanges(&self) -> bool {
         self.0.authenticated_exchanges()
     }

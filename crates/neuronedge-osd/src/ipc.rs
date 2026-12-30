@@ -61,6 +61,25 @@ impl std::fmt::Debug for RedactedText {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DaemonRequest {
+    /// Apply a locally supplied signed directive.
+    ApplyRevocationDirective {
+        /// Caller-selected tenant.
+        tenant_id: TenantId,
+        /// Signed customer instruction.
+        directive: neuronedge_os_types::RevocationDirectiveV1,
+    },
+    /// Poll the configured relay for this tenant.
+    SyncRevocations {
+        /// Caller-selected tenant.
+        tenant_id: TenantId,
+    },
+    /// Request a local advisory on a pending approval.
+    ApprovalAdvisorySummarize {
+        /// Pending request identifier.
+        approval_id: String,
+        /// Optional inspection commitment.
+        expected_inspection_digest: Option<neuronedge_os_types::InspectionDigestV1>,
+    },
     /// Publish the signed receipt head for the configured tenant.
     AnchorReceiptHead {
         /// Tenant authorized to publish.
@@ -361,6 +380,9 @@ impl DaemonRequest {
             Self::DefensePolicyTighten { .. } => "DefensePolicyTighten",
             Self::DefensePolicyChallenge { .. } => "DefensePolicyChallenge",
             Self::RelaxDefensePolicy { .. } => "RelaxDefensePolicy",
+            Self::ApplyRevocationDirective { .. } => "ApplyRevocationDirective",
+            Self::SyncRevocations { .. } => "SyncRevocations",
+            Self::ApprovalAdvisorySummarize { .. } => "ApprovalAdvisorySummarize",
             Self::ApprovalInspect { .. } => "ApprovalInspect",
             Self::ApprovalDeny { .. } => "ApprovalDeny",
             Self::TaskCreate { .. } => "TaskCreate",
@@ -408,11 +430,36 @@ pub enum DaemonResponse {
     },
 }
 
+/// Local outcome for one authenticated directive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RevocationApplyStatus {
+    /// Completed and recorded.
+    Applied,
+    /// Already completed on this host.
+    AlreadyApplied,
+    /// Another installation was addressed.
+    IgnoredTargetMismatch,
+    /// Still fenced and waiting for drain.
+    Draining,
+}
 /// Typed success payloads for `DaemonResponse::Ok`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum ResponsePayload {
+    /// Offline containment result.
+    Revocation {
+        /// Durable completion state.
+        status: RevocationApplyStatus,
+    },
+    /// Relay sweep result.
+    RevocationsSynced {
+        /// Local relay health.
+        status: String,
+    },
+    /// Local advisory with no approval authority.
+    ApprovalAdvisorySummary(neuronedge_os_types::ApprovalAdvisorySummaryV1),
     /// Observation or fallback outcome.
     SinkholeEngaged(SinkholeEngagedPayload),
     /// Tenant observations.
@@ -557,6 +604,9 @@ impl std::fmt::Debug for WasmToolResultPayload {
 /// Runtime posture reported by `neuronedge-osd` and `neuronedge-os-cli status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusPayload {
+    /// Local relay health.
+    #[serde(default)]
+    pub revocation_relay_status: String,
     /// Ledger signing identity.
     pub receipt_writer_key_id: String,
     /// Hex encoded Ed25519 verification key.

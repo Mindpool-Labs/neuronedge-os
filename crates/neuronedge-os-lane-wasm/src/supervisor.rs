@@ -389,6 +389,22 @@ impl WasmLaneSupervisor {
             let _ = done.wait_for(|v| *v).await;
         }
     }
+    /// Stop all current tenant invocations without consulting durable state.
+    pub async fn revoke_tenant(&self, tenant: &TenantId) {
+        let waits = self
+            .lock()
+            .active
+            .iter_mut()
+            .filter(|((t, _, _), _)| t == tenant)
+            .map(|(_, a)| {
+                a.stop();
+                a.done.clone()
+            })
+            .collect::<Vec<_>>();
+        for mut done in waits {
+            let _ = done.wait_for(|v| *v).await;
+        }
+    }
     /// Cancel all matching invocations and prevent future admission.
     pub async fn revoke_session(&self, tenant: &TenantId, session: &SessionId) {
         let key = (tenant.clone(), session.clone());

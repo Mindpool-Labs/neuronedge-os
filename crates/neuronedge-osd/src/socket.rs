@@ -252,6 +252,8 @@ async fn connection(
                     && !matches!(
                         req,
                         DaemonRequest::ContainSession { .. }
+                            | DaemonRequest::ApplyRevocationDirective { .. }
+                            | DaemonRequest::SyncRevocations { .. }
                             | DaemonRequest::EscalateSinkhole { .. }
                             | DaemonRequest::CapabilityDisable { .. }
                     )
@@ -263,6 +265,7 @@ async fn connection(
                 if matches!(
                     req,
                     DaemonRequest::Infer { .. }
+                        | DaemonRequest::ApprovalAdvisorySummarize { .. }
                         | DaemonRequest::RunWasmTool { .. }
                         | DaemonRequest::AnchorReceiptHead { .. }
                 ) {

@@ -198,6 +198,9 @@ struct Output {
 
 /// Immutable remote registry and trust configuration.
 pub struct AttestedInferenceRelay {
+    /// Counts attempts before any policy or network checks in the test harness.
+    #[cfg(test)]
+    pub attempts: std::sync::atomic::AtomicUsize,
     checks: crate::tripwire::Checks,
     fence: Arc<ContainmentFence>,
     claims: Mutex<BTreeMap<[u8; 32], (TenantId, TimestampMs)>>,
@@ -253,6 +256,8 @@ impl AttestedInferenceRelay {
             }
         }
         Ok(Self {
+            #[cfg(test)]
+            attempts: Default::default(),
             checks: crate::tripwire::Checks::new(Some(Arc::default())),
             fence: Arc::new(ContainmentFence::new()),
             claims: Mutex::default(),
@@ -291,6 +296,9 @@ impl AttestedInferenceRelay {
         evidence_by_endpoint: &BTreeMap<EndpointId, RemoteAttestationEvidence>,
         task_id: Option<&TaskId>,
     ) -> Result<RemoteInferenceResponse, EgressError> {
+        #[cfg(test)]
+        self.attempts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if self
             .fence
             .is_fenced(&req.tenant_id, task_id, Some(&req.session_id))

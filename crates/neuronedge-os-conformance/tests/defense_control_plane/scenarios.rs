@@ -1163,6 +1163,9 @@ async fn atomic_dispatch() {
     }
 }
 
+#[path = "../../../neuronedge-osd/tests/support/relay.rs"]
+mod relay;
+
 mod motion {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1270,7 +1273,12 @@ mod motion {
         }
     }
     pub(super) async fn active(root: &Path) -> (Arc<NeuronEdgeOsDaemon>, SessionId, Arc<Receiver>) {
-        let mut cfg = config(root);
+        configured(root, config(root)).await
+    }
+    pub(super) async fn configured(
+        root: &Path,
+        mut cfg: NeuronEdgeOsDaemonConfig,
+    ) -> (Arc<NeuronEdgeOsDaemon>, SessionId, Arc<Receiver>) {
         cfg.pinned_sim_actuators.insert("bot".into(), pins());
         let method = "motion_envelope.patrol_velocity_envelope";
         let target = "motion://bot/robots/bot/cmd_vel";

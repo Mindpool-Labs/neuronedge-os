@@ -273,6 +273,21 @@ impl NeuronEdgeOsDaemon {
     }
     #[cfg(test)]
     #[allow(dead_code)]
+    pub(crate) async fn pack_killed(
+        &self,
+        t: &TenantId,
+        s: &SessionId,
+    ) -> Result<Arc<std::sync::atomic::AtomicBool>, DaemonError> {
+        let session = self.sinkholes.get(t, s).ok_or(Denied)?;
+        let route = match &*session.lock() {
+            Phase::SinkholeObserve { route, .. } => route.clone(),
+            _ => return Err(Denied),
+        };
+        let flag = route.pack.lock().await.killed.clone();
+        Ok(flag)
+    }
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn suppress_timer(&self, t: &TenantId, s: &SessionId) -> Result<(), DaemonError> {
         let session = self.sinkholes.get(t, s).ok_or(Denied)?;
         let phase = session.lock();
@@ -700,6 +715,40 @@ impl NeuronEdgeOsDaemon {
             self.retry_kill(v, reason, actor);
         }
         response
+    }
+    // Do not wait for capture I/O or a durable tombstone on this path.
+    pub(super) async fn terminate_tenant_sinkholes(&self, tenant: &TenantId) {
+        let mut kills = tokio::task::JoinSet::new();
+        for session in self
+            .sinkholes
+            .list()
+            .into_iter()
+            .filter(|v| &v.target.0 == tenant)
+        {
+            session.stop(Close::StorageUnavailable);
+            if let Phase::HardKill {
+                route: Some(route), ..
+            } = &*session.lock()
+            {
+                let route = route.clone();
+                kills.spawn(async move {
+                    if tokio::time::timeout(Duration::from_secs(2), async {
+                        route.pack.lock().await.kill().await;
+                    })
+                    .await
+                    .is_err()
+                    {
+                        tracing::error!("sinkhole worker termination timed out");
+                    }
+                });
+            }
+            self.retry_kill(session, "storage_unavailable", "revocation_authority");
+        }
+        while let Some(result) = kills.join_next().await {
+            if result.is_err() {
+                tracing::error!("sinkhole worker termination failed");
+            }
+        }
     }
     fn retry_kill(&self, v: Arc<Session>, reason: &str, actor: &str) {
         use std::sync::atomic::Ordering;

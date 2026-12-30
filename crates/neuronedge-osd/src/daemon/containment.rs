@@ -230,9 +230,19 @@ impl NeuronEdgeOsDaemon {
             .quarantine_unresolved_prior_boot_sessions(self.runtime.boot_session_epoch())
             .await?;
         for r in &rows {
-            self.stop(&r.tenant_id, &r.task_id, &r.session_id)?;
+            if r.contained_by == revocation::SESSION_ACTOR {
+                self.broker
+                    .containment_fence()
+                    .fence_session(r.tenant_id.clone(), r.session_id.clone());
+                self.block_session(&r.tenant_id, &r.session_id);
+            } else {
+                self.stop(&r.tenant_id, &r.task_id, &r.session_id)?;
+            }
         }
         for r in &rows {
+            if r.contained_by == revocation::SESSION_ACTOR {
+                continue;
+            }
             if r.disposition == ContainmentDisposition::Draining {
                 let results = self
                     .drain_pair(&r.tenant_id, &r.session_id, &alias(&r.task_id)?)
