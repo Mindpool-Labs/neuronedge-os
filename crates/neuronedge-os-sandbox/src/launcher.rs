@@ -48,9 +48,27 @@ impl Launcher {
         pin: &str,
         groups: &std::collections::BTreeSet<u32>,
     ) -> io::Result<Self> {
+        Self::start_mode(daemon, path, pin, groups, "--template-launcher")
+    }
+    /// Start the sensor broker with its own identity and status protocol.
+    pub fn start_sensor(
+        daemon: &Path,
+        path: &Path,
+        pin: &str,
+        groups: &std::collections::BTreeSet<u32>,
+    ) -> io::Result<Self> {
+        Self::start_mode(daemon, path, pin, groups, "--sensor-launcher")
+    }
+    fn start_mode(
+        daemon: &Path,
+        path: &Path,
+        pin: &str,
+        groups: &std::collections::BTreeSet<u32>,
+        mode: &str,
+    ) -> io::Result<Self> {
         let (control, peer) = UnixStream::pair()?;
         let child = Command::new(daemon)
-            .arg("--template-launcher")
+            .arg(mode)
             .arg(path)
             .arg(pin)
             .args(
@@ -90,48 +108,109 @@ impl Launcher {
         Ok((input, output, status))
     }
 }
-struct Job(Child, UnixStream);
+struct Job(Child, UnixStream, bool);
 impl Drop for Job {
     fn drop(&mut self) {
         let _ = self.0.kill();
-        reap(&mut self.0);
+        if self.0.wait().is_ok() && self.2 {
+            let _ = self.1.write_all(b"R");
+        }
     }
 }
 fn launch(
     path: &Path,
     verify: &impl Fn(&[u8]) -> bool,
+    sensor: bool,
     [input, output, status]: [OwnedFd; 3],
 ) -> io::Result<Job> {
+    let mut status = UnixStream::from(status);
+    let _ = status.set_nonblocking(true);
+    let fail = |status: &mut UnixStream, err: io::Error| -> io::Error {
+        if sensor {
+            let _ = status.write_all(&0u32.to_be_bytes());
+        }
+        err
+    };
     let mut bytes = vec![];
-    super::open_pack(path)?
-        .take(256 * 1024 * 1024 + 1)
-        .read_to_end(&mut bytes)?;
-    if !bytes.starts_with(b"\x7fELF") || !verify(&bytes) {
-        return Err(io::ErrorKind::PermissionDenied.into());
+    let pack = match super::open_pack(path) {
+        Ok(p) => p,
+        Err(e) => return Err(fail(&mut status, e)),
+    };
+    if sensor {
+        use std::os::unix::fs::MetadataExt;
+        let m = match pack.metadata() {
+            Ok(m) => m,
+            Err(e) => return Err(fail(&mut status, e)),
+        };
+        if m.uid() != rustix::process::geteuid().as_raw() || m.nlink() != 1 || m.mode() & 0o077 != 0
+        {
+            return Err(fail(&mut status, io::ErrorKind::PermissionDenied.into()));
+        }
     }
-    let mut image = std::fs::File::from(memfd_create(
+    if let Err(e) = pack.take(256 * 1024 * 1024 + 1).read_to_end(&mut bytes) {
+        return Err(fail(&mut status, e));
+    }
+    if bytes.len() > 256 * 1024 * 1024 || !bytes.starts_with(b"\x7fELF") {
+        return Err(fail(&mut status, io::ErrorKind::InvalidData.into()));
+    }
+    if !verify(&bytes) {
+        return Err(fail(&mut status, io::ErrorKind::PermissionDenied.into()));
+    }
+    let mut image = match memfd_create(
         "template-selector",
         MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
-    )?);
-    image.write_all(&bytes)?;
-    fcntl_add_seals(
+    ) {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(e) => return Err(fail(&mut status, e.into())),
+    };
+    if let Err(e) = image.write_all(&bytes) {
+        return Err(fail(&mut status, e));
+    }
+    if let Err(e) = fcntl_add_seals(
         &image,
         SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL,
-    )?;
-    let status = UnixStream::from(status);
-    status.set_nonblocking(true)?;
-    let child = Command::new(format!("/proc/self/fd/{}", image.as_raw_fd()))
+    ) {
+        return Err(fail(&mut status, e.into()));
+    }
+    if !matches!(status.read(&mut [0]),Err(e) if e.kind()==io::ErrorKind::WouldBlock) {
+        return Err(fail(&mut status, io::ErrorKind::BrokenPipe.into()));
+    }
+    let mut command = Command::new(format!("/proc/self/fd/{}", image.as_raw_fd()));
+    if sensor {
+        command
+            .arg("--expected-uid")
+            .arg(rustix::process::getuid().as_raw().to_string())
+            .arg("--expected-gid")
+            .arg(rustix::process::getgid().as_raw().to_string());
+    }
+    let child = match command
         .env_clear()
         .args(std::env::args_os().skip(4))
         .current_dir("/")
         .stdin(input)
         .stdout(output)
         .stderr(Stdio::null())
-        .spawn()?;
-    Ok(Job(child, status))
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return Err(fail(&mut status, e)),
+    };
+    let mut job = Job(child, status, sensor);
+    if sensor {
+        job.1.write_all(&job.0.id().to_be_bytes())?;
+    }
+    Ok(job)
 }
 /// Run the fixed-function launcher on its inherited private socket.
 pub fn serve(path: &Path, verify: impl Fn(&[u8]) -> bool) -> io::Result<()> {
+    serve_mode(path, verify, false)
+}
+/// Serve sensor requests. A four-byte PID acknowledges a successful spawn.
+/// Zero means hash refusal. A successful wait sends R followed by EOF.
+pub fn serve_sensor(path: &Path, verify: impl Fn(&[u8]) -> bool) -> io::Result<()> {
+    serve_mode(path, verify, true)
+}
+fn serve_mode(path: &Path, verify: impl Fn(&[u8]) -> bool, sensor: bool) -> io::Result<()> {
     rustix::thread::set_no_new_privs(true)?;
     let control = UnixStream::from(rustix::io::fcntl_dupfd_cloexec(io::stdin(), 3)?);
     let mut jobs = Vec::<Job>::new();
@@ -168,7 +247,7 @@ pub fn serve(path: &Path, verify: impl Fn(&[u8]) -> bool) -> io::Result<()> {
             return Err(io::ErrorKind::InvalidData.into());
         }
         if jobs.len() < 4 {
-            if let Ok(job) = launch(path, &verify, fds) {
+            if let Ok(job) = launch(path, &verify, sensor, fds) {
                 jobs.push(job)
             }
         }

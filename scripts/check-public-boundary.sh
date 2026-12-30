@@ -50,6 +50,7 @@ ISOLATED_UNSAFE_HOSTED_BINS=("crates/neuronedge-os-wasm-worker/src/main.rs")
 
 SAFE_HOSTED_CRATES=(
   "crates/neuronedge-os-honeypot"
+  "crates/neuronedge-os-sensor-ingest"
   "crates/neuronedge-os-actuation-ros"
   "crates/neuronedge-os-lane-wasm"
   "crates/neuronedge-os-lane-posix"
@@ -122,12 +123,18 @@ for crate in "${SAFE_HOSTED_CRATES[@]}"; do
     echo "ERROR: Missing hosted crate source directory: $crate/src" >&2
     exit 1
   fi
-  entry="$crate/src/lib.rs"
-  if [[ "$crate" == "crates/neuronedge-os-honeypot" ]]; then entry="$crate/src/main.rs"; fi
-  if ! grep -Fxq '#![forbid(unsafe_code)]' "$entry"; then
-    echo "ERROR: $entry must declare #![forbid(unsafe_code)]" >&2
-    exit 1
+  entries=("$crate/src/lib.rs")
+  if [[ "$crate" == "crates/neuronedge-os-honeypot" ]]; then
+    entries=("$crate/src/main.rs")
+  elif [[ -f "$crate/src/main.rs" || "$crate" == "crates/neuronedge-os-sensor-ingest" ]]; then
+    entries+=("$crate/src/main.rs")
   fi
+  for entry in "${entries[@]}"; do
+    if ! grep -Fxq '#![forbid(unsafe_code)]' "$entry"; then
+      echo "ERROR: $entry must declare #![forbid(unsafe_code)]" >&2
+      exit 1
+    fi
+  done
   if grep -rn 'unsafe\s*{' "$crate/src"; then
     echo "ERROR: unsafe block found in safe crate $crate" >&2
     exit 1

@@ -1,4 +1,5 @@
 [package]
+default-run = "neuronedge-os-conformance"
 name = "neuronedge-os-conformance"
 description = "NeuronEdge OS Phase 0 automated conformance suite verifying all 8 observable exit gates and published OAGS/OIPS vectors."
 version.workspace = true
@@ -13,6 +14,8 @@ build = "../../scripts/link-provider.rs"
 workspace = true
 
 [dependencies]
+rustix.workspace = true
+neuronedge-os-sensor-ingest.workspace = true
 neuronedge-os-types.workspace = true
 neuronedge-os-crypto-traits.workspace = true
 neuronedge-os-policy.workspace = true
@@ -46,7 +49,6 @@ rusqlite = "0.41"
 neuronedge-os-actuation-ros.workspace = true
 neuronedge-os-lane-wasm.workspace = true
 neuronedge-os-lane-posix = { workspace = true, features = ["test-driver"] }
-rustix.workspace = true
 neuronedge-os-infer-simd.workspace = true
 base64 = "0.22"
 neuronedge-os-egress = { path = "../neuronedge-os-egress", features = ["test-loopback"] }
@@ -65,3 +67,13 @@ fips = [
     "task-runtime-core/fips",
     "aws-lc-rs/fips",
 ]
+
+[[bin]]
+name = "sensor-test-worker"
+path = "tests/sensor/worker.rs"
+test = false
+
+[[bin]]
+name = "sensor-invalid-worker"
+path = "tests/sensor/invalid.rs"
+test = false

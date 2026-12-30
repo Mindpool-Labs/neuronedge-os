@@ -13,6 +13,7 @@ build = "../../scripts/link-provider.rs"
 workspace = true
 
 [dependencies]
+neuronedge-os-sensor-ingest.workspace = true
 neuronedge-os-lane-wasm.workspace = true
 neuronedge-os-lane-posix.workspace = true
 base64 = "0.22"

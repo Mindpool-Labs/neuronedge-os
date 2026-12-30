@@ -5,6 +5,7 @@ use neuronedge_os_crypto_traits::{
     Csprng, HardwareKeyAssertion, HardwareKeyPolicy, HardwareKeyVerifier, Hasher,
 };
 use neuronedge_os_policy::{verify_capability_pack, VerifiedCapabilityPack};
+use neuronedge_os_sensor_ingest::{AuditLedgerSink, CapabilityGate, WorkerControl};
 use neuronedge_os_types::{CapabilityPackManifest, CapabilityRiskClass, Sha256Digest};
 use std::{
     collections::BTreeMap,
@@ -47,6 +48,8 @@ pub fn capability_enable_hardware_challenge(
 
 #[derive(Debug, Default)]
 struct State {
+    sensor: Option<(PathBuf, Sha256Digest)>,
+    workers: Vec<std::sync::Weak<WorkerControl>>,
     honeypot: Option<(PathBuf, Sha256Digest)>,
     activation: Option<Arc<()>>,
     packs: BTreeMap<String, (VerifiedCapabilityPack, CapabilityPackSummary)>,
@@ -81,6 +84,26 @@ impl std::fmt::Debug for MotionStop {
 /// Read-only view of the current signed pack registry.
 #[derive(Clone)]
 pub struct LivePackGate(Arc<Mutex<State>>, Arc<crate::daemon::PendingTaint>);
+const SENSOR: &str = "cap-sensor-ingest";
+impl State {
+    fn sensor_artifact(&self) -> Option<(PathBuf, Sha256Digest)> {
+        let (_, s) = self.packs.get(SENSOR)?;
+        if s.enabled && s.entitled && s.console_enabled && s.local_allowed {
+            self.sensor.clone()
+        } else {
+            None
+        }
+    }
+}
+impl CapabilityGate for LivePackGate {
+    fn subscribe(&self, worker: std::sync::Weak<WorkerControl>) -> Option<(PathBuf, Sha256Digest)> {
+        let mut state = self.0.lock().ok()?;
+        let artifact = state.sensor_artifact()?;
+        state.workers.retain(|w| w.strong_count() > 0);
+        state.workers.push(worker);
+        Some(artifact)
+    }
+}
 impl neuronedge_os_lane_posix::browser::LiveCapabilityGate for LivePackGate {
     fn is_enabled(
         &self,
@@ -280,12 +303,18 @@ impl CapabilityHost {
         console_enabled: bool,
         local_allowed: bool,
     ) -> Result<(), DaemonError> {
-        let f = if m.pack_id().as_str() == "cap-defense-honeypot" {
+        let f = if m.pack_id().as_str() == SENSOR {
+            neuronedge_os_sensor_ingest::open_sensor_pack(&path)?
+        } else if m.pack_id().as_str() == "cap-defense-honeypot" {
             neuronedge_os_sandbox::open_pack(&path)?
         } else {
             fs::File::open(&path)?
         };
         self.register_source(m, f, entitled, console_enabled, local_allowed, Some(path))
+    }
+    /// Return the installation only while all sensor permissions are active.
+    pub fn sensor_ingest_artifact(&self) -> Option<(PathBuf, Sha256Digest)> {
+        self.state.lock().ok()?.sensor_artifact()
     }
     pub(crate) fn honeypot(&self) -> Option<(PathBuf, Sha256Digest)> {
         let state = self.state.lock().ok()?;
@@ -368,7 +397,14 @@ impl CapabilityHost {
         if summary.pack_id == "cap-actuation-ros" && state.activation.is_some() {
             return Err(Denied);
         }
-        if summary.pack_id == "cap-defense-honeypot" {
+        if summary.pack_id == SENSOR {
+            if m.risk_class() != CapabilityRiskClass::ReadOnlyAdvisory
+                || state.packs.get(SENSOR).is_some_and(|(_, s)| s.enabled)
+            {
+                return Err(Denied);
+            }
+            state.sensor = Some((path.ok_or(Denied)?, m.binary_sha256()));
+        } else if summary.pack_id == "cap-defense-honeypot" {
             if state
                 .packs
                 .get(&summary.pack_id)
@@ -446,34 +482,10 @@ impl CapabilityHost {
             "capability change"
         );
         let record = serde_json::json!({"timestamp_ms":now_ms()?,"method":method,"caller_uid":uid,"pack_id":pack_id,"credential_id":credential_id,"outcome":outcome});
-        let mut bytes = serde_json::to_vec(&record).map_err(|_| Denied)?;
-        bytes.push(b'\n');
         let path = self.counters.with_extension("capability-audit.jsonl");
-        use rustix::fs::{open, Mode, OFlags};
-        use std::os::unix::fs::MetadataExt;
-        let mut file = fs::File::from(
-            open(
-                path,
-                OFlags::WRONLY
-                    | OFlags::CREATE
-                    | OFlags::APPEND
-                    | OFlags::NOFOLLOW
-                    | OFlags::NONBLOCK
-                    | OFlags::CLOEXEC,
-                Mode::RUSR | Mode::WUSR,
-            )
-            .map_err(|_| Denied)?,
-        );
-        let m = file.metadata()?;
-        if !m.is_file()
-            || m.nlink() != 1
-            || m.mode() & 0o077 != 0
-            || m.uid() != rustix::process::geteuid().as_raw()
-        {
-            return Err(Denied);
-        }
-        file.write_all(&bytes)?;
-        file.sync_all()?;
+        AuditLedgerSink::open(&path)
+            .map_err(|_| Denied)?
+            .append(&record)?;
         Ok(())
     }
     /// Revoke enablement without clearing hardware counter floors.
@@ -485,7 +497,7 @@ impl CapabilityHost {
         id: &str,
         uid: u32,
     ) -> Result<CapabilityPackSummary, DaemonError> {
-        let mut state = self.state.lock().map_err(|_| Denied)?;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let id = registry_id(id);
         if !state.packs.contains_key(id) {
             self.audit("capability_disable", uid, id, None, "denied")?;
@@ -493,6 +505,15 @@ impl CapabilityHost {
         }
         if id == "cap-actuation-ros" {
             state.activation = None;
+        }
+        let mut revoked = Vec::new();
+        if id == SENSOR {
+            // Collect live worker handles under the lock, flip enabled=false,
+            // and drop the registry lock BEFORE killing/waiting on workers so
+            // the motion watchdog is never stalled by a slow broker reap.
+            for worker in state.workers.iter().filter_map(|w| w.upgrade()) {
+                revoked.push(worker);
+            }
         }
         state.challenges.remove(id);
         let (_, summary) = state.packs.get_mut(id).ok_or(Denied)?;
@@ -506,6 +527,20 @@ impl CapabilityHost {
         }
         let summary = summary.clone();
         drop(state);
+        let mut reaped = true;
+        for worker in &revoked {
+            reaped &= worker.revoke().is_ok();
+        }
+        let audit = self.audit(
+            "capability_disable",
+            uid,
+            id,
+            None,
+            if reaped { "disabled" } else { "reap_pending" },
+        );
+        for worker in revoked {
+            worker.drain();
+        }
         if id == "cap-defense-honeypot" {
             if let Some(d) = self
                 .observer
@@ -516,7 +551,10 @@ impl CapabilityHost {
                 d.disable_sinkholes();
             }
         }
-        self.audit("capability_disable", uid, id, None, "disabled")?;
+        audit?;
+        if !reaped {
+            return Err(Denied);
+        }
         Ok(summary)
     }
     /// Serialize verification, durable counter advancement and activation.

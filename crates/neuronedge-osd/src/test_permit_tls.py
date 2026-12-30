@@ -25,7 +25,7 @@ if sys.argv[1:] in (["--sinkhole"], ["--revocation"]):
     os.environ["TEST_PACK_DIR"] = str(Path(os.environ["NEURONEDGE_OS_TEST_CLI"]).resolve().parent)
 needed = set("""
     curve25519_dalek async_trait hex neuronedge_os_crypto_fips neuronedge_os_crypto_traits neuronedge_os_egress
-    neuronedge_os_policy neuronedge_os_receipts neuronedge_os_sandbox neuronedge_os_types rcgen
+    neuronedge_os_policy neuronedge_os_receipts neuronedge_os_sandbox neuronedge_os_sensor_ingest neuronedge_os_types rcgen
     nix rustix rustls serde serde_json toml subtle task_runtime_adapters task_runtime_core
     task_runtime_runtime task_runtime_store tempfile thiserror tokio tokio_rustls
     tracing tracing_subscriber zeroize base64 scoped_tls_hkt memchr parking_lot rusqlite neuronedge_os_oips neuronedge_os_infer socket2

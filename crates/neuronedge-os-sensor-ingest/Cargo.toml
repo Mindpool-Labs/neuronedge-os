@@ -1,0 +1,29 @@
+[package]
+name = "neuronedge-os-sensor-ingest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+neuronedge-os-types.workspace = true
+task-runtime-core.workspace = true
+task-runtime-runtime.workspace = true
+thiserror.workspace = true
+neuronedge-os-sandbox.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rustix.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+nix = { version = "0.30", features = ["process"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[test]]
+name = "confinement"
+harness = false

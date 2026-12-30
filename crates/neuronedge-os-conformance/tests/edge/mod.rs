@@ -49,7 +49,7 @@ fn fixtures() -> PathBuf {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../task-runtime/fixtures")
         })
 }
-fn fixture(name: &str) -> Vec<u8> {
+pub(super) fn fixture(name: &str) -> Vec<u8> {
     fs::read(fixtures().join(name)).unwrap()
 }
 fn id(s: &str) -> Id {
@@ -155,6 +155,7 @@ fn instance() -> InstanceIdentity {
         adapter_identities: vec![component("adapter-a")],
     }
 }
+pub mod effects;
 pub struct Kit {
     pub dir: tempfile::TempDir,
     pub rt: Runtime,
@@ -177,6 +178,18 @@ impl Kit {
         Self::in_domain("sim://private")
     }
     pub fn in_domain(domain: &str) -> Self {
+        Self::with_storage(domain, None)
+    }
+    pub fn with_storage(
+        domain: &str,
+        audit_storage_guard: Option<Arc<dyn task_runtime_runtime::motion::AuditStorageProbe>>,
+    ) -> Self {
+        Self::with_effects(domain, audit_storage_guard).0
+    }
+    pub fn with_effects(
+        domain: &str,
+        audit_storage_guard: Option<Arc<dyn task_runtime_runtime::motion::AuditStorageProbe>>,
+    ) -> (Self, Arc<effects::Effects>) {
         let mut pins = config();
         pins.isolated_sim_domain_id = domain.into();
         let dir = tempfile::tempdir().unwrap();
@@ -203,11 +216,19 @@ impl Kit {
         let trust = load_trust_source(&trust).unwrap();
         let mut workflows = vec![];
         let mut workflow_profiles = std::collections::BTreeMap::new();
-        for (n, name, kind) in [
+        let mut profiles = vec![
             (1, EDGE_MOTION_WORKFLOW, "motion"),
             (2, EDGE_OBSERVE_WORKFLOW, "observe"),
-        ] {
-            let bytes = fixture(&format!("profiles/linux-aarch64-edge-{kind}-1.json"));
+        ];
+        if audit_storage_guard.is_some() {
+            profiles.push((3, "change-review", "review"));
+        }
+        for (n, name, kind) in profiles {
+            let bytes = if kind == "review" {
+                fixture("profiles/conformance-process-1.json")
+            } else {
+                fixture(&format!("profiles/linux-aarch64-edge-{kind}-1.json"))
+            };
             let profile = parse_profile(&bytes, time(0)).unwrap();
             let path = root.join("profiles").join(profile.profile_id.as_str());
             fs::create_dir_all(&path).unwrap();
@@ -254,6 +275,9 @@ impl Kit {
         let mut policy: PolicyRecord =
             serde_json::from_slice(&fixture("config/policy-change-review-1.json")).unwrap();
         policy.rules = serde_json::from_value(json!([{"rule_id":"motion","adapter_id":EDGE_MOTION_ADAPTER,"methods":[MOTION],"targets":[TARGET_M],"approval":"not_required","budget_mode":"hard_cap","retry_reuses_approval":false},{"rule_id":"observe","adapter_id":EDGE_OBSERVE_ADAPTER,"methods":[OBSERVE],"targets":[TARGET_O],"approval":"not_required","budget_mode":"hard_cap","retry_reuses_approval":false}])).unwrap();
+        if audit_storage_guard.is_some() {
+            policy.rules.push(serde_json::from_value(json!({"rule_id":"effects","adapter_id":"merge_change","methods":effects::METHODS,"targets":[effects::TARGET],"approval":"not_required","budget_mode":"hard_cap","retry_reuses_approval":false})).unwrap());
+        }
         policy.policy_digest = policy.digest().unwrap();
         fs::write(
             root.join("policies").join(format!("{ORG}.json")),
@@ -314,10 +338,21 @@ impl Kit {
         adapters
             .actions
             .insert(EDGE_OBSERVE_ADAPTER.into(), Arc::new(EdgeObserveAdapter));
+        let effects = Arc::new(effects::Effects::default());
+        let mut refs = std::collections::BTreeMap::new();
+        if audit_storage_guard.is_some() {
+            adapters
+                .actions
+                .insert("merge_change".into(), effects.clone());
+            let token = root.join("fixture-token");
+            fs::write(&token, b"fixture").unwrap();
+            fs::set_permissions(token, fs::Permissions::from_mode(0o600)).unwrap();
+            refs.insert("merge_change".into(), "fixture-token".into());
+        }
         let mut host = approval::registry(root);
         let cfg = RuntimeConfig {
             pinned_sim_actuators: [("bot".into(), pins.clone())].into(),
-            audit_storage_guard: None,
+            audit_storage_guard,
             motion_activation_gate: Some(Arc::new(host.live_gate())),
             authority_hardening: AuthorityHardening::Standard,
             state_dir: root.join("state"),
@@ -327,7 +362,7 @@ impl Kit {
             max_approval_lifetime_seconds: 900,
             max_action_lifetime_seconds: 900,
             inference_credential_ref: "inference-token".into(),
-            action_credential_refs: Default::default(),
+            action_credential_refs: refs,
             evidence_signing_keys: [(
                 "audit".into(),
                 EvidenceSigningKey {
@@ -359,18 +394,21 @@ impl Kit {
         let router = IsolatedSimRouter::new(rx.clone());
         let bridge = ActuationRosBridge::new(router.publisher().unwrap());
         let control = rx.direct_control().unwrap();
-        Self {
-            host,
-            control,
-            dir,
-            rt,
-            db,
-            rx,
-            router,
-            bridge,
-            clock,
-            receiver_clock,
-        }
+        (
+            Self {
+                host,
+                control,
+                dir,
+                rt,
+                db,
+                rx,
+                router,
+                bridge,
+                clock,
+                receiver_clock,
+            },
+            effects,
+        )
     }
     pub fn set(&self, ms: u64) {
         self.set_receiver(ms);
@@ -402,6 +440,15 @@ impl Kit {
                 json!({"schema_version":"1.0","node_id":"station","sensor_channels":["light"],"max_records_per_epoch":10}),
             )
         };
+        self.start_with(n, imported, (name, adapter, method, target, unit, value))
+            .await;
+    }
+    pub(super) async fn start_with(
+        &self,
+        n: u32,
+        imported: bool,
+        (name, adapter, method, target, unit, value): (&str, &str, &str, &str, &str, Value),
+    ) {
         let issuer = Principal { uid: 1001 };
         let external_refs = if imported {
             vec![ExternalRef {

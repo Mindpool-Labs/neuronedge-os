@@ -8,6 +8,7 @@ resolver = "2"
 exclude = ["crates/neuronedge-os-pvh"]
 members = [
     "crates/neuronedge-os-honeypot",
+    "crates/neuronedge-os-sensor-ingest",
     "crates/neuronedge-os-types",
     "crates/neuronedge-os-crypto-traits",
     "crates/neuronedge-os-policy",
@@ -39,6 +40,7 @@ rust-version = "1.88"
 publish = false
 
 [workspace.dependencies]
+neuronedge-os-sensor-ingest = { path = "crates/neuronedge-os-sensor-ingest" }
 neuronedge-os-types = { path = "crates/neuronedge-os-types" }
 neuronedge-os-crypto-traits = { path = "crates/neuronedge-os-crypto-traits" }
 neuronedge-os-policy = { path = "crates/neuronedge-os-policy" }

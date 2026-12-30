@@ -254,10 +254,15 @@ fn verify_status(status: &str, p: &ConfinementPolicy) -> Result<(), SandboxError
             return Err(NonEmptyCapabilities);
         }
     }
-    for group in field("Groups:")
-        .ok_or(UndeclaredSupplementaryGroups)?
-        .split_ascii_whitespace()
-    {
+    verify_supplementary_groups(field("Groups:").ok_or(UndeclaredSupplementaryGroups)?, p)
+}
+/// Validate the supplementary group list from Linux process status.
+#[cfg(any(test, target_os = "linux"))]
+pub fn verify_supplementary_groups(
+    groups: &str,
+    p: &ConfinementPolicy,
+) -> Result<(), SandboxError> {
+    for group in groups.split_ascii_whitespace() {
         let gid = group
             .parse::<u32>()
             .map_err(|_| UndeclaredSupplementaryGroups)?;

@@ -2655,4 +2655,68 @@ mod anchor_tests {
         let reply = d.handle_request(uid(), anchor()).await;
         assert!(matches!(reply, DaemonResponse::Err{code,..} if code=="anchor_unavailable"));
     }
+
+    #[tokio::test]
+    async fn built_daemon_refuses_dispatch_when_external_checkpoint_parent_disappears() {
+        use std::os::unix::fs::DirBuilderExt;
+        use task_runtime_core::reason::ReasonCode;
+        use task_runtime_runtime::grant_hardware_challenge;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ext = root.join("ext");
+        fs::DirBuilder::new().mode(0o700).create(&ext).unwrap();
+        let mut cfg = config(root);
+        cfg.settings.checkpoint_path = ext.join("anchor");
+        cfg.confinement_policy.read_write_paths.push(ext.clone());
+        let daemon = NeuronEdgeOsDaemon::build(cfg, |store, a, c| {
+            configure_workflow(root, store, a, c, Script::Accept);
+            let path = root.join("policies").join(format!("{ORG}.json"));
+            let mut policy: task_runtime_core::records::policy::PolicyRecord =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            policy.rules[0].approval = serde_json::from_value(json!("not_required")).unwrap();
+            policy.policy_digest = policy.digest().unwrap();
+            fs::write(path, serde_json::to_vec(&policy).unwrap()).unwrap();
+        })
+        .unwrap();
+        let rt = daemon.runtime();
+        let operator = Principal { uid: 90001 };
+        let (ledger, epoch) = rt.hardware_identity().unwrap();
+        rt.create_task(&operator, create_request(409))
+            .await
+            .unwrap();
+        let grant = grant_request(409, 409);
+        let policy = FilePolicySource {
+            dir: root.join("policies"),
+        }
+        .current(&grant.org_id)
+        .await
+        .unwrap();
+        let challenge =
+            grant_hardware_challenge(&grant, &policy.policy_digest, &ledger, &epoch, "ext-guard")
+                .unwrap();
+        rt.issue_grant_with_hardware_key(
+            &Principal { uid: 90002 },
+            grant.clone(),
+            "ext-guard",
+            &proof(8, "issue", challenge, 1),
+        )
+        .await
+        .unwrap();
+        let started = rt.start_task(&operator, &grant.task_id).await.unwrap();
+        started.run.abort();
+        let raw = json!({"repository":"group/project","change_number":42,"head_revision":"0123456789abcdef0123456789abcdef01234567","merge_method":"squash"});
+        let attempt = rt
+            .propose_action(&grant.task_id, 1, raw, "merge_change", "ext-guard-prop")
+            .await
+            .unwrap();
+        // Remove ONLY the external checkpoint directory while state_dir stays healthy.
+        fs::remove_dir_all(&ext).unwrap();
+        // Allow the background headroom sampler (20 ms cadence) to observe exhaustion.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let err = rt
+            .dispatch(&grant.task_id, &attempt.action_id)
+            .await
+            .unwrap_err();
+        assert_eq!(err.reason_code, ReasonCode::DependencyUnavailable);
+    }
 }

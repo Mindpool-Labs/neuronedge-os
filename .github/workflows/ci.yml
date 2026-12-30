@@ -107,9 +107,9 @@ jobs:
         run: |
           cargo test --locked -p neuronedge-os-sandbox
           cargo test --locked -p neuronedge-os-conformance --test phase0_exit_gates
-          cargo clippy --locked -p neuronedge-os-actuation-ros -p neuronedge-os-conformance --all-targets -- -D warnings
-          cargo test --locked -p neuronedge-os-actuation-ros
-          cargo test --locked -p neuronedge-os-conformance --test edge_dev_kit_gates
+          cargo clippy --locked -p neuronedge-os-sensor-ingest -p neuronedge-os-actuation-ros -p neuronedge-os-conformance --all-targets -- -D warnings
+          cargo test --locked -p neuronedge-os-actuation-ros -p neuronedge-os-sensor-ingest
+          cargo test --locked -p neuronedge-os-conformance --test edge_dev_kit_gates --test sensor_ingest_gates
 
   fips-capable-gate:
     if: *workspace-refs
@@ -134,7 +134,7 @@ jobs:
           components: clippy
       - name: Verify zero forbidden crypto dependencies or tls12 in FIPS graph
         run: |
-          TREE="$(cargo tree --color never --locked -p neuronedge-os-crypto-fips -p neuronedge-os-egress -p neuronedge-os-lane-wasm -p neuronedge-os-lane-posix -p neuronedge-os-actuation-ros -p neuronedge-osd -p neuronedge-os-cli -p neuronedge-os-conformance --features fips -e normal -f '{p} {f}')"
+          TREE="$(cargo tree --color never --locked -p neuronedge-os-crypto-fips -p neuronedge-os-egress -p neuronedge-os-lane-wasm -p neuronedge-os-lane-posix -p neuronedge-os-sensor-ingest -p neuronedge-os-actuation-ros -p neuronedge-osd -p neuronedge-os-cli -p neuronedge-os-conformance --features fips -e normal -f '{p} {f}')"
           echo "$TREE"
           if echo "$TREE" | grep -E '(^|[[:space:]])(ring|ed25519-dalek|curve25519-dalek|x25519-dalek|neuronedge-os-crypto-nostd|neuronedge-os-pvh-core|oags-browser-core|wasmtime|wat)[[:space:]]|tls12|test-loopback|test-driver'; then
             echo "ERROR: Forbidden dependency or feature in the production FIPS graph" >&2
@@ -156,9 +156,9 @@ jobs:
           cargo test --locked -p neuronedge-os-lane-wasm -p neuronedge-os-lane-posix --features fips
       - name: FIPS daemon, CLI and conformance
         run: |
-          cargo clippy --locked -p neuronedge-os-actuation-ros -p neuronedge-osd -p neuronedge-os-cli -p neuronedge-os-conformance --features fips --all-targets -- -D warnings
-          cargo test --locked -p neuronedge-os-actuation-ros -p neuronedge-osd -p neuronedge-os-cli --features fips
-          cargo test --locked -p neuronedge-os-conformance --features fips --lib --test phase0_exit_gates --test phase1_exit_gates --test edge_dev_kit_gates
+          cargo clippy --locked -p neuronedge-os-sensor-ingest -p neuronedge-os-actuation-ros -p neuronedge-osd -p neuronedge-os-cli -p neuronedge-os-conformance --features fips --all-targets -- -D warnings
+          cargo test --locked -p neuronedge-os-sensor-ingest -p neuronedge-os-actuation-ros -p neuronedge-osd -p neuronedge-os-cli --features fips
+          cargo test --locked -p neuronedge-os-conformance --features fips --lib --test phase0_exit_gates --test phase1_exit_gates --test edge_dev_kit_gates --test sensor_ingest_gates
 
   phase3-lanes-gate:
     if: *workspace-refs

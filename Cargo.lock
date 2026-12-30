@@ -1502,6 +1502,7 @@ dependencies = [
  "neuronedge-os-policy",
  "neuronedge-os-receipts",
  "neuronedge-os-sandbox",
+ "neuronedge-os-sensor-ingest",
  "neuronedge-os-types",
  "neuronedge-osd",
  "rcgen",
@@ -1753,6 +1754,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "neuronedge-os-sensor-ingest"
+version = "0.1.0"
+dependencies = [
+ "neuronedge-os-sandbox",
+ "neuronedge-os-types",
+ "nix",
+ "rustix",
+ "serde",
+ "serde_json",
+ "task-runtime-core",
+ "task-runtime-runtime",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "neuronedge-os-types"
 version = "0.1.0"
 dependencies = [
@@ -1804,6 +1821,7 @@ dependencies = [
  "neuronedge-os-policy",
  "neuronedge-os-receipts",
  "neuronedge-os-sandbox",
+ "neuronedge-os-sensor-ingest",
  "neuronedge-os-types",
  "nix",
  "rcgen",

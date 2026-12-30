@@ -319,6 +319,10 @@ pub struct DaemonState {
     advisory: advisory::Advisory,
     sinkholes: sinkhole::SinkholeRouter,
     #[cfg(target_os = "linux")]
+    sensor_launcher: Option<neuronedge_os_sensor_ingest::SensorLauncher>,
+    #[cfg(target_os = "linux")]
+    sensor_storage: neuronedge_os_sensor_ingest::AuditStorageGuard,
+    #[cfg(target_os = "linux")]
     launcher: Option<(
         sandbox::launcher::Launcher,
         std::path::PathBuf,
@@ -387,8 +391,40 @@ impl NeuronEdgeOsDaemon {
         };
         let fips = startup_self_test(policy).map_err(|_| DaemonError::SelfTest)?;
         #[cfg(target_os = "linux")]
-        let (config, launcher) = {
+        let (config, launcher, sensor_launcher) = {
             let mut config = config;
+            let daemon = std::path::PathBuf::from("/proc/self/exe");
+            #[cfg(test)]
+            let daemon = if crate::STANDALONE_FIXTURE
+                && config.settings.packs.iter().any(|p| {
+                    matches!(
+                        p.pack_id.as_str(),
+                        "cap-defense-honeypot" | "cap-sensor-ingest"
+                    )
+                }) {
+                std::path::PathBuf::from(std::env::var_os("TEST_PACK_DIR").ok_or(Denied)?)
+                    .join("neuronedge-osd")
+            } else {
+                daemon
+            };
+            let sensor_launcher = config
+                .settings
+                .packs
+                .iter()
+                .find(|p| p.pack_id == "cap-sensor-ingest")
+                .map(|p| -> Result<_, DaemonError> {
+                    let pin = neuronedge_os_types::Sha256Digest::parse_oags(&p.binary_sha256)
+                        .map_err(|_| Denied)?;
+                    let l = neuronedge_os_sensor_ingest::SensorLauncher::start(
+                        &daemon,
+                        &p.artifact,
+                        pin,
+                        &config.confinement_policy.allowed_supplementary_gids,
+                    )?;
+                    config.confinement_policy.allowed_fds.insert(l.fd());
+                    Ok(l)
+                })
+                .transpose()?;
             let launcher = config
                 .settings
                 .packs
@@ -397,14 +433,6 @@ impl NeuronEdgeOsDaemon {
                 .map(|p| -> Result<_, DaemonError> {
                     let pin = neuronedge_os_types::Sha256Digest::parse_oags(&p.binary_sha256)
                         .map_err(|_| Denied)?;
-                    let daemon = std::path::PathBuf::from("/proc/self/exe");
-                    #[cfg(test)]
-                    let daemon = if crate::STANDALONE_FIXTURE {
-                        std::path::PathBuf::from(std::env::var_os("TEST_PACK_DIR").ok_or(Denied)?)
-                            .join("neuronedge-osd")
-                    } else {
-                        daemon
-                    };
                     let l = sandbox::launcher::Launcher::start(
                         &daemon,
                         &p.artifact,
@@ -421,7 +449,7 @@ impl NeuronEdgeOsDaemon {
                     .map_err(|_| DaemonError::Confinement)?;
                 config.confinement_policy.allowed_fds.insert(fd);
             }
-            (config, launcher)
+            (config, launcher, sensor_launcher)
         };
         let confine = || {
             sandbox::apply_daemon_confinement(&config.confinement_policy)
@@ -558,9 +586,11 @@ impl NeuronEdgeOsDaemon {
             .set(Arc::downgrade(&observer))
             .map_err(|_| Denied)?;
         let pending = s.state_dir.join("restore-pending.json");
+        let sensor_storage = daemon_storage(s.state_dir.clone(), parent)?;
         let mut runtime_config = RuntimeConfig {
             pinned_sim_actuators: config.pinned_sim_actuators,
-            audit_storage_guard: None,
+            // Runtime adds its outstanding closure reserve before recording intent.
+            audit_storage_guard: Some(Arc::new(sensor_storage.clone())),
             motion_activation_gate: Some(Arc::new(host.live_gate())),
             authority_hardening: AuthorityHardening::NeuronEdgeOsStrict(strict),
             state_dir: s.state_dir,
@@ -716,6 +746,10 @@ impl NeuronEdgeOsDaemon {
                 sinkholes,
                 #[cfg(target_os = "linux")]
                 launcher,
+                #[cfg(target_os = "linux")]
+                sensor_launcher,
+                #[cfg(target_os = "linux")]
+                sensor_storage,
                 tripwire,
                 observer: observer.clone(),
                 workspaces: Default::default(),
@@ -793,6 +827,27 @@ impl NeuronEdgeOsDaemon {
         lookup.bind(&daemon)?;
         daemon.start_relay();
         Ok(daemon)
+    }
+    /// Bind an observation transport to the boot-pinned sensor installation.
+    #[cfg(target_os = "linux")]
+    pub fn sensor_ingest<W: neuronedge_os_sensor_ingest::ObservationWire>(
+        &self,
+        wire: W,
+    ) -> Result<
+        neuronedge_os_sensor_ingest::SensorIngestSupervisor<
+            crate::capability::LivePackGate,
+            W,
+            Runtime,
+        >,
+        DaemonError,
+    > {
+        Ok(neuronedge_os_sensor_ingest::SensorIngestSupervisor::new(
+            self.host.live_gate(),
+            wire,
+            self.sensor_storage.clone(),
+            self.runtime.clone(),
+            self.sensor_launcher.clone().ok_or(Denied)?,
+        ))
     }
     /// Strict local authority.
     pub fn runtime(&self) -> &Runtime {
@@ -1945,5 +2000,34 @@ fn harness_quota_preserves_administrator_tombstones() -> Result<(), DaemonError>
     assert!(sessions.owners.contains_key(&key(130)?));
     assert!(sessions.revoke(key(130)?, 11, true)?);
     assert!(sessions.revoked.contains_key(&key(130)?));
+    Ok(())
+}
+
+fn daemon_storage(
+    state: std::path::PathBuf,
+    parent: std::path::PathBuf,
+) -> Result<neuronedge_os_sensor_ingest::AuditStorageGuard, DaemonError> {
+    neuronedge_os_sensor_ingest::AuditStorageGuard::new(state, Some(parent), 1024 * 1024)
+        .map_err(|_| Denied)
+}
+#[test]
+fn daemon_samples_external_checkpoint_parent() -> Result<(), Box<dyn std::error::Error>> {
+    let state = tempfile::tempdir()?;
+    let external = tempfile::tempdir()?;
+    let guard = daemon_storage(state.path().into(), external.path().into())?;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if let Ok(snapshot) = guard.check_headroom() {
+            assert!(snapshot.external.is_some());
+            break;
+        }
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    external.close()?;
+    while guard.check_headroom().is_ok() {
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     Ok(())
 }
