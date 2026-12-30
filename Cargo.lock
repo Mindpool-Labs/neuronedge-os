@@ -1809,7 +1809,6 @@ dependencies = [
  "aws-lc-rs",
  "base64",
  "clap",
- "curve25519-dalek",
  "hex",
  "neuronedge-os-crypto-fips",
  "neuronedge-os-crypto-traits",

@@ -95,12 +95,8 @@ impl Settings {
         for k in &self.revocation_authority_keys {
             let mut bytes = [0; 32];
             hex::decode_to_slice(&k.public_key_hex, &mut bytes).map_err(|_| Denied)?;
-            let point = curve25519_dalek::edwards::CompressedEdwardsY(bytes)
-                .decompress()
-                .ok_or(Denied)?;
-            if point.is_small_order()
-                || point.compress().to_bytes() != bytes
-                || !identifier(&k.key_id, 64)
+            neuronedge_os_crypto_fips::validate_ed25519_public_key(&bytes).map_err(|_| Denied)?;
+            if !identifier(&k.key_id, 64)
                 || hex::encode(bytes) != k.public_key_hex
                 || task_runtime_core::ed25519::VerifyingKey::from_bytes(&bytes).is_err()
                 || !used.insert(bytes)

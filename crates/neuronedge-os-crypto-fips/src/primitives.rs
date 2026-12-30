@@ -94,6 +94,145 @@ impl Ed25519Signer for FipsEd25519Signer {
 #[derive(Debug, Default)]
 pub struct FipsEd25519Verifier;
 
+/// Validate that a compressed Ed25519 public key is canonical, on the curve,
+/// and not a small-order torsion point.
+pub fn validate_ed25519_public_key(key: &[u8; 32]) -> Result<(), CryptoError> {
+    check_ed_key(*key)
+}
+
+#[derive(Clone, Copy)]
+struct Fe([u64; 5]);
+
+impl Fe {
+    const MASK51: u64 = (1u64 << 51) - 1;
+    const ONE: Self = Self([1, 0, 0, 0, 0]);
+    // Edwards25519 curve constant d = -121665 / 121666 mod (2^255 - 19).
+    const D: Self = Self([
+        0x34dca135978a3,
+        0x1a8283b156ebd,
+        0x5e7a26001c029,
+        0x739c663a03cbb,
+        0x52036cee2b6ff,
+    ]);
+
+    fn from_canonical_le(y: [u8; 32]) -> Self {
+        let w0 = u64::from_le_bytes(y[0..8].try_into().unwrap_or([0; 8]));
+        let w1 = u64::from_le_bytes(y[8..16].try_into().unwrap_or([0; 8]));
+        let w2 = u64::from_le_bytes(y[16..24].try_into().unwrap_or([0; 8]));
+        let w3 = u64::from_le_bytes(y[24..32].try_into().unwrap_or([0; 8]));
+        Self([
+            w0 & Self::MASK51,
+            ((w0 >> 51) | (w1 << 13)) & Self::MASK51,
+            ((w1 >> 38) | (w2 << 26)) & Self::MASK51,
+            ((w2 >> 25) | (w3 << 39)) & Self::MASK51,
+            (w3 >> 12) & Self::MASK51,
+        ])
+    }
+
+    fn reduce(mut t: [u128; 5]) -> Self {
+        for _ in 0..2 {
+            let c0 = t[0] >> 51;
+            t[0] &= u128::from(Self::MASK51);
+            t[1] += c0;
+            let c1 = t[1] >> 51;
+            t[1] &= u128::from(Self::MASK51);
+            t[2] += c1;
+            let c2 = t[2] >> 51;
+            t[2] &= u128::from(Self::MASK51);
+            t[3] += c2;
+            let c3 = t[3] >> 51;
+            t[3] &= u128::from(Self::MASK51);
+            t[4] += c3;
+            let c4 = t[4] >> 51;
+            t[4] &= u128::from(Self::MASK51);
+            t[0] += c4 * 19;
+        }
+        Self([
+            t[0] as u64,
+            t[1] as u64,
+            t[2] as u64,
+            t[3] as u64,
+            t[4] as u64,
+        ])
+    }
+
+    fn add(self, rhs: Self) -> Self {
+        Self::reduce([
+            u128::from(self.0[0]) + u128::from(rhs.0[0]),
+            u128::from(self.0[1]) + u128::from(rhs.0[1]),
+            u128::from(self.0[2]) + u128::from(rhs.0[2]),
+            u128::from(self.0[3]) + u128::from(rhs.0[3]),
+            u128::from(self.0[4]) + u128::from(rhs.0[4]),
+        ])
+    }
+
+    fn sub(self, rhs: Self) -> Self {
+        let two_p0 = 2 * ((1u128 << 51) - 19);
+        let two_pm = 2 * u128::from(Self::MASK51);
+        Self::reduce([
+            u128::from(self.0[0]) + two_p0 - u128::from(rhs.0[0]),
+            u128::from(self.0[1]) + two_pm - u128::from(rhs.0[1]),
+            u128::from(self.0[2]) + two_pm - u128::from(rhs.0[2]),
+            u128::from(self.0[3]) + two_pm - u128::from(rhs.0[3]),
+            u128::from(self.0[4]) + two_pm - u128::from(rhs.0[4]),
+        ])
+    }
+
+    fn mul(self, rhs: Self) -> Self {
+        let a = self.0.map(u128::from);
+        let b = rhs.0.map(u128::from);
+        let mut t = [0u128; 5];
+        for i in 0..5 {
+            for j in 0..5 {
+                let prod = a[i] * b[j];
+                if i + j < 5 {
+                    t[i + j] += prod;
+                } else {
+                    t[i + j - 5] += prod * 19;
+                }
+            }
+        }
+        Self::reduce(t)
+    }
+
+    fn pow_p_minus_1_div_2(self) -> Self {
+        // (p - 1) / 2 = 2^254 - 10 = 0x3fff...fff6.
+        const EXP: [u64; 4] = [
+            0xffff_ffff_ffff_fff6,
+            0xffff_ffff_ffff_ffff,
+            0xffff_ffff_ffff_ffff,
+            0x3fff_ffff_ffff_ffff,
+        ];
+        let mut acc = Self::ONE;
+        let mut base = self;
+        for word in EXP {
+            for bit in 0..64 {
+                if (word >> bit) & 1 == 1 {
+                    acc = acc.mul(base);
+                }
+                base = base.mul(base);
+            }
+        }
+        acc
+    }
+
+    fn is_one(self) -> bool {
+        let mut q = (self.0[0] + 19) >> 51;
+        q = (self.0[1] + q) >> 51;
+        q = (self.0[2] + q) >> 51;
+        q = (self.0[3] + q) >> 51;
+        q = (self.0[4] + q) >> 51;
+        let mut c = [0u64; 5];
+        let mut carry = 19 * q;
+        for (slot, limb) in c.iter_mut().zip(self.0) {
+            let sum = limb + carry;
+            *slot = sum & Self::MASK51;
+            carry = sum >> 51;
+        }
+        c == [1, 0, 0, 0, 0]
+    }
+}
+
 pub(crate) fn check_ed_key(mut y: [u8; 32]) -> Result<(), CryptoError> {
     // The high bit encodes the sign of x. Both signs have the same order.
     y[31] &= 0x7f;
@@ -111,6 +250,17 @@ pub(crate) fn check_ed_key(mut y: [u8; 32]) -> Result<(), CryptoError> {
         ]
         .contains(&y)
     {
+        return Err(CryptoError::InvalidKey);
+    }
+    // Verify y lies on Edwards25519: x^2 = (y^2 - 1) / (d * y^2 + 1) mod p.
+    // Because y is not in {1, p - 1}, u = y^2 - 1 != 0; because d is a
+    // non-square in GF(p), v = d * y^2 + 1 != 0. Thus u / v is a square iff
+    // (u * v)^((p - 1) / 2) == 1 mod p.
+    let y_fe = Fe::from_canonical_le(y);
+    let y2 = y_fe.mul(y_fe);
+    let u = y2.sub(Fe::ONE);
+    let v = Fe::D.mul(y2).add(Fe::ONE);
+    if !u.mul(v).pow_p_minus_1_div_2().is_one() {
         return Err(CryptoError::InvalidKey);
     }
     Ok(())
@@ -178,19 +328,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reject_low_order_and_noncanonical_keys_for_both_signs() {
+    fn reject_low_order_off_curve_and_noncanonical_keys_for_both_signs() -> Result<(), CryptoError>
+    {
         for mut point in [
             [0; 32],
             hex!("0100000000000000000000000000000000000000000000000000000000000000"),
+            hex!("0200000000000000000000000000000000000000000000000000000000000000"),
             hex!("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
             hex!("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
             hex!("eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+            hex!("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
             hex!("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"),
             hex!("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"),
         ] {
-            assert_eq!(check_ed_key(point), Err(CryptoError::InvalidKey));
+            assert_eq!(
+                validate_ed25519_public_key(&point),
+                Err(CryptoError::InvalidKey)
+            );
             point[31] |= 0x80;
-            assert_eq!(check_ed_key(point), Err(CryptoError::InvalidKey));
+            assert_eq!(
+                validate_ed25519_public_key(&point),
+                Err(CryptoError::InvalidKey)
+            );
         }
+        // Canonical on-curve y = 18 (whose noncanonical alias p + 18 = 2^255 - 1
+        // is rejected above) must be accepted for both sign bits, proving the
+        // validator rejects y >= p prior to modular reduction.
+        let mut y18 = [0u8; 32];
+        y18[0] = 18;
+        assert_eq!(validate_ed25519_public_key(&y18), Ok(()));
+        y18[31] |= 0x80;
+        assert_eq!(validate_ed25519_public_key(&y18), Ok(()));
+        // Valid RFC 8032 section 7.1 test 1 key, Edwards25519 basepoint (y = 4/5),
+        // and freshly generated FIPS Ed25519 keys must be accepted.
+        assert_eq!(
+            validate_ed25519_public_key(&hex!(
+                "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            validate_ed25519_public_key(&hex!(
+                "5866666666666666666666666666666666666666666666666666666666666666"
+            )),
+            Ok(())
+        );
+        for _ in 0..8 {
+            let (signer, _) = FipsEd25519Signer::generate("validate")?;
+            assert_eq!(validate_ed25519_public_key(&signer.public_key()), Ok(()));
+        }
+        Ok(())
     }
 }
