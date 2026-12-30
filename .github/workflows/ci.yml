@@ -2,9 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, dev]
   pull_request:
-    branches: [main, dev]
 
 permissions:
   contents: read
@@ -18,6 +16,9 @@ defaults:
 
 jobs:
   tier1-and-workspace:
+    if: &workspace-refs >-
+      github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' ||
+      github.base_ref == 'main' || github.base_ref == 'dev'
     name: Tier-1 no_std & Workspace Gates
     runs-on: ubuntu-latest
     steps:
@@ -66,10 +67,27 @@ jobs:
           cargo test --locked -p neuronedge-os-infer --features std,simd,test-fixtures
       - name: Test permit handoff to pinned TLS
         run: python3 crates/neuronedge-osd/src/test_permit_tls.py
+      - &manifest-test
+        name: Test release manifest
+        run: python3 scripts/release-manifest.py --self-test
       - name: Public boundary and safety check
         run: ./scripts/check-public-boundary.sh
 
+  # Keep the full suite on main and dev. Test the manifest on all other refs too.
+  manifest-only:
+    if: >-
+      github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev' &&
+      github.base_ref != 'main' && github.base_ref != 'dev'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: neuronedge-os
+          persist-credentials: false
+      - *manifest-test
+
   aarch64-edge-gate:
+    if: *workspace-refs
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
@@ -94,6 +112,7 @@ jobs:
           cargo test --locked -p neuronedge-os-conformance --test edge_dev_kit_gates
 
   fips-capable-gate:
+    if: *workspace-refs
     name: FIPS-Capable Crypto Gate (aws-lc-fips-sys)
     runs-on: ubuntu-latest
     steps:
@@ -142,6 +161,7 @@ jobs:
           cargo test --locked -p neuronedge-os-conformance --features fips --lib --test phase0_exit_gates --test phase1_exit_gates --test edge_dev_kit_gates
 
   phase3-lanes-gate:
+    if: *workspace-refs
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -171,6 +191,7 @@ jobs:
           cargo test --locked -p neuronedge-os-conformance --test phase3_exit_gates
 
   llama-cpp-parity:
+    if: *workspace-refs
     name: Pinned llama.cpp Greedy CPU Parity Gate
     runs-on: ubuntu-latest
     steps:
@@ -202,6 +223,7 @@ jobs:
           cargo test --locked -p neuronedge-os-conformance --test phase1_exit_gates -- --nocapture
 
   pvh-microvm-gate:
+    if: *workspace-refs
     name: Phase 2 Zero-Linux PVH MicroVM Gate (QEMU)
     runs-on: ubuntu-latest
     steps:
