@@ -95,7 +95,7 @@ pub(crate) fn read_capture_json<T: DeserializeOwned>(
     decode(&read_file(file, limit)?)
 }
 
-fn read_file(file: std::fs::File, limit: u64) -> Result<Vec<u8>, InputError> {
+pub(crate) fn read_file(file: std::fs::File, limit: u64) -> Result<Vec<u8>, InputError> {
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(InputError::NotRegular);

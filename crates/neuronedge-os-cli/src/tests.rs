@@ -2304,7 +2304,7 @@ mod replay_tests {
         FipsHasher.sha256(bytes)
     }
 
-    fn capture() -> Test<SinkholeCaptureBundleV1> {
+    pub(super) fn capture() -> Test<SinkholeCaptureBundleV1> {
         let mut frames = Vec::new();
         let mut chain = sinkhole_frames_chain_start(hash);
         let mut total = 0;
@@ -2364,7 +2364,7 @@ mod replay_tests {
         })
     }
 
-    fn signed_export(
+    pub(super) fn signed_export(
         f: &Fixture,
         c: &SinkholeCaptureBundleV1,
         confirmed: usize,
@@ -3225,3 +3225,5 @@ fn revocation_fips_signature_vector() -> Test {
     }
     Ok(())
 }
+
+mod compliance;

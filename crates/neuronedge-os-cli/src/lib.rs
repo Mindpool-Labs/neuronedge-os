@@ -1,11 +1,12 @@
 //! NeuronEdge OS operator and auditor CLI.
 //!
-//! `replay`, `verify-receipt`, `bench` and `status --local` run without a daemon. Every other command speaks
+//! `compliance`, `replay`, `verify-receipt`, `bench` and `status --local` run without a daemon. Every other command speaks
 //! the `neuronedge-osd` Unix socket protocol.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 pub mod client;
+mod compliance;
 pub mod input;
 mod operator;
 mod render;
@@ -170,6 +171,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Export or verify regulatory evidence offline.
+    Compliance(compliance::ComplianceArgs),
     /// Replay a confirmed receipt prefix offline against a candidate policy.
     Replay(replay::ReplayArgs),
     /// Stop a task and revoke its session.
@@ -627,6 +630,7 @@ impl Command {
     fn json(&self) -> bool {
         match self {
             Self::Replay(args) => args.json,
+            Self::Compliance(args) => args.json,
             Self::Model {
                 command: ModelCommand::Status { connection },
             }
@@ -974,6 +978,7 @@ fn set_capability(
 fn execute(command: Command, json: bool) -> Result<(String, u8), CliError> {
     let text = match command {
         Command::Replay(args) => return replay::run(args),
+        Command::Compliance(args) => return Ok(compliance::run(args)),
         Command::Contain {
             daemon,
             owner,
